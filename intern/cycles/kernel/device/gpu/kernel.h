@@ -155,7 +155,11 @@ ccl_gpu_kernel_postfix
 #    include "kernel/device/oneapi/context_intersect_begin.h"
 #  endif
 
+#  if defined(__KERNEL_CUDA__) && __CUDA_ARCH__ >= 700
+ccl_gpu_kernel(256, 128)
+#  else
 ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+#  endif
     ccl_gpu_kernel_signature(integrator_intersect_closest,
                              const ccl_global int *path_index_array,
                              ccl_global float *render_buffer,
@@ -170,7 +174,11 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
 }
 ccl_gpu_kernel_postfix
 
+#  if defined(__KERNEL_CUDA__) && __CUDA_ARCH__ >= 700
+ccl_gpu_kernel(256, 128)
+#  else
 ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+#  endif
     ccl_gpu_kernel_signature(integrator_intersect_shadow,
                              const ccl_global int *path_index_array,
                              const int work_size)

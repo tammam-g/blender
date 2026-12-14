@@ -62,6 +62,10 @@ CCL_NAMESPACE_BEGIN
 #ifdef __TRANSPARENT_SHADOWS__
 
 #  if defined(__BVH2__)
+#    define BVH_FUNCTION_NAME bvh_intersect_shadow_all_triangles
+#    define BVH_FUNCTION_FEATURES 0
+#    include "kernel/bvh/shadow_all.h"
+
 #    define BVH_FUNCTION_NAME bvh_intersect_shadow_all
 #    define BVH_FUNCTION_FEATURES BVH_POINTCLOUD
 #    include "kernel/bvh/shadow_all.h"
@@ -108,7 +112,13 @@ ccl_device_inline void scene_intersect_shadow_all_bvh2(
     return;
   }
 #    endif /* __HAIR__ */
-  bvh_intersect_shadow_all(kg, ray, payload);
+#    ifdef __POINTCLOUD__
+  if (kernel_data.bvh.have_points) {
+    bvh_intersect_shadow_all(kg, ray, payload);
+    return;
+  }
+#    endif /* __POINTCLOUD__ */
+  bvh_intersect_shadow_all_triangles(kg, ray, payload);
 }
 #  endif /* __BVH2__ */
 
@@ -200,6 +210,10 @@ ccl_device_intersect void scene_intersect_shadow_all(KernelGlobals kg,
 
 /* Regular BVH traversal */
 
+#  define BVH_FUNCTION_NAME bvh_intersect_triangles
+#  define BVH_FUNCTION_FEATURES 0
+#  include "kernel/bvh/traversal.h"
+
 #  define BVH_FUNCTION_NAME bvh_intersect
 #  define BVH_FUNCTION_FEATURES BVH_POINTCLOUD
 #  include "kernel/bvh/traversal.h"
@@ -260,7 +274,13 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
     }
 #  endif /* __HAIR__ */
 
-    return bvh_intersect(kg, ray, isect, visibility);
+#  ifdef __POINTCLOUD__
+    if (kernel_data.bvh.have_points) {
+      return bvh_intersect(kg, ray, isect, visibility);
+    }
+#  endif /* __POINTCLOUD__ */
+
+    return bvh_intersect_triangles(kg, ray, isect, visibility);
   }
 
   kernel_assert(false);

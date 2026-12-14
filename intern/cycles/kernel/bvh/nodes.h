@@ -21,6 +21,69 @@ ccl_device_forceinline Transform bvh_unaligned_node_fetch_space(KernelGlobals kg
   return space;
 }
 
+ccl_device_forceinline int bvh_aligned_node_intersect_fma(KernelGlobals kg,
+                                                          const float3 neg_ood,
+                                                          const float3 idir,
+                                                          const float tmin,
+                                                          const float tmax,
+                                                          const int node_addr,
+                                                          const float4 cnodes,
+                                                          const uint visibility,
+                                                          float dist[2])
+{
+  /* fetch node data */
+  float4 node0 = kernel_data_fetch(bvh_nodes, node_addr + 1);
+  float4 node1 = kernel_data_fetch(bvh_nodes, node_addr + 2);
+  float4 node2 = kernel_data_fetch(bvh_nodes, node_addr + 3);
+
+  /* intersect ray against child nodes using FMA (node * idir - P * idir) */
+#ifdef __KERNEL_CUDA__
+  float c0lox = __fmaf_rn(node0.x, idir.x, neg_ood.x);
+  float c0hix = __fmaf_rn(node0.z, idir.x, neg_ood.x);
+  float c0loy = __fmaf_rn(node1.x, idir.y, neg_ood.y);
+  float c0hiy = __fmaf_rn(node1.z, idir.y, neg_ood.y);
+  float c0loz = __fmaf_rn(node2.x, idir.z, neg_ood.z);
+  float c0hiz = __fmaf_rn(node2.z, idir.z, neg_ood.z);
+#else
+  float c0lox = node0.x * idir.x + neg_ood.x;
+  float c0hix = node0.z * idir.x + neg_ood.x;
+  float c0loy = node1.x * idir.y + neg_ood.y;
+  float c0hiy = node1.z * idir.y + neg_ood.y;
+  float c0loz = node2.x * idir.z + neg_ood.z;
+  float c0hiz = node2.z * idir.z + neg_ood.z;
+#endif
+  float c0min = max4(tmin, min(c0lox, c0hix), min(c0loy, c0hiy), min(c0loz, c0hiz));
+  float c0max = min4(tmax, max(c0lox, c0hix), max(c0loy, c0hiy), max(c0loz, c0hiz));
+
+#ifdef __KERNEL_CUDA__
+  float c1lox = __fmaf_rn(node0.y, idir.x, neg_ood.x);
+  float c1hix = __fmaf_rn(node0.w, idir.x, neg_ood.x);
+  float c1loy = __fmaf_rn(node1.y, idir.y, neg_ood.y);
+  float c1hiy = __fmaf_rn(node1.w, idir.y, neg_ood.y);
+  float c1loz = __fmaf_rn(node2.y, idir.z, neg_ood.z);
+  float c1hiz = __fmaf_rn(node2.w, idir.z, neg_ood.z);
+#else
+  float c1lox = node0.y * idir.x + neg_ood.x;
+  float c1hix = node0.w * idir.x + neg_ood.x;
+  float c1loy = node1.y * idir.y + neg_ood.y;
+  float c1hiy = node1.w * idir.y + neg_ood.y;
+  float c1loz = node2.y * idir.z + neg_ood.z;
+  float c1hiz = node2.w * idir.z + neg_ood.z;
+#endif
+  float c1min = max4(tmin, min(c1lox, c1hix), min(c1loy, c1hiy), min(c1loz, c1hiz));
+  float c1max = min4(tmax, max(c1lox, c1hix), max(c1loy, c1hiy), max(c1loz, c1hiz));
+
+  dist[0] = c0min;
+  dist[1] = c1min;
+
+#ifdef __VISIBILITY_FLAG__
+  return (((c0max >= c0min) && (__float_as_uint(cnodes.x) & visibility)) ? 1 : 0) |
+         (((c1max >= c1min) && (__float_as_uint(cnodes.y) & visibility)) ? 2 : 0);
+#else
+  return ((c0max >= c0min) ? 1 : 0) | ((c1max >= c1min) ? 2 : 0);
+#endif
+}
+
 ccl_device_forceinline int bvh_aligned_node_intersect(KernelGlobals kg,
                                                       const float3 P,
                                                       const float3 idir,
