@@ -184,7 +184,9 @@ static void assign_render_pass_ibuf_colorspace(RenderPass &render_pass)
   IMB_colormanagement_assign_float_colorspace(render_pass.ibuf, data_colorspace);
 }
 
-static void render_layer_allocate_pass(RenderResult *rr, RenderPass *rp)
+static void render_layer_allocate_pass(RenderResult *rr,
+                                       RenderPass *rp,
+                                       const bool zero_init = true)
 {
   if (rp->ibuf && rp->ibuf->float_data()) {
     return;
@@ -194,7 +196,8 @@ static void render_layer_allocate_pass(RenderResult *rr, RenderPass *rp)
    * channels. */
 
   const size_t rectsize = size_t(rr->rectx) * rr->recty * rp->channels;
-  float *buffer_data = MEM_new_array_zeroed<float>(rectsize, rp->name);
+  float *buffer_data = zero_init ? MEM_new_array_zeroed<float>(rectsize, rp->name) :
+                                   MEM_new_array_uninitialized<float>(rectsize, rp->name);
 
   rp->ibuf = IMB_allocImBuf(rr->rectx, rr->recty, ImBufFlags::Zero);
   rp->ibuf->color_mode = IMB_color_mode_from_channels(rp->channels);
@@ -203,15 +206,17 @@ static void render_layer_allocate_pass(RenderResult *rr, RenderPass *rp)
   rp->ibuf->assign_float_data(buffer_data);
   assign_render_pass_ibuf_colorspace(*rp);
 
-  if (STREQ(rp->name, RE_PASSNAME_VECTOR)) {
-    /* initialize to max speed */
-    for (int x = rectsize - 1; x >= 0; x--) {
-      buffer_data[x] = PASS_VECTOR_MAX;
+  if (zero_init) {
+    if (STREQ(rp->name, RE_PASSNAME_VECTOR)) {
+      /* initialize to max speed */
+      for (int x = rectsize - 1; x >= 0; x--) {
+        buffer_data[x] = PASS_VECTOR_MAX;
+      }
     }
-  }
-  else if (STREQ(rp->name, RE_PASSNAME_DEPTH)) {
-    for (int x = rectsize - 1; x >= 0; x--) {
-      buffer_data[x] = 1e10f;
+    else if (STREQ(rp->name, RE_PASSNAME_DEPTH)) {
+      for (int x = rectsize - 1; x >= 0; x--) {
+        buffer_data[x] = 1e10f;
+      }
     }
   }
 }
@@ -348,7 +353,7 @@ RenderResult *render_result_new(Render *re,
   return rr;
 }
 
-void render_result_passes_allocated_ensure(RenderResult *rr)
+void render_result_passes_allocated_ensure(RenderResult *rr, const bool zero_init)
 {
   if (rr == nullptr) {
     /* Happens when the result was not yet allocated for the current scene or slot configuration.
@@ -358,7 +363,7 @@ void render_result_passes_allocated_ensure(RenderResult *rr)
 
   for (RenderLayer &rl : rr->layers) {
     for (RenderPass &rp : rl.passes) {
-      render_layer_allocate_pass(rr, &rp);
+      render_layer_allocate_pass(rr, &rp, zero_init);
     }
   }
 
@@ -758,6 +763,50 @@ void render_result_merge(RenderResult *rr, RenderResult *rrpart)
       }
     }
   }
+}
+
+bool render_result_merge_move_full(RenderResult *rr, RenderResult *rrpart)
+{
+  if (rrpart->tilerect.xmin != 0 || rrpart->tilerect.ymin != 0 || rrpart->rectx != rr->rectx ||
+      rrpart->recty != rr->recty)
+  {
+    return false;
+  }
+
+  rcti tile_region;
+  BLI_rcti_init(&tile_region, 0, rrpart->rectx, 0, rrpart->recty);
+
+  for (RenderLayer &rl : rr->layers) {
+    RenderLayer *rlp = RE_GetRenderLayer(rrpart, rl.name);
+    if (!rlp) {
+      continue;
+    }
+
+    for (RenderPass *rpass = rl.passes.first(), *rpassp = rlp->passes.first(); rpass && rpassp;
+         rpass = rpass->next)
+    {
+      /* Render-result has all passes, render-part only the active view's passes. */
+      if (!STREQ(rpassp->fullname, rpass->fullname)) {
+        continue;
+      }
+
+      if (rpassp->ibuf != nullptr && rpassp->ibuf->float_data() != nullptr &&
+          rpass->channels == rpassp->channels && rpassp->ibuf->x == rr->rectx &&
+          rpassp->ibuf->y == rr->recty)
+      {
+        if (rpass->ibuf != nullptr) {
+          IMB_freeImBuf(rpass->ibuf);
+        }
+        rpass->ibuf = rpassp->ibuf;
+        rpassp->ibuf = nullptr;
+        IMB_partial_update_mark_region(rpass->ibuf, tile_region);
+      }
+
+      rpassp = rpassp->next;
+    }
+  }
+
+  return true;
 }
 
 /** \} */

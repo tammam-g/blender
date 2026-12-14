@@ -96,6 +96,13 @@ class CUDADevice : public GPUDevice {
   /* Memory copy. */
   void copy_host_to_device(void *device_pointer, void *host_pointer, const size_t size) override;
   void const_copy_to(const char *name, void *host, const size_t size) override;
+  bool supports_fast_d2h() const override
+  {
+    return true;
+  }
+  bool copy_device_ptr_to_host_fast(void *host_dst,
+                                    device_ptr device_src,
+                                    size_t num_bytes) override;
 
   bool should_use_graphics_interop(const GraphicsInteropDevice &interop_device,
                                    const bool log) override;
@@ -106,6 +113,11 @@ class CUDADevice : public GPUDevice {
   int get_max_num_threads_per_multiprocessor();
 
  protected:
+  CUstream pinned_d2h_stream_ = nullptr;
+  CUevent pinned_d2h_events_[2] = {nullptr, nullptr};
+  void *pinned_d2h_buf_[2] = {nullptr, nullptr};
+  size_t pinned_d2h_chunk_bytes_ = 0;
+
   bool get_device_attribute(CUdevice_attribute attribute, int *value);
   int get_device_default_attribute(CUdevice_attribute attribute, const int default_value);
 };

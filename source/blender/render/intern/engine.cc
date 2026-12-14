@@ -326,8 +326,14 @@ static void render_result_to_bake(RenderEngine *engine, RenderResult *rr)
 
 /* Render Results */
 
-RenderResult *RE_engine_begin_result(
-    RenderEngine *engine, int x, int y, int w, int h, const char *layername, const char *viewname)
+static RenderResult *re_engine_begin_result_impl(RenderEngine *engine,
+                                                 int x,
+                                                 int y,
+                                                 int w,
+                                                 int h,
+                                                 const char *layername,
+                                                 const char *viewname,
+                                                 const bool zero_init)
 {
   if (engine->bake.targets) {
     RenderResult *result = render_result_from_bake(engine, x, y, w, h, layername);
@@ -365,7 +371,7 @@ RenderResult *RE_engine_begin_result(
   /* can be nullptr if we CLAMP the width or height to 0 */
   if (result) {
     render_result_clone_passes(re, result, viewname);
-    render_result_passes_allocated_ensure(result);
+    render_result_passes_allocated_ensure(result, zero_init);
 
     BLI_addtail(&engine->fullresult, result);
 
@@ -376,6 +382,18 @@ RenderResult *RE_engine_begin_result(
   }
 
   return result;
+}
+
+RenderResult *RE_engine_begin_result(
+    RenderEngine *engine, int x, int y, int w, int h, const char *layername, const char *viewname)
+{
+  return re_engine_begin_result_impl(engine, x, y, w, h, layername, viewname, true);
+}
+
+RenderResult *RE_engine_begin_result_uninitialized(
+    RenderEngine *engine, int x, int y, int w, int h, const char *layername, const char *viewname)
+{
+  return re_engine_begin_result_impl(engine, x, y, w, h, layername, viewname, false);
 }
 
 static void re_ensure_passes_allocated_thread_safe(Render *re)
@@ -454,16 +472,32 @@ void RE_engine_end_result(
   }
 
   if (!cancel || merge_results) {
+    bool moved_full = false;
     if (!(re->display->test_break() && (re->r.scemode & R_BUTS_PREVIEW))) {
-      re_ensure_passes_allocated_thread_safe(re);
-      render_result_merge(re->result, result);
+      BLI_rw_mutex_lock(&re->resultmutex, THREAD_LOCK_WRITE);
+      moved_full = render_result_merge_move_full(re->result, result);
+      if (!re->result->passes_allocated) {
+        render_result_passes_allocated_ensure(re->result);
+      }
+      BLI_rw_mutex_unlock(&re->resultmutex);
+      if (!moved_full) {
+        render_result_merge(re->result, result);
+      }
     }
 
     /* draw */
     if (!re->display->test_break()) {
-      result->renlay = static_cast<RenderLayer *>(
-          result->layers.first()); /* weak, draws first layer always */
-      re->display->display_update(result);
+      if (moved_full) {
+        RenderLayer *first_rlp = static_cast<RenderLayer *>(result->layers.first());
+        re->result->renlay = first_rlp ? RE_GetRenderLayer(re->result, first_rlp->name) :
+                                         static_cast<RenderLayer *>(re->result->layers.first());
+        re->display->display_update(re->result);
+      }
+      else {
+        result->renlay = static_cast<RenderLayer *>(
+            result->layers.first()); /* weak, draws first layer always */
+        re->display->display_update(result);
+      }
     }
   }
 

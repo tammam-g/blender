@@ -50,6 +50,11 @@ class PathTraceWorkGPU : public PathTraceWork {
   void cryptomatte_postproces() override;
   void denoise_volume_guiding_buffers() override;
 
+  DeviceQueue *get_device_queue() const override
+  {
+    return queue_.get();
+  }
+
  protected:
   void alloc_integrator_soa();
   void alloc_integrator_queue();

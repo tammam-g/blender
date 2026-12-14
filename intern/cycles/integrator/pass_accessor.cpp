@@ -62,7 +62,9 @@ PassAccessor::PassAccessor(const PassAccessInfo &pass_access_info,
 bool PassAccessor::get_render_tile_pixels(const RenderBuffers *render_buffers,
                                           const Destination &destination) const
 {
-  if (render_buffers == nullptr || render_buffers->buffer.data() == nullptr) {
+  if (render_buffers == nullptr ||
+      (render_buffers->buffer.data() == nullptr && render_buffers->buffer.device_pointer == 0))
+  {
     return false;
   }
 
@@ -119,7 +121,9 @@ bool PassAccessor::get_render_tile_pixels(const RenderBuffers *render_buffers,
                                           const BufferParams &buffer_params,
                                           const Destination &destination) const
 {
-  if (render_buffers == nullptr || render_buffers->buffer.data() == nullptr) {
+  if (render_buffers == nullptr ||
+      (render_buffers->buffer.data() == nullptr && render_buffers->buffer.device_pointer == 0))
+  {
     return false;
   }
 

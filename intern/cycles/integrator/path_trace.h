@@ -13,6 +13,7 @@
 #include "integrator/work_balancer.h"
 
 #include "session/buffers.h"
+#include "session/output_driver.h"
 
 #include "util/guiding.h"  // IWYU pragma: keep
 #include "util/thread.h"
@@ -153,6 +154,10 @@ class PathTrace {
    * Returns false if any of the accessor's `get_render_tile_pixels()` returned false. */
   bool get_render_tile_pixels(const PassAccessor &pass_accessor,
                               const PassAccessor::Destination &destination);
+
+  /* Fast GPU-side pass conversion + pipelined pinned D2H readback for all requested passes.
+   * Returns false if not applicable (e.g., CPU/multi-device/denoised), allowing fallback. */
+  bool get_render_tile_passes_gpu(vector<OutputDriver::Tile::PassRequest> &requests);
 
   /* Set pass data for baking. */
   bool set_render_tile_pixels(PassAccessor &pass_accessor, const PassAccessor::Source &source);

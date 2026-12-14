@@ -8,6 +8,7 @@
 #include "device/device.h"
 
 #include "integrator/pass_accessor.h"
+#include "integrator/pass_accessor_gpu.h"
 #include "integrator/path_trace_display.h"
 #include "integrator/path_trace_tile.h"
 #include "integrator/render_scheduler.h"
@@ -1233,6 +1234,165 @@ bool PathTrace::get_render_tile_pixels(const PassAccessor &pass_accessor,
   });
 
   return success;
+}
+
+bool PathTrace::get_render_tile_passes_gpu(vector<OutputDriver::Tile::PassRequest> &requests)
+{
+  if (requests.empty()) {
+    return true;
+  }
+  if (full_frame_state_.render_buffers != nullptr) {
+    return false;
+  }
+  if (big_tile_denoise_work_ && render_state_.has_denoised_result) {
+    return false;
+  }
+  if (path_trace_works_.size() != 1) {
+    return false;
+  }
+
+  PathTraceWork *work = path_trace_works_[0].get();
+  Device *work_device = work->get_device();
+  DeviceQueue *queue = work->get_device_queue();
+  RenderBuffers *buffers = work->get_render_buffers();
+  if (!work_device || !queue || !buffers || !work_device->supports_fast_d2h() ||
+      buffers->buffer.device_pointer == 0)
+  {
+    return false;
+  }
+
+  const BufferParams &buffer_params = buffers->params;
+  const int2 tile_size = get_render_tile_size();
+  if (buffer_params.window_width != tile_size.x || buffer_params.window_height != tile_size.y) {
+    return false;
+  }
+
+  const size_t num_pixels = static_cast<size_t>(buffer_params.window_width) *
+                            buffer_params.window_height;
+  if (num_pixels == 0) {
+    for (OutputDriver::Tile::PassRequest &req : requests) {
+      req.ok = true;
+    }
+    return true;
+  }
+
+  int max_channels = 0;
+  for (const OutputDriver::Tile::PassRequest &req : requests) {
+    if (req.num_channels > max_channels) {
+      max_channels = req.num_channels;
+    }
+  }
+  if (max_channels <= 0) {
+    return false;
+  }
+
+  device_only_memory<float> d_stage(work_device, "tile_pass_readback");
+  d_stage.alloc_to_device(num_pixels * static_cast<size_t>(max_channels));
+  if (d_stage.device_pointer == 0) {
+    return false;
+  }
+
+  const float exposure = buffer_params.exposure;
+  const int num_samples = get_num_render_tile_samples();
+  const bool has_denoised = has_denoised_result();
+
+  for (OutputDriver::Tile::PassRequest &req : requests) {
+    const BufferPass *pass = buffer_params.find_pass(req.name);
+    if (pass == nullptr) {
+      req.ok = false;
+      continue;
+    }
+
+    const bool has_denoised_for_pass = has_denoised || is_volume_guiding_pass(pass->type);
+    if (pass->mode == PassMode::DENOISED && !has_denoised_for_pass) {
+      pass = buffer_params.find_pass(pass->type);
+      if (pass == nullptr) {
+        req.ok = false;
+        continue;
+      }
+    }
+
+    pass = buffer_params.get_actual_display_pass(pass);
+    if (pass == nullptr) {
+      req.ok = false;
+      continue;
+    }
+
+    PassAccessor::PassAccessInfo pass_access_info(*pass);
+    pass_access_info.use_approximate_shadow_catcher =
+        buffer_params.use_approximate_shadow_catcher;
+    pass_access_info.use_approximate_shadow_catcher_background =
+        pass_access_info.use_approximate_shadow_catcher &&
+        !buffer_params.use_transparent_background;
+
+    const PassAccessorGPU pass_accessor(queue, pass_access_info, exposure, num_samples);
+    PassAccessor::Destination destination(nullptr, req.num_channels);
+    destination.d_pixels = d_stage.device_pointer;
+
+    if (!pass_accessor.get_render_tile_pixels(buffers, buffer_params, destination)) {
+      req.ok = false;
+      continue;
+    }
+
+    const size_t num_bytes = num_pixels * static_cast<size_t>(req.num_channels) * sizeof(float);
+    if (!work_device->copy_device_ptr_to_host_fast(req.pixels, d_stage.device_pointer, num_bytes))
+    {
+      d_stage.free();
+      return false;
+    }
+
+    /* Match PassAccessor::pad_pixels when the kernel writes fewer components than requested. */
+    const PassInfo pass_info = Pass::get_info(pass_access_info.type,
+                                              pass_access_info.mode,
+                                              pass_access_info.include_albedo,
+                                              pass_access_info.is_lightgroup);
+    int num_written_components = pass_info.num_components;
+    if (pass_info.num_components == 1) {
+      if (is_volume_guiding_pass(pass_access_info.type)) {
+        num_written_components = 3;
+      }
+    }
+    else if (pass_access_info.type != PASS_MOTION && pass_access_info.type != PASS_CRYPTOMATTE) {
+      if ((pass_info.divide_type != PASS_NONE || pass_info.direct_type != PASS_NONE ||
+           pass_info.indirect_type != PASS_NONE) &&
+          pass_access_info.mode != PassMode::DENOISED &&
+          !(pass_access_info.type == PASS_SHADOW_CATCHER_MATTE &&
+            pass_access_info.use_approximate_shadow_catcher) &&
+          !(pass_access_info.type == PASS_SHADOW_CATCHER &&
+            pass_access_info.mode != PassMode::DENOISED))
+      {
+        num_written_components = 4;
+      }
+      else if (pass_info.num_components == 3 &&
+               (pass_access_info.type == PASS_DIFFUSE_COLOR ||
+                pass_access_info.type == PASS_GLOSSY_COLOR ||
+                pass_access_info.type == PASS_TRANSMISSION_COLOR))
+      {
+        num_written_components = req.num_channels;
+      }
+    }
+
+    if (num_written_components < req.num_channels) {
+      const int dst_c = req.num_channels;
+      const int src_c = num_written_components;
+      float *dst_pixels = req.pixels;
+      parallel_for(static_cast<size_t>(0), num_pixels, [&](const size_t idx) {
+        float *pixel = dst_pixels + idx * dst_c;
+        if (dst_c >= 3 && src_c == 1) {
+          pixel[1] = pixel[0];
+          pixel[2] = pixel[0];
+        }
+        if (dst_c >= 4) {
+          pixel[3] = 1.0f;
+        }
+      });
+    }
+
+    req.ok = true;
+  }
+
+  d_stage.free();
+  return true;
 }
 
 bool PathTrace::set_render_tile_pixels(PassAccessor &pass_accessor,

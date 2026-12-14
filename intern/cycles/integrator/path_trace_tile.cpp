@@ -73,6 +73,14 @@ bool PathTraceTile::get_pass_pixels(const string_view pass_name,
   return path_trace_.get_render_tile_pixels(pass_accessor, destination);
 }
 
+void PathTraceTile::get_passes_pixels(vector<PassRequest> &requests) const
+{
+  if (!copied_from_device_ && path_trace_.get_render_tile_passes_gpu(requests)) {
+    return;
+  }
+  OutputDriver::Tile::get_passes_pixels(requests);
+}
+
 bool PathTraceTile::set_pass_pixels(const string_view pass_name,
                                     const int num_channels,
                                     const float *pixels) const

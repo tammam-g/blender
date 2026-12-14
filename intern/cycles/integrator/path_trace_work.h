@@ -13,6 +13,7 @@ CCL_NAMESPACE_BEGIN
 
 class BufferParams;
 class Device;
+class DeviceQueue;
 class DeviceScene;
 class Film;
 class PathTraceDisplay;
@@ -148,6 +149,12 @@ class PathTraceWork {
   Device *get_device() const
   {
     return device_;
+  }
+
+  /* Access to the device command queue when backed by a GPU device. */
+  virtual DeviceQueue *get_device_queue() const
+  {
+    return nullptr;
   }
 
 #if defined(WITH_PATH_GUIDING)

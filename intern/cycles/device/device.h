@@ -278,6 +278,18 @@ class Device {
   /* Return the real device pointer for mem on the given sub_device. */
   virtual device_ptr mem_device_ptr(const device_memory &mem, Device *sub_device);
 
+  /* Fast pipelined device-to-host copy using pinned staging buffers and parallel host writes. */
+  virtual bool supports_fast_d2h() const
+  {
+    return false;
+  }
+  virtual bool copy_device_ptr_to_host_fast(void * /*host_dst*/,
+                                            device_ptr /*device_src*/,
+                                            size_t /*num_bytes*/)
+  {
+    return false;
+  }
+
   virtual bool check_peer_access(Device * /*peer_device*/)
   {
     return false;

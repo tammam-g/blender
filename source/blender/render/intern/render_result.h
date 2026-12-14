@@ -41,7 +41,7 @@ struct RenderResult *render_result_new(struct Render *re,
                                        const char *layername,
                                        const char *viewname);
 
-void render_result_passes_allocated_ensure(struct RenderResult *rr);
+void render_result_passes_allocated_ensure(struct RenderResult *rr, bool zero_init = true);
 
 /**
  * From `imbuf`, if a handle was returned and
@@ -61,6 +61,7 @@ void render_result_views_new(struct RenderResult *rr, const struct RenderData *r
  * \note Is used within threads.
  */
 void render_result_merge(struct RenderResult *rr, struct RenderResult *rrpart);
+bool render_result_merge_move_full(struct RenderResult *rr, struct RenderResult *rrpart);
 
 /* Add Passes */
 

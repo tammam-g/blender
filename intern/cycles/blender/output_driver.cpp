@@ -8,6 +8,8 @@
 #include "IMB_imbuf_types.hh"
 #include "RE_engine.h"
 
+#include "util/tbb.h"
+
 CCL_NAMESPACE_BEGIN
 
 BlenderOutputDriver::BlenderOutputDriver(blender::RenderEngine &b_engine) : b_engine_(b_engine) {}
@@ -78,14 +80,15 @@ void BlenderOutputDriver::write_render_tile(const Tile &tile)
 {
   RE_engine_tile_highlight_clear_all(&b_engine_);
 
-  /* Get render result. */
-  blender::RenderResult *b_rr = RE_engine_begin_result(&b_engine_,
-                                                       tile.offset.x,
-                                                       tile.offset.y,
-                                                       tile.size.x,
-                                                       tile.size.y,
-                                                       tile.layer.c_str(),
-                                                       tile.view.c_str());
+  /* Get render result without paying single-threaded zero-initialization of pass buffers that
+   * Cycles is about to overwrite completely. */
+  blender::RenderResult *b_rr = RE_engine_begin_result_uninitialized(&b_engine_,
+                                                                     tile.offset.x,
+                                                                     tile.offset.y,
+                                                                     tile.size.x,
+                                                                     tile.size.y,
+                                                                     tile.layer.c_str(),
+                                                                     tile.view.c_str());
 
   /* Can happen if the intersected rectangle gives 0 width or height. */
   if (b_rr == nullptr) {
@@ -99,16 +102,50 @@ void BlenderOutputDriver::write_render_tile(const Tile &tile)
 
   blender::RenderLayer *b_rlay = b_rr->layers.first();
 
-  vector<float> pixels(static_cast<size_t>(tile.size.x) * tile.size.y * 4);
+  /* Write matching passes directly into each RenderPass ImBuf without a bounce buffer. */
+  vector<Tile::PassRequest> direct_requests;
+  vector<blender::RenderPass *> direct_passes;
+  vector<blender::RenderPass *> fallback_passes;
 
-  /* Copy each pass. */
   for (blender::RenderPass &b_pass : b_rlay->passes) {
-    if (!tile.get_pass_pixels(b_pass.name, b_pass.channels, pixels.data())) {
-      memset(pixels.data(), 0, pixels.size() * sizeof(float));
-    }
     if (b_pass.ibuf && b_pass.ibuf->float_data()) {
-      float *rect = b_pass.ibuf->float_data_for_write();
-      const size_t size_in_bytes = sizeof(float) * b_pass.rectx * b_pass.recty * b_pass.channels;
+      if (b_pass.rectx == tile.size.x && b_pass.recty == tile.size.y) {
+        Tile::PassRequest req;
+        req.name = b_pass.name;
+        req.num_channels = b_pass.channels;
+        req.pixels = b_pass.ibuf->float_data_for_write();
+        direct_requests.push_back(req);
+        direct_passes.push_back(&b_pass);
+      }
+      else {
+        fallback_passes.push_back(&b_pass);
+      }
+    }
+  }
+
+  if (!direct_requests.empty()) {
+    tile.get_passes_pixels(direct_requests);
+
+    for (size_t i = 0; i < direct_requests.size(); ++i) {
+      if (!direct_requests[i].ok) {
+        const blender::RenderPass *b_pass = direct_passes[i];
+        float *rect = direct_requests[i].pixels;
+        const size_t num_bytes = static_cast<size_t>(b_pass->rectx) * b_pass->recty *
+                                 b_pass->channels * sizeof(float);
+        memset(rect, 0, num_bytes);
+      }
+    }
+  }
+
+  if (!fallback_passes.empty()) {
+    vector<float> pixels(static_cast<size_t>(tile.size.x) * tile.size.y * 4);
+    for (blender::RenderPass *b_pass : fallback_passes) {
+      if (!tile.get_pass_pixels(b_pass->name, b_pass->channels, pixels.data())) {
+        memset(pixels.data(), 0, pixels.size() * sizeof(float));
+      }
+      float *rect = b_pass->ibuf->float_data_for_write();
+      const size_t size_in_bytes = sizeof(float) * b_pass->rectx * b_pass->recty *
+                                   b_pass->channels;
       memcpy(rect, pixels.data(), size_in_bytes);
     }
   }

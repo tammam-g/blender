@@ -7,6 +7,7 @@
 #include "util/math.h"
 #include "util/string.h"
 #include "util/types.h"
+#include "util/vector.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -40,9 +41,22 @@ class OutputDriver {
     const string layer;
     const string view;
 
+    struct PassRequest {
+      string_view name;
+      int num_channels = 0;
+      float *pixels = nullptr;
+      bool ok = false;
+    };
+
     virtual bool get_pass_pixels(const string_view pass_name,
                                  const int num_channels,
                                  float *pixels) const = 0;
+    virtual void get_passes_pixels(vector<PassRequest> &requests) const
+    {
+      for (PassRequest &req : requests) {
+        req.ok = get_pass_pixels(req.name, req.num_channels, req.pixels);
+      }
+    }
     virtual bool set_pass_pixels(const string_view pass_name,
                                  const int num_channels,
                                  const float *pixels) const = 0;
