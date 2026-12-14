@@ -500,30 +500,51 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
   int num_paths_limit = INT_MAX;
 
   if (kernel_creates_shadow_paths(kernel)) {
-    compact_shadow_paths();
+    const int num_active_shadow =
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE] +
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW] +
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW] +
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING];
+
+    /* Free reset when all shadow paths have drained — zero compaction cost. */
+    if (num_active_shadow == 0 && integrator_next_shadow_path_index_.data()[0] != 0) {
+      integrator_next_shadow_path_index_.data()[0] = 0;
+      queue_->zero_to_device(integrator_next_shadow_path_index_);
+    }
 
     /* Number of shadow paths that may be created for every scheduled path. */
     const int shadow_paths_per_path = kernel_creates_ao_paths(kernel) ? 2 : 1;
+    const int needed_shadow_paths = queue_counter->num_queued[kernel] * shadow_paths_per_path;
 
     int available_shadow_paths = max_num_paths_ - integrator_next_shadow_path_index_.data()[0];
 
-    if (available_shadow_paths < queue_counter->num_queued[kernel] * shadow_paths_per_path) {
-      if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE]) {
-        enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
-        return true;
+    if (available_shadow_paths < needed_shadow_paths) {
+      /* If only a tiny fraction of shadow slots are still active (e.g. deep transparent tail),
+       * compacting them is cheap and immediately restores full shadow buffer capacity. */
+      if (num_active_shadow > 0 && num_active_shadow <= 4096 &&
+          (max_num_paths_ - num_active_shadow) >= needed_shadow_paths)
+      {
+        compact_shadow_paths(true);
+        available_shadow_paths = max_num_paths_ - integrator_next_shadow_path_index_.data()[0];
       }
-      if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW]) {
-        enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
-        return true;
-      }
-      if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW]) {
-        enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
-        return true;
-      }
+      else {
+        /* Drain active shadow kernels first instead of paying the expensive DRAM-bound
+         * compact_shadow_states copy. Once drained to zero, next_shadow_path_index resets for
+         * free. */
+        if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE]) {
+          enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
+          return true;
+        }
+        if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW]) {
+          enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
+          return true;
+        }
+        if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW]) {
+          enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
+          return true;
+        }
 
-      /* Rare corner case where there are not even enough available shadow paths
-       * to run the kernel with 1 path, in this case we must force compaction. */
-      if (available_shadow_paths < shadow_paths_per_path) {
+        /* Only MNEE-pending shadow paths remain and space is still short: compact now. */
         compact_shadow_paths(true);
         available_shadow_paths = max_num_paths_ - integrator_next_shadow_path_index_.data()[0];
       }
