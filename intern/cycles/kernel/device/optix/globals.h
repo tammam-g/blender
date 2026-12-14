@@ -35,6 +35,9 @@ struct KernelParamsOptiX {
   int num_tiles;
   int max_tile_work_size;
 
+  /* Non-zero if any TLAS instance visibilityMask differs from object visibility & 0xFF. */
+  int tlas_requires_anyhit_visibility;
+
   /* Global scene data and textures */
   KernelData data;
 #define KERNEL_DATA_ARRAY(type, name) const type *name;

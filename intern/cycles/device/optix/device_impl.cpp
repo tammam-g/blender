@@ -16,6 +16,7 @@
 #  include "scene/object.h"
 #  include "scene/pointcloud.h"
 #  include "scene/scene.h"
+#  include "scene/shader.h"
 
 #  include "util/algorithm.h"
 #  include "util/debug.h"
@@ -102,6 +103,10 @@ OptiXDevice::OptiXDevice(const DeviceInfo &info, Stats &stats, Profiler &profile
 
   /* Allocate launch parameter buffer memory on device. */
   launch_params.alloc_to_device(1);
+  int default_anyhit_vis = 1;
+  update_launch_params(offsetof(KernelParamsOptiX, tlas_requires_anyhit_visibility),
+                       &default_anyhit_vis,
+                       sizeof(default_anyhit_vis));
 }
 
 OptiXDevice::~OptiXDevice()
@@ -410,7 +415,7 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   pipeline_options.usesMotionBlur = false;
   pipeline_options.traversableGraphFlags =
       OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
-  pipeline_options.numPayloadValues = 8;
+  pipeline_options.numPayloadValues = 7;
   pipeline_options.numAttributeValues = 2; /* u, v */
   pipeline_options.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
   pipeline_options.pipelineLaunchParamsVariableName = "kernel_params"; /* See globals.h */
@@ -620,23 +625,17 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   group_descs[PG_MISS].miss.module = optix_module;
   group_descs[PG_MISS].miss.entryFunctionName = "__miss__kernel_optix_miss";
   group_descs[PG_HITD].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-  group_descs[PG_HITD].hitgroup.moduleCH = optix_module;
-  group_descs[PG_HITD].hitgroup.entryFunctionNameCH = "__closesthit__kernel_optix_hit";
   group_descs[PG_HITD].hitgroup.moduleAH = optix_module;
   group_descs[PG_HITD].hitgroup.entryFunctionNameAH = "__anyhit__kernel_optix_visibility_test";
   group_descs[PG_HITS].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
   group_descs[PG_HITS].hitgroup.moduleAH = optix_module;
   group_descs[PG_HITS].hitgroup.entryFunctionNameAH = "__anyhit__kernel_optix_shadow_all_hit";
   group_descs[PG_HITV].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-  group_descs[PG_HITV].hitgroup.moduleCH = optix_module;
-  group_descs[PG_HITV].hitgroup.entryFunctionNameCH = "__closesthit__kernel_optix_hit";
   group_descs[PG_HITV].hitgroup.moduleAH = optix_module;
   group_descs[PG_HITV].hitgroup.entryFunctionNameAH = "__anyhit__kernel_optix_volume_test";
 
   OptixProgramGroupDesc ignore_desc = {};
   ignore_desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-  ignore_desc.hitgroup.moduleCH = optix_module;
-  ignore_desc.hitgroup.entryFunctionNameCH = "__closesthit__kernel_optix_ignore";
   ignore_desc.hitgroup.moduleAH = optix_module;
   ignore_desc.hitgroup.entryFunctionNameAH = "__anyhit__kernel_optix_ignore";
 
@@ -1466,6 +1465,22 @@ bool OptiXDevice::build_optix_bvh(BVHOptiX *bvh,
   return !have_error();
 }
 
+static bool geometry_has_transparent_shadow(const Geometry *geom)
+{
+  if (geom == nullptr || geom->has_volume) {
+    return true;
+  }
+  for (const Node *node : geom->get_used_shaders()) {
+    const Shader *shader = static_cast<const Shader *>(node);
+    if (shader == nullptr || shader->has_volume || shader->has_volume_connected ||
+        (shader->has_surface_transparent && shader->get_use_transparent_shadow()))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
 {
   const bool use_fast_trace_bvh = (bvh->params.bvh_type == BVH_TYPE_STATIC);
@@ -1616,7 +1631,6 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
         vertex_ptrs.push_back(base_ptr);
       }
 
-      /* Force a single any-hit call, so shadow record-all behavior works correctly. */
       unsigned int build_flags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
       OptixBuildInput build_input = {};
       if (hair->curve_shape != CURVE_RIBBON) {
@@ -1696,8 +1710,17 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
                               num_verts * step * sizeof(packed_float3));
       }
 
-      /* Force a single any-hit call, so shadow record-all behavior works correctly. */
-      unsigned int build_flags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
+      /* Only require single any-hit call when transparent shadows, volumes, SSS, or shader
+       * raytracing (AO/Bevel local hits) may record/count hits on this mesh. For purely opaque
+       * static meshes, omitting OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL allows OptiX to
+       * use spatial splits for faster RT-core traversal. */
+      const bool need_single_anyhit = !use_fast_trace_bvh ||
+                                      geometry_has_transparent_shadow(geom) ||
+                                      geom->has_surface_bssrdf ||
+                                      (shader_raytrace_module != nullptr);
+      unsigned int build_flags = need_single_anyhit ?
+                                     OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL :
+                                     OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
       OptixBuildInput build_input = {};
       build_input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
       build_input.triangleArray.vertexBuffers = (CUdeviceptr *)vertex_ptrs.data();
@@ -1831,6 +1854,7 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
       bvh_optix->motion_transform_data->alloc_to_device(total_motion_transform_size);
     }
 
+    int tlas_requires_anyhit_visibility = 0;
     for (Object *ob : bvh->objects) {
       /* Skip non-traceable objects. */
       if (!ob->is_traceable()) {
@@ -1862,6 +1886,7 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
       instance.visibilityMask = ob->visibility_for_tracing() & 0xFF;
 
       /* Have to have at least one bit in the mask, or else instance would always be culled. */
+      const uint exact_low_vis = instance.visibilityMask;
       if (0 == instance.visibilityMask) {
         instance.visibilityMask = 0xFF;
       }
@@ -1893,6 +1918,10 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
 
         /* Also skip point clouds in local trace calls. */
         instance.visibilityMask |= 4;
+      }
+
+      if (instance.visibilityMask != exact_low_vis) {
+        tlas_requires_anyhit_visibility = 1;
       }
       {
         /* Can disable __anyhit__kernel_optix_visibility_test by default (except for thick curves,
@@ -1999,6 +2028,9 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
       progress.set_error("Failed to build OptiX acceleration structure");
     }
     tlas_handle = bvh_optix->traversable_handle;
+    update_launch_params(offsetof(KernelParamsOptiX, tlas_requires_anyhit_visibility),
+                         &tlas_requires_anyhit_visibility,
+                         sizeof(tlas_requires_anyhit_visibility));
   }
 }
 

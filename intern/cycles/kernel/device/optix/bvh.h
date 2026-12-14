@@ -6,11 +6,9 @@
  *
  * Note on the payload registers.
  * Intersection and filtering functions might be sharing the same registers, even if it is not
- * very obvious from the trace/traverse call. The registers that have special meaning and are to
- * be kept "locked" to their meaning:
- *   uint p4 = visibility;
- *   uint p6 = pointer_pack_to_uint_0(ray);
- *   uint p7 = pointer_pack_to_uint_1(ray); */
+ * very obvious from the trace/traverse call. The register that has special meaning and is to
+ * be kept "locked" to its meaning:
+ *   uint p4 = visibility (or local_object for PG_HITL); */
 
 #pragma once
 
@@ -38,11 +36,6 @@ template<typename T> ccl_device_forceinline T *get_payload_ptr_2()
   return pointer_unpack_from_uint<T>(optixGetPayload_2(), optixGetPayload_3());
 }
 
-template<typename T> ccl_device_forceinline T *get_payload_ptr_6()
-{
-  return (T *)(((uint64_t)optixGetPayload_7() << 32) | optixGetPayload_6());
-}
-
 ccl_device_forceinline int get_object_id()
 {
 #ifdef __OBJECT_MOTION__
@@ -52,6 +45,61 @@ ccl_device_forceinline int get_object_id()
 #else
   return optixGetInstanceId();
 #endif
+}
+
+ccl_device_forceinline int get_hit_object_id()
+{
+#ifdef __OBJECT_MOTION__
+  return optixGetInstanceIdFromHandle(optixHitObjectGetTransformListHandle(0));
+#else
+  return optixHitObjectGetInstanceId();
+#endif
+}
+
+ccl_device_forceinline bool fill_intersection_from_hit_object(ccl_private Intersection *isect,
+                                                              const float ray_tmax)
+{
+  if (!optixHitObjectIsHit()) {
+    /* 'kernel_path_lamp_emission' checks intersection distance, so need to set it even on a miss. */
+    isect->t = ray_tmax;
+    isect->type = PRIMITIVE_NONE;
+    return false;
+  }
+
+  const int object = get_hit_object_id();
+  const int prim = optixHitObjectGetPrimitiveIndex();
+  const uint hit_kind = optixHitObjectGetHitKind();
+
+  isect->t = optixHitObjectGetRayTmax();
+  isect->object = object;
+
+  if (hit_kind == OPTIX_HIT_KIND_TRIANGLE_FRONT_FACE ||
+      hit_kind == OPTIX_HIT_KIND_TRIANGLE_BACK_FACE)
+  {
+    const float2 barycentrics = optixHitObjectGetTriangleBarycentrics();
+    isect->u = barycentrics.x;
+    isect->v = barycentrics.y;
+    isect->prim = prim;
+    isect->type = kernel_data_fetch(objects, object).primitive_type;
+  }
+#ifdef __HAIR__
+  else if (hit_kind != CUSTOM_PRIMITIVE_HIT_KIND_POINT) {
+    const KernelCurveSegment segment = kernel_data_fetch(curve_segments, prim);
+    isect->u = __uint_as_float(optixHitObjectGetAttribute_0());
+    isect->v = __uint_as_float(optixHitObjectGetAttribute_1());
+    isect->prim = segment.prim;
+    isect->type = segment.type;
+  }
+#endif
+  else {
+    kernel_assert(hit_kind == CUSTOM_PRIMITIVE_HIT_KIND_POINT);
+    isect->u = 0.0f;
+    isect->v = 0.0f;
+    isect->prim = prim;
+    isect->type = kernel_data_fetch(objects, object).primitive_type;
+  }
+
+  return true;
 }
 
 ccl_device_forceinline Intersection get_intersection()
@@ -93,19 +141,12 @@ ccl_device_forceinline Intersection get_intersection()
 
 /* Hit/miss functions. */
 
-extern "C" __global__ void __miss__kernel_optix_miss()
-{
-  /* 'kernel_path_lamp_emission' checks intersection distance, so need to set it even on a miss. */
-  optixSetPayload_0(__float_as_uint(optixGetRayTmax()));
-  optixSetPayload_5(PRIMITIVE_NONE);
-}
+extern "C" __global__ void __miss__kernel_optix_miss() {}
 
 extern "C" __global__ void __anyhit__kernel_optix_ignore()
 {
   return optixIgnoreIntersection();
 }
-
-extern "C" __global__ void __closesthit__kernel_optix_ignore() {}
 
 extern "C" __global__ void __anyhit__kernel_optix_local_hit()
 {
@@ -124,8 +165,7 @@ extern "C" __global__ void __anyhit__kernel_optix_local_hit()
   }
 
   const int prim = optixGetPrimitiveIndex();
-  ccl_private Ray *const ray = get_payload_ptr_6<Ray>();
-  if (intersection_skip_self_local(ray->self, prim)) {
+  if (prim == (int)optixGetPayload_6() /* self.prim */) {
     return optixIgnoreIntersection();
   }
 
@@ -149,8 +189,8 @@ extern "C" __global__ void __anyhit__kernel_optix_local_hit()
   Intersection *isect = &local_isect->hits[hit_index];
   isect->t = isect_t;
   isect->prim = prim;
-  isect->object = get_object_id();
-  isect->type = kernel_data_fetch(objects, isect->object).primitive_type;
+  isect->object = object;
+  isect->type = kernel_data_fetch(objects, object).primitive_type;
 
   const float2 barycentrics = optixGetTriangleBarycentrics();
   isect->u = barycentrics.x;
@@ -177,12 +217,21 @@ extern "C" __global__ void __anyhit__kernel_optix_shadow_all_hit()
 
   ccl_private BVHShadowAllPayload *payload = get_payload_ptr_0<BVHShadowAllPayload>();
   const uint ray_visibility = optixGetPayload_4();
-  ccl_private Ray *const ray = get_payload_ptr_6<Ray>();
+
+  RaySelfPrimitives ray_self;
+  ray_self.object = (int)optixGetPayload_2();
+  ray_self.prim = (int)optixGetPayload_3();
+  ray_self.light_object = (int)optixGetPayload_5();
+  ray_self.light_prim = (int)optixGetPayload_6();
 
   Intersection isect = get_intersection();
-  if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_ALL>(
-          kg, payload->state, *payload, ray->self, ray_visibility, isect))
-  {
+  const bool keep_tracing =
+      (!kernel_params.tlas_requires_anyhit_visibility && (ray_visibility & ~0xFFu) == 0) ?
+          bvh_shadow_all_anyhit_filter<ISECT_TEST_SHADOW_LINKING | ISECT_TEST_SELF_SHADOW>(
+              kg, payload->state, *payload, ray_self, ray_visibility, isect) :
+          bvh_shadow_all_anyhit_filter<ISECT_TEST_ALL>(
+              kg, payload->state, *payload, ray_self, ray_visibility, isect);
+  if (!keep_tracing) {
     optixTerminateRay();
     return;
   }
@@ -222,87 +271,80 @@ extern "C" __global__ void __anyhit__kernel_optix_volume_test()
 
   const int object = get_object_id();
   const int prim = optixGetPrimitiveIndex();
-  ccl_private Ray *const ray = get_payload_ptr_6<Ray>();
   const uint ray_visibility = optixGetPayload_4();
 
-  if (bvh_volume_anyhit_triangle_filter(kg, object, prim, ray->self, ray_visibility)) {
+  RaySelfPrimitives ray_self;
+  ray_self.object = (int)optixGetPayload_0();
+  ray_self.prim = (int)optixGetPayload_1();
+  ray_self.light_object = OBJECT_NONE;
+  ray_self.light_prim = PRIM_NONE;
+
+  const bool ignore =
+      (!kernel_params.tlas_requires_anyhit_visibility && (ray_visibility & ~0xFFu) == 0) ?
+          bvh_volume_anyhit_triangle_filter<false>(kg, object, prim, ray_self, ray_visibility) :
+          bvh_volume_anyhit_triangle_filter<true>(kg, object, prim, ray_self, ray_visibility);
+  if (ignore) {
     return optixIgnoreIntersection();
   }
 }
 
 extern "C" __global__ void __anyhit__kernel_optix_visibility_test()
 {
-  const uint object = get_object_id();
+  const int object = get_object_id();
   const uint visibility = optixGetPayload_4();
 #ifdef __VISIBILITY_FLAG__
-  if ((kernel_data_fetch(objects, object).visibility & visibility) == 0) {
-    return optixIgnoreIntersection();
+  if (kernel_params.tlas_requires_anyhit_visibility || (visibility & ~0xFFu) != 0) {
+    if ((kernel_data_fetch(objects, object).visibility & visibility) == 0) {
+      return optixIgnoreIntersection();
+    }
   }
 #endif
 
-  int prim = optixGetPrimitiveIndex();
-  if (optixIsTriangleHit()) {
-    /* Triangle. */
-  }
-#ifdef __HAIR__
-  else if (optixGetHitKind() != CUSTOM_PRIMITIVE_HIT_KIND_POINT) {
-    /* Curve. */
-    prim = kernel_data_fetch(curve_segments, prim).prim;
-  }
-#endif
-
-  ccl_private Ray *const ray = get_payload_ptr_6<Ray>();
+  const int self_object = (int)optixGetPayload_0();
 
   if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) {
+    const int light_object = (int)optixGetPayload_2();
 #ifdef __SHADOW_LINKING__
-    if (intersection_skip_shadow_link(nullptr, ray->self, object)) {
-      return optixIgnoreIntersection();
+    if (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_LINKING) {
+      RaySelfPrimitives self;
+      self.light_object = light_object;
+      if (intersection_skip_shadow_link(nullptr, self, object)) {
+        return optixIgnoreIntersection();
+      }
     }
 #endif
 
-    if (intersection_skip_self_shadow(ray->self, object, prim)) {
-      return optixIgnoreIntersection();
+    if (object == self_object || object == light_object) {
+      int prim = optixGetPrimitiveIndex();
+#ifdef __HAIR__
+      if (!optixIsTriangleHit() && optixGetHitKind() != CUSTOM_PRIMITIVE_HIT_KIND_POINT) {
+        prim = kernel_data_fetch(curve_segments, prim).prim;
+      }
+#endif
+      const int self_prim = (int)optixGetPayload_1();
+      const int light_prim = (int)optixGetPayload_3();
+      if ((object == self_object && prim == self_prim) ||
+          (object == light_object && prim == light_prim))
+      {
+        return optixIgnoreIntersection();
+      }
     }
-    else {
-      /* Shadow ray early termination. */
-      return optixTerminateRay();
-    }
+    /* Shadow ray early termination. */
+    return optixTerminateRay();
   }
   else {
-    if (intersection_skip_self(ray->self, object, prim)) {
-      return optixIgnoreIntersection();
+    if (object == self_object) {
+      int prim = optixGetPrimitiveIndex();
+#ifdef __HAIR__
+      if (!optixIsTriangleHit() && optixGetHitKind() != CUSTOM_PRIMITIVE_HIT_KIND_POINT) {
+        prim = kernel_data_fetch(curve_segments, prim).prim;
+      }
+#endif
+      const int self_prim = (int)optixGetPayload_1();
+      if (prim == self_prim) {
+        return optixIgnoreIntersection();
+      }
     }
-  }
-}
-
-extern "C" __global__ void __closesthit__kernel_optix_hit()
-{
-  const int object = get_object_id();
-  const int prim = optixGetPrimitiveIndex();
-
-  optixSetPayload_0(__float_as_uint(optixGetRayTmax())); /* Intersection distance */
-  optixSetPayload_4(object);
-
-  if (optixIsTriangleHit()) {
-    const float2 barycentrics = optixGetTriangleBarycentrics();
-    optixSetPayload_1(__float_as_uint(barycentrics.x));
-    optixSetPayload_2(__float_as_uint(barycentrics.y));
-    optixSetPayload_3(prim);
-    optixSetPayload_5(kernel_data_fetch(objects, object).primitive_type);
-  }
-  else if (optixGetHitKind() != CUSTOM_PRIMITIVE_HIT_KIND_POINT) {
-    const KernelCurveSegment segment = kernel_data_fetch(curve_segments, prim);
-    optixSetPayload_1(optixGetAttribute_0()); /* Same as 'optixGetCurveParameter()' */
-    optixSetPayload_2(optixGetAttribute_1());
-    optixSetPayload_3(segment.prim);
-    optixSetPayload_5(segment.type);
-  }
-  else {
-    kernel_assert(optixGetHitKind() == CUSTOM_PRIMITIVE_HIT_KIND_POINT);
-    optixSetPayload_1(0);
-    optixSetPayload_2(0);
-    optixSetPayload_3(prim);
-    optixSetPayload_5(kernel_data_fetch(objects, object).primitive_type);
   }
 }
 
@@ -395,79 +437,29 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
                                           const uint visibility,
                                           ccl_private Intersection *isect)
 {
-  /* Note: some registers have hardcoded meaning.
-   * Be careful when changing the values here. See the note at the top of this file for more
-   * details. */
-  uint p0 = 0;
-  uint p1 = 0;
-  uint p2 = 0;
-  uint p3 = 0;
+  /* Note: p4 is locked to visibility (used by custom primitive intersection shaders). */
+  uint p0 = (uint)ray->self.object;
+  uint p1 = (uint)ray->self.prim;
+  uint p2 = (uint)ray->self.light_object;
+  uint p3 = (uint)ray->self.light_prim;
   uint p4 = visibility;
-  uint p5 = PRIMITIVE_NONE;
-  uint p6 = pointer_pack_to_uint_0(ray);
-  uint p7 = pointer_pack_to_uint_1(ray);
 
   uint ray_mask = visibility & 0xFF;
-  uint ray_flags = OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
+  const bool hardware_vis_exact = !kernel_params.tlas_requires_anyhit_visibility &&
+                                  (visibility & ~0xFFu) == 0;
+  const bool is_opaque_shadow = (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) != 0;
+  const bool no_self = (ray->self.object == OBJECT_NONE) &&
+                       (!is_opaque_shadow || ray->self.light_object == OBJECT_NONE);
+  const bool can_disable_anyhit =
+      hardware_vis_exact && no_self &&
+      (!is_opaque_shadow || !(kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_LINKING));
+
+  uint ray_flags = can_disable_anyhit ? OPTIX_RAY_FLAG_DISABLE_ANYHIT :
+                                        OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
   if (0 == ray_mask && (visibility & ~0xFF) != 0) {
     ray_mask = 0xFF;
   }
-  else if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) {
-    ray_flags |= OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT;
-  }
-
-  optixTrace(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
-             ray->P,
-             ray->D,
-             ray->tmin,
-             ray->tmax,
-             ray->time,
-             ray_mask,
-             ray_flags,
-             0, /* SBT offset for PG_HITD */
-             0,
-             0,
-             p0,
-             p1,
-             p2,
-             p3,
-             p4,
-             p5,
-             p6,
-             p7);
-
-  isect->t = __uint_as_float(p0);
-  isect->u = __uint_as_float(p1);
-  isect->v = __uint_as_float(p2);
-  isect->prim = p3;
-  isect->object = p4;
-  isect->type = p5;
-
-  return p5 != PRIMITIVE_NONE;
-}
-
-ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
-                                                 const ccl_private Ray *ray,
-                                                 const uint visibility)
-{
-  /* Note: some registers have hardcoded meaning.
-   * Be careful when changing the values here. See the note at the top of this file for more
-   * details. */
-  uint p0 = 0;
-  uint p1 = 0;
-  uint p2 = 0;
-  uint p3 = 0;
-  uint p4 = visibility;
-  uint p5 = PRIMITIVE_NONE;
-  uint p6 = pointer_pack_to_uint_0(ray);
-  uint p7 = pointer_pack_to_uint_1(ray);
-
-  uint ray_mask = visibility & 0xFF;
-  uint ray_flags = OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
-  if (0 == ray_mask && (visibility & ~0xFF) != 0) {
-    ray_mask = 0xFF;
-  }
-  else if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) {
+  else if (is_opaque_shadow) {
     ray_flags |= OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT;
   }
 
@@ -486,10 +478,57 @@ ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
                 p1,
                 p2,
                 p3,
-                p4,
-                p5,
-                p6,
-                p7);
+                p4);
+
+  return fill_intersection_from_hit_object(isect, ray->tmax);
+}
+
+ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
+                                                 const ccl_private Ray *ray,
+                                                 const uint visibility)
+{
+  /* Note: p4 is locked to visibility (used by custom primitive intersection shaders). */
+  uint p0 = (uint)ray->self.object;
+  uint p1 = (uint)ray->self.prim;
+  uint p2 = (uint)ray->self.light_object;
+  uint p3 = (uint)ray->self.light_prim;
+  uint p4 = visibility;
+
+  uint ray_mask = visibility & 0xFF;
+  const bool hardware_vis_exact = !kernel_params.tlas_requires_anyhit_visibility &&
+                                  (visibility & ~0xFFu) == 0;
+  const bool is_opaque_shadow = (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) != 0;
+  const bool no_self = (ray->self.object == OBJECT_NONE) &&
+                       (!is_opaque_shadow || ray->self.light_object == OBJECT_NONE);
+  const bool can_disable_anyhit =
+      hardware_vis_exact && no_self &&
+      (!is_opaque_shadow || !(kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_LINKING));
+
+  uint ray_flags = can_disable_anyhit ? OPTIX_RAY_FLAG_DISABLE_ANYHIT :
+                                        OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
+  if (0 == ray_mask && (visibility & ~0xFF) != 0) {
+    ray_mask = 0xFF;
+  }
+  else if (is_opaque_shadow) {
+    ray_flags |= OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT;
+  }
+
+  optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
+                ray->P,
+                ray->D,
+                ray->tmin,
+                ray->tmax,
+                ray->time,
+                ray_mask,
+                ray_flags,
+                0, /* SBT offset for PG_HITD */
+                0,
+                0,
+                p0,
+                p1,
+                p2,
+                p3,
+                p4);
 
   return optixHitObjectIsHit();
 }
@@ -503,19 +542,14 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
                                                 ccl_private uint *lcg_state,
                                                 const int max_hits)
 {
-  /* Note: some registers have hardcoded meaning.
-   * Be careful when changing the values here. See the note at the top of this file for more
-   * details. */
   uint p0 = pointer_pack_to_uint_0(lcg_state);
   uint p1 = pointer_pack_to_uint_1(lcg_state);
   uint p2 = pointer_pack_to_uint_0(local_isect);
   uint p3 = pointer_pack_to_uint_1(local_isect);
   uint p4 = local_object;
-  uint p6 = pointer_pack_to_uint_0(ray);
-  uint p7 = pointer_pack_to_uint_1(ray);
-
   /* Is set to zero on miss or if ray is aborted, so can be used as return value. */
   uint p5 = max_hits;
+  uint p6 = (uint)ray->self.prim;
 
   if (local_isect) {
     local_isect->num_hits = 0; /* Initialize hit count to zero. */
@@ -538,8 +572,7 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
                 p3,
                 p4,
                 p5,
-                p6,
-                p7);
+                p6);
 
   return p5;
 }
@@ -551,17 +584,14 @@ ccl_device_intersect void scene_intersect_shadow_all_optix(
     const uint ray_visibility,
     ccl_private BVHShadowAllPayload &ccl_restrict payload)
 {
-  /* Note: some registers have hardcoded meaning.
-   * Be careful when changing the values here. See the note at the top of this file for more
-   * details. */
+  /* Note: p4 is locked to visibility (used by custom primitive intersection shaders). */
   uint p0 = pointer_pack_to_uint_0(&payload);
   uint p1 = pointer_pack_to_uint_1(&payload);
-  uint p2 = 0;
-  uint p3 = 0;
+  uint p2 = (uint)ray->self.object;
+  uint p3 = (uint)ray->self.prim;
   uint p4 = ray_visibility;
-  uint p5 = 0;
-  uint p6 = pointer_pack_to_uint_0(ray);
-  uint p7 = pointer_pack_to_uint_1(ray);
+  uint p5 = (uint)ray->self.light_object;
+  uint p6 = (uint)ray->self.light_prim;
 
   uint ray_mask = ray_visibility & 0xFF;
   if (0 == ray_mask && (ray_visibility & ~0xFF) != 0) {
@@ -586,8 +616,7 @@ ccl_device_intersect void scene_intersect_shadow_all_optix(
                 p3,
                 p4,
                 p5,
-                p6,
-                p7);
+                p6);
 }
 #endif
 
@@ -597,52 +626,37 @@ ccl_device_intersect bool scene_intersect_volume(KernelGlobals kg,
                                                  ccl_private Intersection *isect,
                                                  const uint visibility)
 {
-  /* Note: some registers have hardcoded meaning.
-   * Be careful when changing the values here. See the note at the top of this file for more
-   * details. */
-  uint p0 = 0;
-  uint p1 = 0;
+  /* Note: p4 is locked to visibility (used by custom primitive intersection shaders). */
+  uint p0 = (uint)ray->self.object;
+  uint p1 = (uint)ray->self.prim;
   uint p2 = 0;
   uint p3 = 0;
   uint p4 = visibility;
-  uint p5 = PRIMITIVE_NONE;
-  uint p6 = pointer_pack_to_uint_0(ray);
-  uint p7 = pointer_pack_to_uint_1(ray);
 
   uint ray_mask = visibility & 0xFF;
   if (0 == ray_mask && (visibility & ~0xFF) != 0) {
     ray_mask = 0xFF;
   }
 
-  optixTrace(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
-             ray->P,
-             ray->D,
-             ray->tmin,
-             ray->tmax,
-             ray->time,
-             ray_mask,
-             /* Need to always call into __anyhit__kernel_optix_volume_test. */
-             OPTIX_RAY_FLAG_ENFORCE_ANYHIT,
-             3, /* SBT offset for PG_HITV */
-             0,
-             0,
-             p0,
-             p1,
-             p2,
-             p3,
-             p4,
-             p5,
-             p6,
-             p7);
+  optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
+                ray->P,
+                ray->D,
+                ray->tmin,
+                ray->tmax,
+                ray->time,
+                ray_mask,
+                /* Need to always call into __anyhit__kernel_optix_volume_test. */
+                OPTIX_RAY_FLAG_ENFORCE_ANYHIT,
+                3, /* SBT offset for PG_HITV */
+                0,
+                0,
+                p0,
+                p1,
+                p2,
+                p3,
+                p4);
 
-  isect->t = __uint_as_float(p0);
-  isect->u = __uint_as_float(p1);
-  isect->v = __uint_as_float(p2);
-  isect->prim = p3;
-  isect->object = p4;
-  isect->type = p5;
-
-  return p5 != PRIMITIVE_NONE;
+  return fill_intersection_from_hit_object(isect, ray->tmax);
 }
 #endif
 
