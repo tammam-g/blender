@@ -407,16 +407,106 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     module_options.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
   }
 
-  module_options.boundValues = nullptr;
-  module_options.numBoundValues = 0;
-  module_options.payloadTypes = nullptr;
-  module_options.numPayloadTypes = 0;
+  /* Bind scene-constant feature flags at OptiX module compile time so OptiX JIT can
+   * constant-fold and dead-code-eliminate unused ray-tracing features (shadow linking,
+   * caustics, volumes, transparent shadows, shadow catcher). */
+  const uint64_t bound_kernel_features = kernel_features;
+  const int bound_zero = 0;
+  OptixModuleCompileBoundValueEntry bound_values[5] = {};
+  unsigned int num_bound_values = 0;
+  bound_values[num_bound_values++] = {
+      offsetof(KernelParamsOptiX, data) + offsetof(KernelData, kernel_features),
+      sizeof(bound_kernel_features),
+      &bound_kernel_features,
+      "kernel_features",
+  };
+  if (!(kernel_features & KERNEL_FEATURE_VOLUME)) {
+    bound_values[num_bound_values++] = {
+        offsetof(KernelParamsOptiX, data) + offsetof(KernelData, integrator) +
+            offsetof(KernelIntegrator, use_volumes),
+        sizeof(bound_zero),
+        &bound_zero,
+        "use_volumes",
+    };
+  }
+  if (!(kernel_features & KERNEL_FEATURE_MNEE)) {
+    bound_values[num_bound_values++] = {
+        offsetof(KernelParamsOptiX, data) + offsetof(KernelData, integrator) +
+            offsetof(KernelIntegrator, use_caustics),
+        sizeof(bound_zero),
+        &bound_zero,
+        "use_caustics",
+    };
+  }
+  if (!(kernel_features & KERNEL_FEATURE_SHADOW_CATCHER)) {
+    bound_values[num_bound_values++] = {
+        offsetof(KernelParamsOptiX, data) + offsetof(KernelData, integrator) +
+            offsetof(KernelIntegrator, has_shadow_catcher),
+        sizeof(bound_zero),
+        &bound_zero,
+        "has_shadow_catcher",
+    };
+  }
+  if (!(kernel_features & (KERNEL_FEATURE_TRANSPARENT | KERNEL_FEATURE_VOLUME))) {
+    bound_values[num_bound_values++] = {
+        offsetof(KernelParamsOptiX, data) + offsetof(KernelData, integrator) +
+            offsetof(KernelIntegrator, transparent_shadows),
+        sizeof(bound_zero),
+        &bound_zero,
+        "transparent_shadows",
+    };
+  }
+
+  /* Explicit per-program payload semantics allow OptiX to avoid preserving write-only
+   * payload registers across traversal, lowering register pressure. */
+  const unsigned int payload_sem_hitd[5] = {
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_IS_READ |
+          OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+  };
+  const unsigned int payload_sem_hits[7] = {
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_IS_READ |
+          OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+  };
+  const unsigned int payload_sem_hitl[7] = {
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_READ_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ_WRITE,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+  };
+  const unsigned int payload_sem_hitv[3] = {
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+  };
+  OptixPayloadType payload_types[4] = {};
+  payload_types[0] = {5, payload_sem_hitd};
+  payload_types[1] = {7, payload_sem_hits};
+  payload_types[2] = {7, payload_sem_hitl};
+  payload_types[3] = {3, payload_sem_hitv};
+
+  module_options.boundValues = bound_values;
+  module_options.numBoundValues = num_bound_values;
+  module_options.payloadTypes = payload_types;
+  module_options.numPayloadTypes = 4;
 
   /* Default to no motion blur and two-level graph, since it is the fastest option. */
   pipeline_options.usesMotionBlur = false;
   pipeline_options.traversableGraphFlags =
       OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
-  pipeline_options.numPayloadValues = 7;
+  pipeline_options.numPayloadValues = 0; /* Specified via module_options.payloadTypes. */
   pipeline_options.numAttributeValues = 2; /* u, v */
   pipeline_options.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
   pipeline_options.pipelineLaunchParamsVariableName = "kernel_params"; /* See globals.h */
@@ -635,12 +725,23 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   group_descs[PG_HITV].hitgroup.moduleAH = optix_module;
   group_descs[PG_HITV].hitgroup.entryFunctionNameAH = "__anyhit__kernel_optix_volume_test";
 
-  OptixProgramGroupDesc ignore_desc = {};
-  ignore_desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-  ignore_desc.hitgroup.moduleAH = optix_module;
-  ignore_desc.hitgroup.entryFunctionNameAH = "__anyhit__kernel_optix_ignore";
+  OptixProgramGroupDesc ignore_local_desc = {};
+  ignore_local_desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+  ignore_local_desc.hitgroup.moduleAH = optix_module;
+  ignore_local_desc.hitgroup.entryFunctionNameAH = "__anyhit__kernel_optix_ignore_local";
+
+  OptixProgramGroupDesc ignore_volume_desc = {};
+  ignore_volume_desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+  ignore_volume_desc.hitgroup.moduleAH = optix_module;
+  ignore_volume_desc.hitgroup.entryFunctionNameAH = "__anyhit__kernel_optix_ignore_volume";
 
   if (kernel_features & KERNEL_FEATURE_HAIR_THICK) {
+    OptixModuleCompileOptions builtin_module_options = module_options;
+    builtin_module_options.boundValues = nullptr;
+    builtin_module_options.numBoundValues = 0;
+    builtin_module_options.payloadTypes = nullptr;
+    builtin_module_options.numPayloadTypes = 0;
+
     /* Built-in thick curve intersection. */
     OptixBuiltinISOptions builtin_options = {};
     builtin_options.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM;
@@ -649,8 +750,11 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     builtin_options.curveEndcapFlags = OPTIX_CURVE_ENDCAP_DEFAULT; /* Disable end-caps. */
     builtin_options.usesMotionBlur = false;
 
-    optix_assert(optixBuiltinISModuleGet(
-        context, &module_options, &pipeline_options, &builtin_options, &builtin_modules[0]));
+    optix_assert(optixBuiltinISModuleGet(context,
+                                         &builtin_module_options,
+                                         &pipeline_options,
+                                         &builtin_options,
+                                         &builtin_modules[0]));
 
     group_descs[PG_HITD].hitgroup.moduleIS = builtin_modules[0];
     group_descs[PG_HITD].hitgroup.entryFunctionNameIS = nullptr;
@@ -660,8 +764,11 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     if (pipeline_options.usesMotionBlur) {
       builtin_options.usesMotionBlur = true;
 
-      optix_assert(optixBuiltinISModuleGet(
-          context, &module_options, &pipeline_options, &builtin_options, &builtin_modules[1]));
+      optix_assert(optixBuiltinISModuleGet(context,
+                                           &builtin_module_options,
+                                           &pipeline_options,
+                                           &builtin_options,
+                                           &builtin_modules[1]));
 
       group_descs[PG_HITD_MOTION] = group_descs[PG_HITD];
       group_descs[PG_HITD_MOTION].hitgroup.moduleIS = builtin_modules[1];
@@ -672,28 +779,34 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     builtin_options.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR;
     builtin_options.usesMotionBlur = false;
 
-    optix_assert(optixBuiltinISModuleGet(
-        context, &module_options, &pipeline_options, &builtin_options, &builtin_modules[2]));
+    optix_assert(optixBuiltinISModuleGet(context,
+                                         &builtin_module_options,
+                                         &pipeline_options,
+                                         &builtin_options,
+                                         &builtin_modules[2]));
 
     group_descs[PG_HITD_CURVE_LINEAR] = group_descs[PG_HITD];
     group_descs[PG_HITD_CURVE_LINEAR].hitgroup.moduleIS = builtin_modules[2];
     group_descs[PG_HITS_CURVE_LINEAR] = group_descs[PG_HITS];
     group_descs[PG_HITS_CURVE_LINEAR].hitgroup.moduleIS = builtin_modules[2];
-    group_descs[PG_HITV_CURVE_LINEAR] = ignore_desc;
-    group_descs[PG_HITL_CURVE_LINEAR] = ignore_desc;
+    group_descs[PG_HITV_CURVE_LINEAR] = ignore_volume_desc;
+    group_descs[PG_HITL_CURVE_LINEAR] = ignore_local_desc;
 
     if (pipeline_options.usesMotionBlur) {
       builtin_options.usesMotionBlur = true;
 
-      optix_assert(optixBuiltinISModuleGet(
-          context, &module_options, &pipeline_options, &builtin_options, &builtin_modules[3]));
+      optix_assert(optixBuiltinISModuleGet(context,
+                                           &builtin_module_options,
+                                           &pipeline_options,
+                                           &builtin_options,
+                                           &builtin_modules[3]));
 
       group_descs[PG_HITD_CURVE_LINEAR_MOTION] = group_descs[PG_HITD_CURVE_LINEAR];
       group_descs[PG_HITD_CURVE_LINEAR_MOTION].hitgroup.moduleIS = builtin_modules[3];
       group_descs[PG_HITS_CURVE_LINEAR_MOTION] = group_descs[PG_HITS_CURVE_LINEAR];
       group_descs[PG_HITS_CURVE_LINEAR_MOTION].hitgroup.moduleIS = builtin_modules[3];
-      group_descs[PG_HITV_CURVE_LINEAR_MOTION] = ignore_desc;
-      group_descs[PG_HITL_CURVE_LINEAR_MOTION] = ignore_desc;
+      group_descs[PG_HITV_CURVE_LINEAR_MOTION] = ignore_volume_desc;
+      group_descs[PG_HITL_CURVE_LINEAR_MOTION] = ignore_local_desc;
     }
   }
   if (kernel_features & KERNEL_FEATURE_HAIR_RIBBON) {
@@ -708,8 +821,8 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     group_descs[PG_HITS_CURVE_RIBBON].hitgroup.moduleIS = optix_module;
     group_descs[PG_HITS_CURVE_RIBBON].hitgroup.entryFunctionNameIS =
         "__intersection__curve_ribbon";
-    group_descs[PG_HITV_CURVE_RIBBON] = ignore_desc;
-    group_descs[PG_HITL_CURVE_RIBBON] = ignore_desc;
+    group_descs[PG_HITV_CURVE_RIBBON] = ignore_volume_desc;
+    group_descs[PG_HITL_CURVE_RIBBON] = ignore_local_desc;
   }
 
   if (kernel_features & KERNEL_FEATURE_POINTCLOUD) {
@@ -721,8 +834,8 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
     group_descs[PG_HITS_POINTCLOUD].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
     group_descs[PG_HITS_POINTCLOUD].hitgroup.moduleIS = optix_module;
     group_descs[PG_HITS_POINTCLOUD].hitgroup.entryFunctionNameIS = "__intersection__point";
-    group_descs[PG_HITV_POINTCLOUD] = ignore_desc;
-    group_descs[PG_HITL_POINTCLOUD] = ignore_desc;
+    group_descs[PG_HITV_POINTCLOUD] = ignore_volume_desc;
+    group_descs[PG_HITL_POINTCLOUD] = ignore_local_desc;
   }
 
   /* Add hit group for local intersections. */

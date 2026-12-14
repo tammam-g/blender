@@ -141,15 +141,26 @@ ccl_device_forceinline Intersection get_intersection()
 
 /* Hit/miss functions. */
 
-extern "C" __global__ void __miss__kernel_optix_miss() {}
-
-extern "C" __global__ void __anyhit__kernel_optix_ignore()
+extern "C" __global__ void __miss__kernel_optix_miss()
 {
+  optixSetPayloadTypes(OPTIX_PAYLOAD_TYPE_ID_0);
+}
+
+extern "C" __global__ void __anyhit__kernel_optix_ignore_local()
+{
+  optixSetPayloadTypes(OPTIX_PAYLOAD_TYPE_ID_2);
+  return optixIgnoreIntersection();
+}
+
+extern "C" __global__ void __anyhit__kernel_optix_ignore_volume()
+{
+  optixSetPayloadTypes(OPTIX_PAYLOAD_TYPE_ID_3);
   return optixIgnoreIntersection();
 }
 
 extern "C" __global__ void __anyhit__kernel_optix_local_hit()
 {
+  optixSetPayloadTypes(OPTIX_PAYLOAD_TYPE_ID_2);
 #if defined(__HAIR__) || defined(__POINTCLOUD__)
   if (!optixIsTriangleHit()) {
     /* Ignore curves and points. */
@@ -212,6 +223,7 @@ extern "C" __global__ void __anyhit__kernel_optix_local_hit()
 
 extern "C" __global__ void __anyhit__kernel_optix_shadow_all_hit()
 {
+  optixSetPayloadTypes(OPTIX_PAYLOAD_TYPE_ID_1);
 #ifdef __TRANSPARENT_SHADOWS__
   KernelGlobals kg = nullptr;
 
@@ -260,6 +272,7 @@ extern "C" __global__ void __anyhit__kernel_optix_shadow_all_hit()
 
 extern "C" __global__ void __anyhit__kernel_optix_volume_test()
 {
+  optixSetPayloadTypes(OPTIX_PAYLOAD_TYPE_ID_3);
 #if defined(__HAIR__) || defined(__POINTCLOUD__)
   if (!optixIsTriangleHit()) {
     /* Ignore curves. */
@@ -271,7 +284,7 @@ extern "C" __global__ void __anyhit__kernel_optix_volume_test()
 
   const int object = get_object_id();
   const int prim = optixGetPrimitiveIndex();
-  const uint ray_visibility = optixGetPayload_4();
+  const uint ray_visibility = optixGetPayload_2();
 
   RaySelfPrimitives ray_self;
   ray_self.object = (int)optixGetPayload_0();
@@ -290,6 +303,7 @@ extern "C" __global__ void __anyhit__kernel_optix_volume_test()
 
 extern "C" __global__ void __anyhit__kernel_optix_visibility_test()
 {
+  optixSetPayloadTypes(OPTIX_PAYLOAD_TYPE_ID_0);
   const int object = get_object_id();
   const uint visibility = optixGetPayload_4();
 #ifdef __VISIBILITY_FLAG__
@@ -386,6 +400,7 @@ ccl_device_inline void optix_intersection_curve(const int prim, const int type)
 
 extern "C" __global__ void __intersection__curve_ribbon()
 {
+  optixSetPayloadTypes(OPTIX_PAYLOAD_TYPE_ID_0 | OPTIX_PAYLOAD_TYPE_ID_1);
   const KernelCurveSegment segment = kernel_data_fetch(curve_segments, optixGetPrimitiveIndex());
   const int prim = segment.prim;
   const int type = segment.type;
@@ -398,6 +413,7 @@ extern "C" __global__ void __intersection__curve_ribbon()
 #ifdef __POINTCLOUD__
 extern "C" __global__ void __intersection__point()
 {
+  optixSetPayloadTypes(OPTIX_PAYLOAD_TYPE_ID_0 | OPTIX_PAYLOAD_TYPE_ID_1);
   const int prim = optixGetPrimitiveIndex();
   const int object = get_object_id();
   const int type = kernel_data_fetch(objects, object).primitive_type;
@@ -463,7 +479,8 @@ ccl_device_intersect bool scene_intersect(KernelGlobals kg,
     ray_flags |= OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT;
   }
 
-  optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0,
+                intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
                 ray->P,
                 ray->D,
                 ray->tmin,
@@ -513,7 +530,8 @@ ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
     ray_flags |= OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT;
   }
 
-  optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0,
+                intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
                 ray->P,
                 ray->D,
                 ray->tmin,
@@ -554,7 +572,8 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
   if (local_isect) {
     local_isect->num_hits = 0; /* Initialize hit count to zero. */
   }
-  optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_2,
+                intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
                 ray->P,
                 ray->D,
                 ray->tmin,
@@ -598,7 +617,8 @@ ccl_device_intersect void scene_intersect_shadow_all_optix(
     ray_mask = 0xFF;
   }
 
-  optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_1,
+                intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
                 ray->P,
                 ray->D,
                 ray->tmin,
@@ -626,19 +646,17 @@ ccl_device_intersect bool scene_intersect_volume(KernelGlobals kg,
                                                  ccl_private Intersection *isect,
                                                  const uint visibility)
 {
-  /* Note: p4 is locked to visibility (used by custom primitive intersection shaders). */
   uint p0 = (uint)ray->self.object;
   uint p1 = (uint)ray->self.prim;
-  uint p2 = 0;
-  uint p3 = 0;
-  uint p4 = visibility;
+  uint p2 = visibility;
 
   uint ray_mask = visibility & 0xFF;
   if (0 == ray_mask && (visibility & ~0xFF) != 0) {
     ray_mask = 0xFF;
   }
 
-  optixTraverse(intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
+  optixTraverse(OPTIX_PAYLOAD_TYPE_ID_3,
+                intersection_ray_valid(ray) ? kernel_data.device_bvh : 0,
                 ray->P,
                 ray->D,
                 ray->tmin,
@@ -652,9 +670,7 @@ ccl_device_intersect bool scene_intersect_volume(KernelGlobals kg,
                 0,
                 p0,
                 p1,
-                p2,
-                p3,
-                p4);
+                p2);
 
   return fill_intersection_from_hit_object(isect, ray->tmax);
 }
