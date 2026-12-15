@@ -60,6 +60,8 @@ ccl_device_inline
   kernel_assert((local_isect == nullptr) == (max_hits == 0));
 
   const uint object_flag = kernel_data_fetch(object_flag, local_object);
+  const int local_position_offset =
+      kernel_data.bvh.use_bvh_tris ? 0 : kernel_data_fetch(objects, local_object).position_offset;
   if (!(object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
 #if BVH_FEATURE(BVH_MOTION)
     bvh_instance_motion_push(kg, local_object, ray, &P, &dir, &idir);
@@ -68,6 +70,9 @@ ccl_device_inline
 #endif
     object = local_object;
   }
+#if !BVH_FEATURE(BVH_HAIR)
+  const float3 neg_ood = -P * idir;
+#endif
 
   /* traversal loop */
   do {
@@ -78,17 +83,20 @@ ccl_device_inline
         float dist[2];
         float4 cnodes = kernel_data_fetch(bvh_nodes, node_addr + 0);
 
-        traverse_mask = NODE_INTERSECT(kg,
-                                       P,
 #if BVH_FEATURE(BVH_HAIR)
-                                       dir,
+        traverse_mask = NODE_INTERSECT(
+            kg, P, dir, idir, tmin, isect_t, node_addr, PATH_RAY_VISIBILITY_OBJECT_ALL, dist);
+#else
+        traverse_mask = bvh_aligned_node_intersect_fma(kg,
+                                                       neg_ood,
+                                                       idir,
+                                                       tmin,
+                                                       isect_t,
+                                                       node_addr,
+                                                       cnodes,
+                                                       PATH_RAY_VISIBILITY_OBJECT_ALL,
+                                                       dist);
 #endif
-                                       idir,
-                                       tmin,
-                                       isect_t,
-                                       node_addr,
-                                       PATH_RAY_VISIBILITY_OBJECT_ALL,
-                                       dist);
 
         node_addr = __float_as_int(cnodes.z);
         node_addr_child1 = __float_as_int(cnodes.w);
@@ -132,6 +140,71 @@ ccl_device_inline
         --stack_ptr;
 
         /* primitive intersection */
+#if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR)
+        if (kernel_data.bvh.use_bvh_tris) {
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            const int base = prim_addr * 3;
+            const int4 t0 = kernel_data_fetch(bvh_tris, base + 0);
+            const int4 t1 = kernel_data_fetch(bvh_tris, base + 1);
+            if (object == OBJECT_NONE && t1.w != local_object) {
+              continue;
+            }
+            const int prim = t0.w;
+            if (intersection_skip_self_local(ray->self, prim)) {
+              continue;
+            }
+            const int4 t2 = kernel_data_fetch(bvh_tris, base + 2);
+            const float3 tri_a = make_float3(
+                __int_as_float(t0.x), __int_as_float(t0.y), __int_as_float(t0.z));
+            const float3 tri_b = make_float3(
+                __int_as_float(t1.x), __int_as_float(t1.y), __int_as_float(t1.z));
+            const float3 tri_c = make_float3(
+                __int_as_float(t2.x), __int_as_float(t2.y), __int_as_float(t2.z));
+            if (triangle_intersect_local_packed(local_isect,
+                                                P,
+                                                dir,
+                                                local_object,
+                                                prim,
+                                                tmin,
+                                                isect_t,
+                                                lcg_state,
+                                                max_hits,
+                                                tri_a,
+                                                tri_b,
+                                                tri_c))
+            {
+              return true;
+            }
+          }
+        }
+        else if ((type & PRIMITIVE_ALL) == PRIMITIVE_TRIANGLE) {
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            if (object == OBJECT_NONE) {
+              if (kernel_data_fetch(prim_object, prim_addr) != local_object) {
+                continue;
+              }
+            }
+            const int prim = kernel_data_fetch(prim_index, prim_addr);
+            if (intersection_skip_self_local(ray->self, prim)) {
+              continue;
+            }
+            if (triangle_intersect_local_offset(kg,
+                                                local_isect,
+                                                P,
+                                                dir,
+                                                local_object,
+                                                local_position_offset,
+                                                prim,
+                                                tmin,
+                                                isect_t,
+                                                lcg_state,
+                                                max_hits))
+            {
+              return true;
+            }
+          }
+        }
+#else
         switch (type & PRIMITIVE_ALL) {
           case PRIMITIVE_TRIANGLE: {
             /* intersect ray against primitive */
@@ -153,16 +226,17 @@ ccl_device_inline
                 continue;
               }
 
-              if (triangle_intersect_local(kg,
-                                           local_isect,
-                                           P,
-                                           dir,
-                                           local_object,
-                                           prim,
-                                           tmin,
-                                           isect_t,
-                                           lcg_state,
-                                           max_hits))
+              if (triangle_intersect_local_offset(kg,
+                                                  local_isect,
+                                                  P,
+                                                  dir,
+                                                  local_object,
+                                                  local_position_offset,
+                                                  prim,
+                                                  tmin,
+                                                  isect_t,
+                                                  lcg_state,
+                                                  max_hits))
               {
                 return true;
               }
@@ -212,6 +286,7 @@ ccl_device_inline
             break;
           }
         }
+#endif
       }
     } while (node_addr != ENTRYPOINT_SENTINEL);
   } while (node_addr != ENTRYPOINT_SENTINEL);

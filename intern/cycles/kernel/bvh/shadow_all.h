@@ -125,14 +125,103 @@ ccl_device_inline
 
           /* primitive intersection */
 #if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
-          int cached_obj = object;
-          int cached_pos_offset = object_position_offset;
-#endif
+          if (kernel_data.bvh.use_bvh_tris) {
+            for (; prim_addr < prim_addr2; prim_addr++) {
+              const int base = prim_addr * 3;
+              const int4 t0 = kernel_data_fetch(bvh_tris, base + 0);
+              const int4 t1 = kernel_data_fetch(bvh_tris, base + 1);
+              const int4 t2 = kernel_data_fetch(bvh_tris, base + 2);
+              const int prim = t0.w;
+              const int prim_object = (object == OBJECT_NONE) ? t1.w : object;
+              if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {
+                continue;
+              }
+#  ifdef __SHADOW_LINKING__
+              if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
+                continue;
+              }
+#  endif
+              const float3 tri_a = make_float3(
+                  __int_as_float(t0.x), __int_as_float(t0.y), __int_as_float(t0.z));
+              const float3 tri_b = make_float3(
+                  __int_as_float(t1.x), __int_as_float(t1.y), __int_as_float(t1.z));
+              const float3 tri_c = make_float3(
+                  __int_as_float(t2.x), __int_as_float(t2.y), __int_as_float(t2.z));
+              Intersection isect ccl_optional_struct_init;
+              if (triangle_intersect_packed(&isect,
+                                            P,
+                                            dir,
+                                            tmin,
+                                            tmax,
+                                            visibility,
+                                            prim_object,
+                                            prim,
+                                            static_cast<uint>(t2.w),
+                                            tri_a,
+                                            tri_b,
+                                            tri_c))
+              {
+                if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_NONE>(kg,
+                                                                   payload.state,
+                                                                   payload,
+                                                                   payload.base.ray_self,
+                                                                   payload.base.ray_visibility,
+                                                                   isect))
+                {
+                  return;
+                }
+              }
+            }
+          }
+          else {
+            int cached_obj = object;
+            int cached_pos_offset = object_position_offset;
+            for (; prim_addr < prim_addr2; prim_addr++) {
+              Intersection isect ccl_optional_struct_init;
+              const int prim_object = (object == OBJECT_NONE) ?
+                                          kernel_data_fetch(prim_object, prim_addr) :
+                                          object;
+              const int prim = kernel_data_fetch(prim_index, prim_addr);
+              if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {
+                continue;
+              }
+#  ifdef __SHADOW_LINKING__
+              if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
+                continue;
+              }
+#  endif
+              if (prim_object != cached_obj) {
+                cached_obj = prim_object;
+                cached_pos_offset = kernel_data_fetch(objects, prim_object).position_offset;
+              }
+              if (triangle_intersect_offset(kg,
+                                            &isect,
+                                            P,
+                                            dir,
+                                            tmin,
+                                            tmax,
+                                            visibility,
+                                            prim_object,
+                                            cached_pos_offset,
+                                            prim,
+                                            prim_addr))
+              {
+                if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_NONE>(kg,
+                                                                   payload.state,
+                                                                   payload,
+                                                                   payload.base.ray_self,
+                                                                   payload.base.ray_visibility,
+                                                                   isect))
+                {
+                  return;
+                }
+              }
+            }
+          }
+#else
           for (; prim_addr < prim_addr2; prim_addr++) {
-#if BVH_FEATURE(BVH_MOTION) || BVH_FEATURE(BVH_HAIR) || BVH_FEATURE(BVH_POINTCLOUD)
             kernel_assert((kernel_data_fetch(prim_type, prim_addr) & PRIMITIVE_ALL) ==
                           (type & PRIMITIVE_ALL));
-#endif
             bool hit;
 
             /* todo: specialized intersect functions which don't fill in
@@ -148,29 +237,12 @@ ccl_device_inline
               continue;
             }
 
-#ifdef __SHADOW_LINKING__
+#  ifdef __SHADOW_LINKING__
             if (intersection_skip_shadow_link(kg, ray->self, prim_object)) {
               continue;
             }
-#endif
+#  endif
 
-#if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
-            if (prim_object != cached_obj) {
-              cached_obj = prim_object;
-              cached_pos_offset = kernel_data_fetch(objects, prim_object).position_offset;
-            }
-            hit = triangle_intersect_offset(kg,
-                                            &isect,
-                                            P,
-                                            dir,
-                                            tmin,
-                                            tmax,
-                                            visibility,
-                                            prim_object,
-                                            cached_pos_offset,
-                                            prim,
-                                            prim_addr);
-#else
             switch (type & PRIMITIVE_ALL) {
               case PRIMITIVE_TRIANGLE: {
                 hit = triangle_intersect(
@@ -257,7 +329,6 @@ ccl_device_inline
                 break;
               }
             }
-#endif
 
             if (hit) {
               if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_NONE>(kg,
@@ -271,12 +342,15 @@ ccl_device_inline
               }
             }
           }
+#endif
         }
         else {
           /* instance push */
           object = kernel_data_fetch(prim_object, -prim_addr - 1);
 #if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
-          object_position_offset = kernel_data_fetch(objects, object).position_offset;
+          if (!kernel_data.bvh.use_bvh_tris) {
+            object_position_offset = kernel_data_fetch(objects, object).position_offset;
+          }
 #endif
 
 #if BVH_FEATURE(BVH_MOTION)

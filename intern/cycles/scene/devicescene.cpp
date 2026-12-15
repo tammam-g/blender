@@ -11,6 +11,7 @@ CCL_NAMESPACE_BEGIN
 DeviceScene::DeviceScene(Device *device)
     : bvh_nodes(device, "bvh_nodes", MEM_GLOBAL),
       bvh_leaf_nodes(device, "bvh_leaf_nodes", MEM_GLOBAL),
+      bvh_tris(device, "bvh_tris", MEM_GLOBAL),
       object_node(device, "object_node", MEM_GLOBAL),
       prim_type(device, "prim_type", MEM_GLOBAL),
       prim_visibility(device, "prim_visibility", MEM_GLOBAL),

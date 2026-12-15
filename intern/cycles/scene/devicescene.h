@@ -18,6 +18,7 @@ class DeviceScene {
   /* BVH */
   device_vector<int4> bvh_nodes;
   device_vector<int4> bvh_leaf_nodes;
+  device_vector<int4> bvh_tris;
   device_vector<int> object_node;
   device_vector<int> prim_type;
   device_vector<uint> prim_visibility;

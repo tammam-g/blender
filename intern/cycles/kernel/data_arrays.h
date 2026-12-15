@@ -14,6 +14,7 @@
 /* BVH2, not used for OptiX or Embree. */
 KERNEL_DATA_ARRAY(float4, bvh_nodes)
 KERNEL_DATA_ARRAY(float4, bvh_leaf_nodes)
+KERNEL_DATA_ARRAY(int4, bvh_tris)
 KERNEL_DATA_ARRAY(uint, prim_type)
 KERNEL_DATA_ARRAY(uint, prim_visibility)
 KERNEL_DATA_ARRAY(uint, prim_index)

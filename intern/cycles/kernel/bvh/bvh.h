@@ -299,6 +299,182 @@ ccl_device_intersect bool scene_intersect_shadow(KernelGlobals kg,
 
 #  ifdef __BVH_LOCAL__
 
+ccl_device_inline bool bvh_intersect_local_single_triangles(
+    KernelGlobals kg,
+    const ccl_private Ray *ray,
+    ccl_private LocalIntersection *local_isect,
+    const int local_object)
+{
+  /* Closest-hit local traversal for random-walk SSS (single_hit=true, max_hits=1, lcg=nullptr):
+   * shrinks isect_t on every hit, prunes popped nodes via distance-on-stack, uses coalesced
+   * bvh_tris when available, and computes Ng[0] once after traversal completes. */
+  struct alignas(8) BVHLocalStackEntry {
+    int addr;
+    float dist;
+  };
+  BVHLocalStackEntry traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = {ENTRYPOINT_SENTINEL, -FLT_MAX};
+
+  int stack_ptr = 0;
+  int node_addr = kernel_data_fetch(object_node, local_object);
+
+  float3 P = ray->P;
+  float3 dir = bvh_clamp_direction(ray->D);
+  float3 idir = bvh_inverse_direction(dir);
+  const float tmin = ray->tmin;
+  float isect_t = ray->tmax;
+  int object = OBJECT_NONE;
+
+  local_isect->num_hits = 0;
+
+  const uint object_flag = kernel_data_fetch(object_flag, local_object);
+  const int local_position_offset =
+      kernel_data.bvh.use_bvh_tris ? 0 : kernel_data_fetch(objects, local_object).position_offset;
+  if (!(object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    bvh_instance_push(kg, local_object, ray, &P, &dir, &idir);
+    object = local_object;
+  }
+  const float3 neg_ood = -P * idir;
+
+  bool best_hit = false;
+  int best_prim = PRIM_NONE;
+  float best_u = 0.0f;
+  float best_v = 0.0f;
+
+  while (node_addr != ENTRYPOINT_SENTINEL) {
+    while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
+      int node_addr_child1, traverse_mask;
+      float dist[2];
+      float4 cnodes = kernel_data_fetch(bvh_nodes, node_addr + 0);
+
+      traverse_mask = bvh_aligned_node_intersect_fma(
+          kg, neg_ood, idir, tmin, isect_t, node_addr, cnodes, PATH_RAY_VISIBILITY_OBJECT_ALL, dist);
+
+      node_addr = __float_as_int(cnodes.z);
+      node_addr_child1 = __float_as_int(cnodes.w);
+
+      if (traverse_mask == 3) {
+        float push_dist = dist[1];
+        if (dist[1] < dist[0]) {
+          int tmp = node_addr;
+          node_addr = node_addr_child1;
+          node_addr_child1 = tmp;
+          push_dist = dist[0];
+        }
+        ++stack_ptr;
+        kernel_assert(stack_ptr < BVH_STACK_SIZE);
+        traversal_stack[stack_ptr] = {node_addr_child1, push_dist};
+      }
+      else if (traverse_mask == 2) {
+        node_addr = node_addr_child1;
+      }
+      else if (traverse_mask == 0) {
+        BVHLocalStackEntry popped;
+        do {
+          popped = traversal_stack[stack_ptr];
+          --stack_ptr;
+        } while (popped.dist > isect_t);
+        node_addr = popped.addr;
+      }
+    }
+
+    if (node_addr < 0) {
+      float4 leaf = kernel_data_fetch(bvh_leaf_nodes, (-node_addr - 1));
+      int prim_addr = __float_as_int(leaf.x);
+      const int prim_addr2 = __float_as_int(leaf.y);
+      const uint type = __float_as_int(leaf.w);
+
+      if (prim_addr >= 0) {
+        if (kernel_data.bvh.use_bvh_tris) {
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            const int base = prim_addr * 3;
+            const int4 t0 = kernel_data_fetch(bvh_tris, base + 0);
+            const int4 t1 = kernel_data_fetch(bvh_tris, base + 1);
+            if (object == OBJECT_NONE && t1.w != local_object) {
+              continue;
+            }
+            const int prim = t0.w;
+            if (intersection_skip_self_local(ray->self, prim)) {
+              continue;
+            }
+            const int4 t2 = kernel_data_fetch(bvh_tris, base + 2);
+            const float3 tri_a = make_float3(
+                __int_as_float(t0.x), __int_as_float(t0.y), __int_as_float(t0.z));
+            const float3 tri_b = make_float3(
+                __int_as_float(t1.x), __int_as_float(t1.y), __int_as_float(t1.z));
+            const float3 tri_c = make_float3(
+                __int_as_float(t2.x), __int_as_float(t2.y), __int_as_float(t2.z));
+            float t, u, v;
+            if (ray_triangle_intersect(P, dir, tmin, isect_t, tri_a, tri_b, tri_c, &u, &v, &t)) {
+              isect_t = t;
+              best_prim = prim;
+              best_u = u;
+              best_v = v;
+              best_hit = true;
+            }
+          }
+        }
+        else if ((type & PRIMITIVE_ALL) == PRIMITIVE_TRIANGLE) {
+          for (; prim_addr < prim_addr2; prim_addr++) {
+            if (object == OBJECT_NONE &&
+                kernel_data_fetch(prim_object, prim_addr) != local_object)
+            {
+              continue;
+            }
+            const int prim = kernel_data_fetch(prim_index, prim_addr);
+            if (intersection_skip_self_local(ray->self, prim)) {
+              continue;
+            }
+            const uint3 tri_vindex = kernel_data_fetch(tri_vindex, prim);
+            const float3 tri_a = kernel_data_fetch(tri_verts, local_position_offset + tri_vindex.x);
+            const float3 tri_b = kernel_data_fetch(tri_verts, local_position_offset + tri_vindex.y);
+            const float3 tri_c = kernel_data_fetch(tri_verts, local_position_offset + tri_vindex.z);
+            float t, u, v;
+            if (ray_triangle_intersect(P, dir, tmin, isect_t, tri_a, tri_b, tri_c, &u, &v, &t)) {
+              isect_t = t;
+              best_prim = prim;
+              best_u = u;
+              best_v = v;
+              best_hit = true;
+            }
+          }
+        }
+      }
+
+      BVHLocalStackEntry popped;
+      do {
+        popped = traversal_stack[stack_ptr];
+        --stack_ptr;
+      } while (popped.dist > isect_t);
+      node_addr = popped.addr;
+    }
+  }
+
+  if (best_hit) {
+    local_isect->num_hits = 1;
+    ccl_private Intersection *isect = &local_isect->hits[0];
+    isect->prim = best_prim;
+    isect->object = local_object;
+    isect->type = PRIMITIVE_TRIANGLE;
+    isect->u = best_u;
+    isect->v = best_v;
+    isect->t = isect_t;
+
+    const int pos_off = kernel_data_fetch(objects, local_object).position_offset;
+    const uint3 tri_vindex = kernel_data_fetch(tri_vindex, best_prim);
+    const float3 tri_a = kernel_data_fetch(tri_verts, pos_off + tri_vindex.x);
+    const float3 tri_b = kernel_data_fetch(tri_verts, pos_off + tri_vindex.y);
+    const float3 tri_c = kernel_data_fetch(tri_verts, pos_off + tri_vindex.z);
+    local_isect->Ng[0] = normalize(cross(tri_b - tri_a, tri_c - tri_a));
+  }
+
+  return false;
+}
+
+#    define BVH_FUNCTION_NAME bvh_intersect_local_triangles
+#    define BVH_FUNCTION_FEATURES 0
+#    include "kernel/bvh/local.h"
+
 #    define BVH_FUNCTION_NAME bvh_intersect_local
 #    define BVH_FUNCTION_FEATURES BVH_HAIR
 #    include "kernel/bvh/local.h"
@@ -341,7 +517,17 @@ ccl_device_intersect bool scene_intersect_local(KernelGlobals kg,
       return bvh_intersect_local_motion(kg, ray, local_isect, local_object, lcg_state, max_hits);
     }
 #    endif /* __OBJECT_MOTION__ */
-    return bvh_intersect_local(kg, ray, local_isect, local_object, lcg_state, max_hits);
+#    ifdef __HAIR__
+    if (kernel_data.bvh.have_curves) {
+      return bvh_intersect_local(kg, ray, local_isect, local_object, lcg_state, max_hits);
+    }
+#    endif /* __HAIR__ */
+    if constexpr (single_hit) {
+      if (local_isect != nullptr && max_hits == 1 && lcg_state == nullptr) {
+        return bvh_intersect_local_single_triangles(kg, ray, local_isect, local_object);
+      }
+    }
+    return bvh_intersect_local_triangles(kg, ray, local_isect, local_object, lcg_state, max_hits);
   }
 
   kernel_assert(false);

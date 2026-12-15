@@ -632,6 +632,7 @@ void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Pro
 
     dscene->bvh_nodes.tag_realloc();
     dscene->bvh_leaf_nodes.tag_realloc();
+    dscene->bvh_tris.tag_realloc();
     dscene->object_node.tag_realloc();
     dscene->prim_type.tag_realloc();
     dscene->prim_visibility.tag_realloc();
@@ -656,6 +657,7 @@ void GeometryManager::device_update_preprocess(Device *device, Scene *scene, Pro
 
   if ((update_flags & VISIBILITY_MODIFIED) != 0) {
     dscene->prim_visibility.tag_modified();
+    dscene->bvh_tris.tag_modified();
   }
 
   if (device_update_flags & ATTR_FLOAT_NEEDS_REALLOC) {
@@ -1267,6 +1269,7 @@ void GeometryManager::device_update(Device *device,
 
   dscene->bvh_nodes.clear_modified();
   dscene->bvh_leaf_nodes.clear_modified();
+  dscene->bvh_tris.clear_modified();
   dscene->object_node.clear_modified();
   dscene->prim_type.clear_modified();
   dscene->prim_visibility.clear_modified();
@@ -1296,6 +1299,7 @@ void GeometryManager::device_free(Device *device, DeviceScene *dscene, bool forc
 {
   dscene->bvh_nodes.free_if_need_realloc(force_free);
   dscene->bvh_leaf_nodes.free_if_need_realloc(force_free);
+  dscene->bvh_tris.free_if_need_realloc(force_free);
   dscene->object_node.free_if_need_realloc(force_free);
   dscene->prim_type.free_if_need_realloc(force_free);
   dscene->prim_visibility.free_if_need_realloc(force_free);

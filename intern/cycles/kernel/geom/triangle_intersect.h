@@ -21,6 +21,39 @@
 
 CCL_NAMESPACE_BEGIN
 
+ccl_device_forceinline bool triangle_intersect_packed(ccl_private Intersection *isect,
+                                                      const float3 P,
+                                                      const float3 dir,
+                                                      const float tmin,
+                                                      const float tmax,
+                                                      const uint visibility,
+                                                      const int object,
+                                                      const int prim,
+                                                      const uint prim_visibility,
+                                                      const float3 tri_a,
+                                                      const float3 tri_b,
+                                                      const float3 tri_c)
+{
+  float t;
+  float u;
+  float v;
+  if (ray_triangle_intersect(P, dir, tmin, tmax, tri_a, tri_b, tri_c, &u, &v, &t)) {
+#if defined(__VISIBILITY_FLAG__) && !defined(__KERNEL_HIPRT__)
+    if (prim_visibility & visibility)
+#endif
+    {
+      isect->object = object;
+      isect->prim = prim;
+      isect->type = PRIMITIVE_TRIANGLE;
+      isect->u = u;
+      isect->v = v;
+      isect->t = t;
+      return true;
+    }
+  }
+  return false;
+}
+
 ccl_device_inline bool triangle_intersect_offset(KernelGlobals kg,
                                                  ccl_private Intersection *isect,
                                                  const float3 P,
@@ -84,18 +117,60 @@ ccl_device_inline bool triangle_intersect(KernelGlobals kg,
  */
 
 #ifdef __BVH_LOCAL__
-ccl_device_inline bool triangle_intersect_local(KernelGlobals kg,
-                                                ccl_private LocalIntersection *local_isect,
-                                                const float3 P,
-                                                const float3 dir,
-                                                const int object,
-                                                const int prim,
-                                                const float tmin,
-                                                const float tmax,
-                                                ccl_private uint *lcg_state,
-                                                const int max_hits)
+ccl_device_forceinline bool triangle_intersect_local_packed(
+    ccl_private LocalIntersection *local_isect,
+    const float3 P,
+    const float3 dir,
+    const int object,
+    const int prim,
+    const float tmin,
+    const float tmax,
+    ccl_private uint *lcg_state,
+    const int max_hits,
+    const float3 tri_a,
+    const float3 tri_b,
+    const float3 tri_c)
 {
-  const int position_offset = kernel_data_fetch(objects, object).position_offset;
+  float t;
+  float u;
+  float v;
+  if (!ray_triangle_intersect(P, dir, tmin, tmax, tri_a, tri_b, tri_c, &u, &v, &t)) {
+    return false;
+  }
+
+  if (max_hits == 0) {
+    return true;
+  }
+
+  const int hit_index = local_intersect_get_record_index(local_isect, t, lcg_state, max_hits);
+  if (hit_index == -1) {
+    return false;
+  }
+
+  ccl_private Intersection *isect = &local_isect->hits[hit_index];
+  isect->prim = prim;
+  isect->object = object;
+  isect->type = PRIMITIVE_TRIANGLE;
+  isect->u = u;
+  isect->v = v;
+  isect->t = t;
+  local_isect->Ng[hit_index] = normalize(cross(tri_b - tri_a, tri_c - tri_a));
+
+  return false;
+}
+
+ccl_device_inline bool triangle_intersect_local_offset(KernelGlobals kg,
+                                                       ccl_private LocalIntersection *local_isect,
+                                                       const float3 P,
+                                                       const float3 dir,
+                                                       const int object,
+                                                       const int position_offset,
+                                                       const int prim,
+                                                       const float tmin,
+                                                       const float tmax,
+                                                       ccl_private uint *lcg_state,
+                                                       const int max_hits)
+{
   const uint3 tri_vindex = kernel_data_fetch(tri_vindex, prim);
   const float3 tri_a = kernel_data_fetch(tri_verts, position_offset + tri_vindex.x);
   const float3 tri_b = kernel_data_fetch(tri_verts, position_offset + tri_vindex.y);
@@ -131,6 +206,31 @@ ccl_device_inline bool triangle_intersect_local(KernelGlobals kg,
   local_isect->Ng[hit_index] = normalize(cross(tri_b - tri_a, tri_c - tri_a));
 
   return false;
+}
+
+ccl_device_inline bool triangle_intersect_local(KernelGlobals kg,
+                                                ccl_private LocalIntersection *local_isect,
+                                                const float3 P,
+                                                const float3 dir,
+                                                const int object,
+                                                const int prim,
+                                                const float tmin,
+                                                const float tmax,
+                                                ccl_private uint *lcg_state,
+                                                const int max_hits)
+{
+  const int position_offset = kernel_data_fetch(objects, object).position_offset;
+  return triangle_intersect_local_offset(kg,
+                                         local_isect,
+                                         P,
+                                         dir,
+                                         object,
+                                         position_offset,
+                                         prim,
+                                         tmin,
+                                         tmax,
+                                         lcg_state,
+                                         max_hits);
 }
 #endif /* __BVH_LOCAL__ */
 
