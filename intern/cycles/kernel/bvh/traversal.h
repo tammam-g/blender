@@ -67,20 +67,21 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
     do {
       /* traverse internal nodes */
       while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
-        int4 cidx;
         int traverse_mask;
         float dist[4];
 
 #if BVH_FEATURE(BVH_HAIR)
+        int4 cidx;
         traverse_mask = NODE_INTERSECT(
             kg, P, dir, idir, tmin, isect->t, node_addr, visibility, dist, &cidx);
-#else
-        traverse_mask = bvh_aligned_node_intersect_fma(
-            kg, neg_ood, idir, tmin, isect->t, node_addr, visibility, dist, &cidx);
-#endif
-
         node_addr = bvh_next_node_dist(
             cidx, dist, traverse_mask, isect->t, traversal_stack, &stack_ptr);
+#else
+        traverse_mask = bvh_aligned_node_intersect_fma(
+            kg, neg_ood, idir, tmin, isect->t, node_addr, visibility, dist);
+        node_addr = bvh_next_node_dist_addr(
+            kg, node_addr, dist, traverse_mask, isect->t, traversal_stack, &stack_ptr);
+#endif
       }
 
       /* if node is leaf, fetch triangle list */

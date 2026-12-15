@@ -340,15 +340,12 @@ ccl_device_inline bool bvh_intersect_local_single_triangles(
 
   while (node_addr != ENTRYPOINT_SENTINEL) {
     while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
-      int4 cidx;
-      int traverse_mask;
       float dist[4];
+      const int traverse_mask = bvh_aligned_node_intersect_fma(
+          kg, neg_ood, idir, tmin, isect_t, node_addr, PATH_RAY_VISIBILITY_OBJECT_ALL, dist);
 
-      traverse_mask = bvh_aligned_node_intersect_fma(
-          kg, neg_ood, idir, tmin, isect_t, node_addr, PATH_RAY_VISIBILITY_OBJECT_ALL, dist, &cidx);
-
-      node_addr = bvh_next_node_dist(
-          cidx, dist, traverse_mask, isect_t, traversal_stack, &stack_ptr);
+      node_addr = bvh_next_node_dist_addr(
+          kg, node_addr, dist, traverse_mask, isect_t, traversal_stack, &stack_ptr);
     }
 
     if (node_addr < 0) {

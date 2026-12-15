@@ -28,23 +28,15 @@ ccl_device_forceinline Transform bvh_unaligned_node_fetch_space(KernelGlobals kg
 #  define BVH_FMA(a, b, c) ((a) * (b) + (c))
 #endif
 
-ccl_device_forceinline int bvh_aligned_node_intersect_fma_vis(KernelGlobals kg,
-                                                              const float3 neg_ood,
-                                                              const float3 idir,
-                                                              const float tmin,
-                                                              const float tmax,
-                                                              const int node_addr,
-                                                              const float4 vis,
-                                                              const uint visibility,
-                                                              float dist[4],
-                                                              int4 *cidx_out)
+ccl_device_forceinline int bvh_aligned_node_intersect_fma(KernelGlobals kg,
+                                                          const float3 neg_ood,
+                                                          const float3 idir,
+                                                          const float tmin,
+                                                          const float tmax,
+                                                          const int node_addr,
+                                                          const uint visibility,
+                                                          float dist[4])
 {
-  const float4 cidx_f = kernel_data_fetch(bvh_nodes, node_addr + 1);
-  *cidx_out = make_int4(__float_as_int(cidx_f.x),
-                        __float_as_int(cidx_f.y),
-                        __float_as_int(cidx_f.z),
-                        __float_as_int(cidx_f.w));
-
   float4 tmin4 = make_float4(tmin, tmin, tmin, tmin);
   float4 tmax4 = make_float4(tmax, tmax, tmax, tmax);
 
@@ -117,34 +109,21 @@ ccl_device_forceinline int bvh_aligned_node_intersect_fma_vis(KernelGlobals kg,
   dist[3] = tmin4.w;
 
 #ifdef __VISIBILITY_FLAG__
+  const float4 vis = kernel_data_fetch(bvh_nodes, node_addr + 0);
   return (((tmax4.x >= tmin4.x) && (__float_as_uint(vis.x) & visibility)) ? 1 : 0) |
          (((tmax4.y >= tmin4.y) && (__float_as_uint(vis.y) & visibility)) ? 2 : 0) |
          (((tmax4.z >= tmin4.z) && (__float_as_uint(vis.z) & visibility)) ? 4 : 0) |
          (((tmax4.w >= tmin4.w) && (__float_as_uint(vis.w) & visibility)) ? 8 : 0);
 #else
-  return (((tmax4.x >= tmin4.x) && (cidx_out->x != 0)) ? 1 : 0) |
-         (((tmax4.y >= tmin4.y) && (cidx_out->y != 0)) ? 2 : 0) |
-         (((tmax4.z >= tmin4.z) && (cidx_out->z != 0)) ? 4 : 0) |
-         (((tmax4.w >= tmin4.w) && (cidx_out->w != 0)) ? 8 : 0);
+  const float4 cidx_f = kernel_data_fetch(bvh_nodes, node_addr + 1);
+  return (((tmax4.x >= tmin4.x) && (__float_as_int(cidx_f.x) != 0)) ? 1 : 0) |
+         (((tmax4.y >= tmin4.y) && (__float_as_int(cidx_f.y) != 0)) ? 2 : 0) |
+         (((tmax4.z >= tmin4.z) && (__float_as_int(cidx_f.z) != 0)) ? 4 : 0) |
+         (((tmax4.w >= tmin4.w) && (__float_as_int(cidx_f.w) != 0)) ? 8 : 0);
 #endif
 }
 
 #undef BVH_FMA
-
-ccl_device_forceinline int bvh_aligned_node_intersect_fma(KernelGlobals kg,
-                                                          const float3 neg_ood,
-                                                          const float3 idir,
-                                                          const float tmin,
-                                                          const float tmax,
-                                                          const int node_addr,
-                                                          const uint visibility,
-                                                          float dist[4],
-                                                          int4 *cidx_out)
-{
-  const float4 vis = kernel_data_fetch(bvh_nodes, node_addr + 0);
-  return bvh_aligned_node_intersect_fma_vis(
-      kg, neg_ood, idir, tmin, tmax, node_addr, vis, visibility, dist, cidx_out);
-}
 
 ccl_device_forceinline int bvh_aligned_node_intersect_vis(KernelGlobals kg,
                                                           const float3 P,
@@ -412,8 +391,53 @@ ccl_device_forceinline int bvh_next_node_dist(const int4 cidx,
   return c0;
 }
 
+template<typename StackEntry>
+ccl_device_forceinline int bvh_next_node_dist_addr(KernelGlobals kg,
+                                                   const int node_addr,
+                                                   const float dist[4],
+                                                   const int mask,
+                                                   const float tmax,
+                                                   StackEntry *ccl_restrict stack,
+                                                   int *ccl_restrict stack_ptr)
+{
+  if (mask == 0) {
+    int sp = *stack_ptr;
+    StackEntry popped;
+    do {
+      popped = stack[sp--];
+    } while (popped.dist > tmax);
+    *stack_ptr = sp;
+    return popped.addr;
+  }
+
+  const float4 cidx_f = kernel_data_fetch(bvh_nodes, node_addr + 1);
+  if ((mask & (mask - 1)) == 0) {
+    return (mask == 1) ? __float_as_int(cidx_f.x) :
+           (mask == 2) ? __float_as_int(cidx_f.y) :
+           (mask == 4) ? __float_as_int(cidx_f.z) :
+                         __float_as_int(cidx_f.w);
+  }
+  const int4 cidx = make_int4(__float_as_int(cidx_f.x),
+                              __float_as_int(cidx_f.y),
+                              __float_as_int(cidx_f.z),
+                              __float_as_int(cidx_f.w));
+
+  BVH4_ORDER_CHILDREN()
+
+  int sp = *stack_ptr;
+  if (c3 != ENTRYPOINT_SENTINEL) {
+    stack[++sp] = {c3, d3};
+  }
+  if (c2 != ENTRYPOINT_SENTINEL) {
+    stack[++sp] = {c2, d2};
+  }
+  stack[++sp] = {c1, d1};
+  kernel_assert(sp < BVH_STACK_SIZE);
+  *stack_ptr = sp;
+  return c0;
+}
+
 ccl_device_forceinline int bvh_next_node(const int4 cidx,
-                                         const float dist[4],
                                          const int mask,
                                          int *ccl_restrict stack,
                                          int *ccl_restrict stack_ptr)
@@ -427,19 +451,58 @@ ccl_device_forceinline int bvh_next_node(const int4 cidx,
     return (mask == 1) ? cidx.x : (mask == 2) ? cidx.y : (mask == 4) ? cidx.z : cidx.w;
   }
 
-  BVH4_ORDER_CHILDREN()
-
+  const int first = (mask & 1) ? 0 : (mask & 2) ? 1 : 2;
   int sp = *stack_ptr;
-  if (c3 != ENTRYPOINT_SENTINEL) {
-    stack[++sp] = c3;
+  if (mask & 8) {
+    stack[++sp] = cidx.w;
   }
-  if (c2 != ENTRYPOINT_SENTINEL) {
-    stack[++sp] = c2;
+  if ((mask & 4) && first != 2) {
+    stack[++sp] = cidx.z;
   }
-  stack[++sp] = c1;
+  if ((mask & 2) && first != 1) {
+    stack[++sp] = cidx.y;
+  }
   kernel_assert(sp < BVH_STACK_SIZE);
   *stack_ptr = sp;
-  return c0;
+  return (first == 0) ? cidx.x : (first == 1) ? cidx.y : cidx.z;
+}
+
+ccl_device_forceinline int bvh_next_node_addr(KernelGlobals kg,
+                                              const int node_addr,
+                                              const int mask,
+                                              int *ccl_restrict stack,
+                                              int *ccl_restrict stack_ptr)
+{
+  if (mask == 0) {
+    const int addr = stack[*stack_ptr];
+    --(*stack_ptr);
+    return addr;
+  }
+  const float4 cidx_f = kernel_data_fetch(bvh_nodes, node_addr + 1);
+  if ((mask & (mask - 1)) == 0) {
+    return (mask == 1) ? __float_as_int(cidx_f.x) :
+           (mask == 2) ? __float_as_int(cidx_f.y) :
+           (mask == 4) ? __float_as_int(cidx_f.z) :
+                         __float_as_int(cidx_f.w);
+  }
+  const int4 cidx = make_int4(__float_as_int(cidx_f.x),
+                              __float_as_int(cidx_f.y),
+                              __float_as_int(cidx_f.z),
+                              __float_as_int(cidx_f.w));
+  const int first = (mask & 1) ? 0 : (mask & 2) ? 1 : 2;
+  int sp = *stack_ptr;
+  if (mask & 8) {
+    stack[++sp] = cidx.w;
+  }
+  if ((mask & 4) && first != 2) {
+    stack[++sp] = cidx.z;
+  }
+  if ((mask & 2) && first != 1) {
+    stack[++sp] = cidx.y;
+  }
+  kernel_assert(sp < BVH_STACK_SIZE);
+  *stack_ptr = sp;
+  return (first == 0) ? cidx.x : (first == 1) ? cidx.y : cidx.z;
 }
 
 #undef BVH4_ORDER_CHILDREN

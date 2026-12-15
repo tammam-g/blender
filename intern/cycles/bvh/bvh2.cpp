@@ -90,66 +90,17 @@ void BVH2::refit(Progress &progress)
 
 unique_ptr<BVHNode> BVH2::widen_children_nodes(unique_ptr<BVHNode> &&root)
 {
-  if (!root || root->is_leaf()) {
-    return std::move(root);
-  }
-
-  auto can_collapse = [](const BVHNode *node) {
-    return !node->is_leaf() && !node->is_unaligned && !node->has_unaligned();
-  };
-
-  vector<BVHNode *> work;
-  work.reserve(1024);
-  work.push_back(root.get());
-
-  while (!work.empty()) {
-    BVHNode *node = work.back();
-    work.pop_back();
-    if (node->is_leaf() || node->is_unaligned || node->has_unaligned()) {
-      continue;
-    }
-
-    InnerNode *inner = static_cast<InnerNode *>(node);
-    while (inner->num_children_ < 4) {
-      int best_i = -1;
-      float best_area = -1.0f;
-      for (int i = 0; i < inner->num_children_; ++i) {
-        const BVHNode *ch = inner->children[i].get();
-        if (can_collapse(ch)) {
-          const float area = ch->bounds.half_area();
-          if (area > best_area) {
-            best_area = area;
-            best_i = i;
-          }
-        }
-      }
-      if (best_i < 0) {
-        break;
-      }
-
-      unique_ptr<BVHNode> collapsed = std::move(inner->children[best_i]);
-      InnerNode *ch = static_cast<InnerNode *>(collapsed.get());
-      assert(ch->num_children_ == 2);
-      inner->children[best_i] = std::move(ch->children[0]);
-      inner->children[inner->num_children_++] = std::move(ch->children[1]);
-    }
-
-    for (int i = 0; i < inner->num_children_; ++i) {
-      if (!inner->children[i]->is_leaf()) {
-        work.push_back(inner->children[i].get());
-      }
-    }
-  }
-
   return std::move(root);
 }
 
-void BVH2::pack_leaf(const BVHStackEntry &e, const LeafNode *leaf)
+static void write_leaf_node(int4 *dst,
+                            const LeafNode *leaf,
+                            const int *prim_index,
+                            const int *prim_type)
 {
-  assert(e.idx + BVH_NODE_LEAF_SIZE <= pack.leaf_nodes.size());
   int4 data[BVH_NODE_LEAF_SIZE];
   std::fill_n(data, BVH_NODE_LEAF_SIZE, zero_int4());
-  if (leaf->num_triangles() == 1 && pack.prim_index[leaf->lo] == -1) {
+  if (leaf->num_triangles() == 1 && prim_index[leaf->lo] == -1) {
     /* object */
     data[0].x = ~(leaf->lo);
     data[0].y = 0;
@@ -161,10 +112,84 @@ void BVH2::pack_leaf(const BVHStackEntry &e, const LeafNode *leaf)
   }
   data[0].z = leaf->visibility;
   if (leaf->num_triangles() != 0) {
-    data[0].w = pack.prim_type[leaf->lo];
+    data[0].w = prim_type[leaf->lo];
   }
 
-  std::copy_n(data, BVH_NODE_LEAF_SIZE, &pack.leaf_nodes[e.idx]);
+  std::copy_n(data, BVH_NODE_LEAF_SIZE, dst);
+}
+
+static void write_aligned_node(int4 *dst,
+                               const BoundBox bounds[4],
+                               const int child[4],
+                               const uint visibility[4])
+{
+  const int4 data[BVH_NODE_SIZE] = {
+      make_int4(visibility[0] & ~PATH_RAY_VISIBILITY_NODE_UNALIGNED,
+                visibility[1] & ~PATH_RAY_VISIBILITY_NODE_UNALIGNED,
+                visibility[2] & ~PATH_RAY_VISIBILITY_NODE_UNALIGNED,
+                visibility[3] & ~PATH_RAY_VISIBILITY_NODE_UNALIGNED),
+      make_int4(child[0], child[1], child[2], child[3]),
+      make_int4(__float_as_int(bounds[0].min.x),
+                __float_as_int(bounds[1].min.x),
+                __float_as_int(bounds[2].min.x),
+                __float_as_int(bounds[3].min.x)),
+      make_int4(__float_as_int(bounds[0].max.x),
+                __float_as_int(bounds[1].max.x),
+                __float_as_int(bounds[2].max.x),
+                __float_as_int(bounds[3].max.x)),
+      make_int4(__float_as_int(bounds[0].min.y),
+                __float_as_int(bounds[1].min.y),
+                __float_as_int(bounds[2].min.y),
+                __float_as_int(bounds[3].min.y)),
+      make_int4(__float_as_int(bounds[0].max.y),
+                __float_as_int(bounds[1].max.y),
+                __float_as_int(bounds[2].max.y),
+                __float_as_int(bounds[3].max.y)),
+      make_int4(__float_as_int(bounds[0].min.z),
+                __float_as_int(bounds[1].min.z),
+                __float_as_int(bounds[2].min.z),
+                __float_as_int(bounds[3].min.z)),
+      make_int4(__float_as_int(bounds[0].max.z),
+                __float_as_int(bounds[1].max.z),
+                __float_as_int(bounds[2].max.z),
+                __float_as_int(bounds[3].max.z)),
+  };
+
+  std::copy_n(data, BVH_NODE_SIZE, dst);
+}
+
+static void write_unaligned_node(int4 *dst,
+                                 const Transform &aligned_space0,
+                                 const Transform &aligned_space1,
+                                 const BoundBox &b0,
+                                 const BoundBox &b1,
+                                 const int c0,
+                                 const int c1,
+                                 const uint visibility0,
+                                 const uint visibility1)
+{
+  int4 data[BVH_UNALIGNED_NODE_SIZE];
+  const Transform space0 = BVHUnaligned::compute_node_transform(b0, aligned_space0);
+  const Transform space1 = BVHUnaligned::compute_node_transform(b1, aligned_space1);
+  data[0] = make_int4(visibility0 | PATH_RAY_VISIBILITY_NODE_UNALIGNED,
+                      visibility1 | PATH_RAY_VISIBILITY_NODE_UNALIGNED,
+                      c0,
+                      c1);
+
+  data[1] = __float4_as_int4(space0.x);
+  data[2] = __float4_as_int4(space0.y);
+  data[3] = __float4_as_int4(space0.z);
+  data[4] = __float4_as_int4(space1.x);
+  data[5] = __float4_as_int4(space1.y);
+  data[6] = __float4_as_int4(space1.z);
+
+  std::copy_n(data, BVH_UNALIGNED_NODE_SIZE, dst);
+}
+
+void BVH2::pack_leaf(const BVHStackEntry &e, const LeafNode *leaf)
+{
+  assert(e.idx + BVH_NODE_LEAF_SIZE <= pack.leaf_nodes.size());
+  write_leaf_node(&pack.leaf_nodes[e.idx], leaf, pack.prim_index.data(), pack.prim_type.data());
 }
 
 void BVH2::pack_inner(const BVHStackEntry &e,
@@ -206,40 +231,7 @@ void BVH2::pack_aligned_node(const int idx,
   for (int i = 0; i < 4; ++i) {
     assert(child[i] <= 0 || child[i] < pack.nodes.size());
   }
-
-  const int4 data[BVH_NODE_SIZE] = {
-      make_int4(visibility[0] & ~PATH_RAY_VISIBILITY_NODE_UNALIGNED,
-                visibility[1] & ~PATH_RAY_VISIBILITY_NODE_UNALIGNED,
-                visibility[2] & ~PATH_RAY_VISIBILITY_NODE_UNALIGNED,
-                visibility[3] & ~PATH_RAY_VISIBILITY_NODE_UNALIGNED),
-      make_int4(child[0], child[1], child[2], child[3]),
-      make_int4(__float_as_int(bounds[0].min.x),
-                __float_as_int(bounds[1].min.x),
-                __float_as_int(bounds[2].min.x),
-                __float_as_int(bounds[3].min.x)),
-      make_int4(__float_as_int(bounds[0].max.x),
-                __float_as_int(bounds[1].max.x),
-                __float_as_int(bounds[2].max.x),
-                __float_as_int(bounds[3].max.x)),
-      make_int4(__float_as_int(bounds[0].min.y),
-                __float_as_int(bounds[1].min.y),
-                __float_as_int(bounds[2].min.y),
-                __float_as_int(bounds[3].min.y)),
-      make_int4(__float_as_int(bounds[0].max.y),
-                __float_as_int(bounds[1].max.y),
-                __float_as_int(bounds[2].max.y),
-                __float_as_int(bounds[3].max.y)),
-      make_int4(__float_as_int(bounds[0].min.z),
-                __float_as_int(bounds[1].min.z),
-                __float_as_int(bounds[2].min.z),
-                __float_as_int(bounds[3].min.z)),
-      make_int4(__float_as_int(bounds[0].max.z),
-                __float_as_int(bounds[1].max.z),
-                __float_as_int(bounds[2].max.z),
-                __float_as_int(bounds[3].max.z)),
-  };
-
-  std::copy_n(data, BVH_NODE_SIZE, &pack.nodes[idx]);
+  write_aligned_node(&pack.nodes[idx], bounds, child, visibility);
 }
 
 void BVH2::pack_unaligned_inner(const BVHStackEntry &e,
@@ -270,99 +262,152 @@ void BVH2::pack_unaligned_node(const int idx,
   assert(idx + BVH_UNALIGNED_NODE_SIZE <= pack.nodes.size());
   assert(c0 < 0 || c0 < pack.nodes.size());
   assert(c1 < 0 || c1 < pack.nodes.size());
-
-  int4 data[BVH_UNALIGNED_NODE_SIZE];
-  const Transform space0 = BVHUnaligned::compute_node_transform(b0, aligned_space0);
-  const Transform space1 = BVHUnaligned::compute_node_transform(b1, aligned_space1);
-  data[0] = make_int4(visibility0 | PATH_RAY_VISIBILITY_NODE_UNALIGNED,
-                      visibility1 | PATH_RAY_VISIBILITY_NODE_UNALIGNED,
-                      c0,
-                      c1);
-
-  data[1] = __float4_as_int4(space0.x);
-  data[2] = __float4_as_int4(space0.y);
-  data[3] = __float4_as_int4(space0.z);
-  data[4] = __float4_as_int4(space1.x);
-  data[5] = __float4_as_int4(space1.y);
-  data[6] = __float4_as_int4(space1.z);
-
-  std::copy_n(data, BVH_UNALIGNED_NODE_SIZE, &pack.nodes[idx]);
+  write_unaligned_node(
+      &pack.nodes[idx], aligned_space0, aligned_space1, b0, b1, c0, c1, visibility0, visibility1);
 }
 
 void BVH2::pack_nodes(const BVHNode *root)
 {
-  const size_t num_nodes = root->getSubtreeSize(BVH_STAT_NODE_COUNT);
-  const size_t num_leaf_nodes = root->getSubtreeSize(BVH_STAT_LEAF_COUNT);
-  assert(num_leaf_nodes <= num_nodes);
-  const size_t num_inner_nodes = num_nodes - num_leaf_nodes;
-  size_t node_size;
-  if (params.use_unaligned_nodes) {
-    const size_t num_unaligned_nodes = root->getSubtreeSize(BVH_STAT_UNALIGNED_INNER_COUNT);
-    node_size = (num_unaligned_nodes * BVH_UNALIGNED_NODE_SIZE) +
-                (num_inner_nodes - num_unaligned_nodes) * BVH_NODE_SIZE;
-  }
-  else {
-    node_size = num_inner_nodes * BVH_NODE_SIZE;
-  }
-  /* Resize arrays */
+  /* Single-pass BVH4 collapse-and-pack directly from the binary BVH tree without
+   * mutating/deleting InnerNodes in widen_children_nodes or pre-counting via getSubtreeSize(). */
   pack.nodes.clear();
   pack.leaf_nodes.clear();
-  /* For top level BVH, first merge existing BVH's so we know the offsets. */
-  if (params.top_level) {
-    pack_instances(node_size, num_leaf_nodes * BVH_NODE_LEAF_SIZE);
-  }
-  else {
-    pack.nodes.resize(node_size);
-    pack.leaf_nodes.resize(num_leaf_nodes * BVH_NODE_LEAF_SIZE);
-  }
 
-  int nextNodeIdx = 0;
-  int nextLeafNodeIdx = 0;
+  const size_t prim_count = pack.prim_index.size();
+  std::vector<int4> tmp_nodes;
+  std::vector<int4> tmp_leaf_nodes;
+  tmp_nodes.reserve(std::max<size_t>(64, prim_count * 4));
+  tmp_leaf_nodes.reserve(std::max<size_t>(16, prim_count));
+
+  const bool check_unaligned = params.use_unaligned_nodes;
+  auto is_unaligned_inner = [&](const BVHNode *node) {
+    return check_unaligned && node->has_unaligned();
+  };
+  auto can_collapse = [&](const BVHNode *node) {
+    return !node->is_leaf() && (!check_unaligned || (!node->is_unaligned && !node->has_unaligned()));
+  };
+
+  size_t nextNodeIdx = 0;
+  size_t nextLeafNodeIdx = 0;
 
   vector<BVHStackEntry> stack;
   stack.reserve(BVHParams::MAX_DEPTH * 4);
   if (root->is_leaf()) {
     stack.push_back(BVHStackEntry(root, nextLeafNodeIdx++));
+    tmp_leaf_nodes.resize(nextLeafNodeIdx * BVH_NODE_LEAF_SIZE);
   }
   else {
     stack.push_back(BVHStackEntry(root, nextNodeIdx));
-    nextNodeIdx += root->has_unaligned() ? BVH_UNALIGNED_NODE_SIZE : BVH_NODE_SIZE;
+    nextNodeIdx += is_unaligned_inner(root) ? BVH_UNALIGNED_NODE_SIZE : BVH_NODE_SIZE;
+    tmp_nodes.resize(nextNodeIdx);
   }
+
+  const int *prim_index_data = pack.prim_index.data();
+  const int *prim_type_data = pack.prim_type.data();
 
   while (!stack.empty()) {
     const BVHStackEntry e = stack.back();
     stack.pop_back();
 
     if (e.node->is_leaf()) {
-      /* leaf node */
       const LeafNode *leaf = reinterpret_cast<const LeafNode *>(e.node);
-      pack_leaf(e, leaf);
+      write_leaf_node(
+          &tmp_leaf_nodes[e.idx * BVH_NODE_LEAF_SIZE], leaf, prim_index_data, prim_type_data);
     }
     else {
-      /* inner node */
-      const int num_children = e.node->num_children();
-      assert(num_children >= 2 && num_children <= 4);
+      const BVHNode *ch_nodes[4] = {e.node->get_child(0), e.node->get_child(1), nullptr, nullptr};
+      int num_children = 2;
+
+      if (!check_unaligned || (!e.node->is_unaligned && !e.node->has_unaligned())) {
+        while (num_children < 4) {
+          int best_i = -1;
+          float best_area = -1.0f;
+          for (int i = 0; i < num_children; ++i) {
+            if (can_collapse(ch_nodes[i])) {
+              const float area = ch_nodes[i]->bounds.half_area();
+              if (area > best_area) {
+                best_area = area;
+                best_i = i;
+              }
+            }
+          }
+          if (best_i < 0) {
+            break;
+          }
+          const BVHNode *collapsed = ch_nodes[best_i];
+          ch_nodes[best_i] = collapsed->get_child(0);
+          ch_nodes[num_children++] = collapsed->get_child(1);
+        }
+      }
+
       BVHStackEntry child_entries[4];
       for (int i = 0; i < num_children; ++i) {
-        const BVHNode *ch = e.node->get_child(i);
+        const BVHNode *ch = ch_nodes[i];
         int idx;
         if (ch->is_leaf()) {
-          idx = nextLeafNodeIdx++;
+          idx = static_cast<int>(nextLeafNodeIdx++);
         }
         else {
-          idx = nextNodeIdx;
-          nextNodeIdx += ch->has_unaligned() ? BVH_UNALIGNED_NODE_SIZE : BVH_NODE_SIZE;
+          idx = static_cast<int>(nextNodeIdx);
+          nextNodeIdx += is_unaligned_inner(ch) ? BVH_UNALIGNED_NODE_SIZE : BVH_NODE_SIZE;
         }
         child_entries[i] = BVHStackEntry(ch, idx);
       }
 
-      pack_inner(e, child_entries, num_children);
+      if (nextNodeIdx > tmp_nodes.size()) {
+        tmp_nodes.resize(nextNodeIdx);
+      }
+      if (nextLeafNodeIdx * BVH_NODE_LEAF_SIZE > tmp_leaf_nodes.size()) {
+        tmp_leaf_nodes.resize(nextLeafNodeIdx * BVH_NODE_LEAF_SIZE);
+      }
+
+      if (num_children == 2 && (ch_nodes[0]->is_unaligned || ch_nodes[1]->is_unaligned)) {
+        write_unaligned_node(&tmp_nodes[e.idx],
+                             ch_nodes[0]->get_aligned_space(),
+                             ch_nodes[1]->get_aligned_space(),
+                             ch_nodes[0]->bounds,
+                             ch_nodes[1]->bounds,
+                             child_entries[0].encodeIdx(),
+                             child_entries[1].encodeIdx(),
+                             ch_nodes[0]->visibility,
+                             ch_nodes[1]->visibility);
+      }
+      else {
+        BoundBox bounds[4];
+        int child[4] = {0, 0, 0, 0};
+        uint visibility[4] = {0, 0, 0, 0};
+        for (int i = 0; i < num_children; ++i) {
+          bounds[i] = ch_nodes[i]->bounds;
+          child[i] = child_entries[i].encodeIdx();
+          visibility[i] = ch_nodes[i]->visibility;
+        }
+        for (int i = num_children; i < 4; ++i) {
+          bounds[i] = BoundBox(zero_float3(), zero_float3());
+        }
+        write_aligned_node(&tmp_nodes[e.idx], bounds, child, visibility);
+      }
+
       for (int i = 0; i < num_children; ++i) {
         stack.push_back(child_entries[i]);
       }
     }
   }
-  assert(node_size == nextNodeIdx);
+
+  if (params.top_level) {
+    pack_instances(tmp_nodes.size(), tmp_leaf_nodes.size());
+  }
+  else {
+    pack.nodes.resize(tmp_nodes.size());
+    pack.leaf_nodes.resize(tmp_leaf_nodes.size());
+  }
+
+  if (!tmp_nodes.empty()) {
+    std::copy_n(tmp_nodes.data(), tmp_nodes.size(), pack.nodes.data());
+  }
+  if (!tmp_leaf_nodes.empty()) {
+    std::copy_n(tmp_leaf_nodes.data(), tmp_leaf_nodes.size(), pack.leaf_nodes.data());
+  }
+
   /* root index to start traversal at, to handle case of single leaf node */
   pack.root_index = (root->is_leaf()) ? -1 : 0;
 }

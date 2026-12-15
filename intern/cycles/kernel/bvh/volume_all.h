@@ -78,7 +78,7 @@ ccl_device_inline
                                        dist,
                                        &cidx);
 
-        node_addr = bvh_next_node(cidx, dist, traverse_mask, traversal_stack, &stack_ptr);
+        node_addr = bvh_next_node(cidx, traverse_mask, traversal_stack, &stack_ptr);
       }
 
       /* if node is leaf, fetch triangle list */

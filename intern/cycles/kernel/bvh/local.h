@@ -79,26 +79,19 @@ ccl_device_inline
     do {
       /* traverse internal nodes */
       while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
-        int4 cidx;
         int traverse_mask;
         float dist[4];
 
 #if BVH_FEATURE(BVH_HAIR)
+        int4 cidx;
         traverse_mask = NODE_INTERSECT(
             kg, P, dir, idir, tmin, isect_t, node_addr, PATH_RAY_VISIBILITY_OBJECT_ALL, dist, &cidx);
+        node_addr = bvh_next_node(cidx, traverse_mask, traversal_stack, &stack_ptr);
 #else
-        traverse_mask = bvh_aligned_node_intersect_fma(kg,
-                                                       neg_ood,
-                                                       idir,
-                                                       tmin,
-                                                       isect_t,
-                                                       node_addr,
-                                                       PATH_RAY_VISIBILITY_OBJECT_ALL,
-                                                       dist,
-                                                       &cidx);
+        traverse_mask = bvh_aligned_node_intersect_fma(
+            kg, neg_ood, idir, tmin, isect_t, node_addr, PATH_RAY_VISIBILITY_OBJECT_ALL, dist);
+        node_addr = bvh_next_node_addr(kg, node_addr, traverse_mask, traversal_stack, &stack_ptr);
 #endif
-
-        node_addr = bvh_next_node(cidx, dist, traverse_mask, traversal_stack, &stack_ptr);
       }
 
       /* if node is leaf, fetch triangle list */
