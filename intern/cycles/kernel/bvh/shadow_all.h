@@ -84,7 +84,7 @@ ccl_device_inline
 
       /* if node is leaf, fetch triangle list */
       if (node_addr < 0) {
-        float4 leaf = kernel_data_fetch(bvh_leaf_nodes, (-node_addr - 1));
+        float4 leaf = BVH_FETCH_LEAF(-node_addr - 1);
         int prim_addr = __float_as_int(leaf.x);
 
         if (prim_addr >= 0) {
@@ -102,9 +102,9 @@ ccl_device_inline
           if (kernel_data.bvh.use_bvh_tris) {
             for (; prim_addr < prim_addr2; prim_addr++) {
               const int base = prim_addr * 3;
-              const int4 t0 = kernel_data_fetch(bvh_tris, base + 0);
-              const int4 t1 = kernel_data_fetch(bvh_tris, base + 1);
-              const int4 t2 = kernel_data_fetch(bvh_tris, base + 2);
+              const int4 t0 = BVH_FETCH_TRI(base + 0);
+              const int4 t1 = BVH_FETCH_TRI(base + 1);
+              const int4 t2 = BVH_FETCH_TRI(base + 2);
               const int prim = t0.w;
               const int prim_object = (object == OBJECT_NONE) ? t1.w : object;
               if (intersection_skip_self_shadow(ray->self, prim_object, prim)) {

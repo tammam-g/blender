@@ -22,10 +22,16 @@ ccl_device_forceinline Transform bvh_unaligned_node_fetch_space(KernelGlobals kg
   return space;
 }
 
-#ifdef __KERNEL_CUDA__
+#if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__)
 #  define BVH_FMA(a, b, c) __fmaf_rn((a), (b), (c))
+#  define BVH_FETCH_NODE(idx) __ldg(&kernel_data_fetch(bvh_nodes, (idx)))
+#  define BVH_FETCH_LEAF(idx) __ldg(&kernel_data_fetch(bvh_leaf_nodes, (idx)))
+#  define BVH_FETCH_TRI(idx) __ldg(&kernel_data_fetch(bvh_tris, (idx)))
 #else
 #  define BVH_FMA(a, b, c) ((a) * (b) + (c))
+#  define BVH_FETCH_NODE(idx) kernel_data_fetch(bvh_nodes, (idx))
+#  define BVH_FETCH_LEAF(idx) kernel_data_fetch(bvh_leaf_nodes, (idx))
+#  define BVH_FETCH_TRI(idx) kernel_data_fetch(bvh_tris, (idx))
 #endif
 
 ccl_device_forceinline int bvh_aligned_node_intersect_fma(KernelGlobals kg,
@@ -37,89 +43,70 @@ ccl_device_forceinline int bvh_aligned_node_intersect_fma(KernelGlobals kg,
                                                           const uint visibility,
                                                           float dist[4])
 {
-  float4 tmin4 = make_float4(tmin, tmin, tmin, tmin);
-  float4 tmax4 = make_float4(tmax, tmax, tmax, tmax);
+  /* Since all aligned BVH4 slots satisfy min <= max and bvh_clamp_direction guarantees finite
+   * non-zero idir, indexing near/far planes by the ray direction sign bit eliminates 24 per-node
+   * min/max instructions and halves the critical FMNMX dependency chain. */
+  const int sx = (int)(__float_as_uint(idir.x) >> 31);
+  const int sy = (int)(__float_as_uint(idir.y) >> 31);
+  const int sz = (int)(__float_as_uint(idir.z) >> 31);
 
+  float tmin0, tmax0, tmin1, tmax1, tmin2, tmax2, tmin3, tmax3;
   {
-    const float4 minx = kernel_data_fetch(bvh_nodes, node_addr + 2);
-    const float4 maxx = kernel_data_fetch(bvh_nodes, node_addr + 3);
-    const float lo0 = BVH_FMA(minx.x, idir.x, neg_ood.x);
-    const float hi0 = BVH_FMA(maxx.x, idir.x, neg_ood.x);
-    const float lo1 = BVH_FMA(minx.y, idir.x, neg_ood.x);
-    const float hi1 = BVH_FMA(maxx.y, idir.x, neg_ood.x);
-    const float lo2 = BVH_FMA(minx.z, idir.x, neg_ood.x);
-    const float hi2 = BVH_FMA(maxx.z, idir.x, neg_ood.x);
-    const float lo3 = BVH_FMA(minx.w, idir.x, neg_ood.x);
-    const float hi3 = BVH_FMA(maxx.w, idir.x, neg_ood.x);
-    tmin4.x = max(tmin4.x, min(lo0, hi0));
-    tmax4.x = min(tmax4.x, max(lo0, hi0));
-    tmin4.y = max(tmin4.y, min(lo1, hi1));
-    tmax4.y = min(tmax4.y, max(lo1, hi1));
-    tmin4.z = max(tmin4.z, min(lo2, hi2));
-    tmax4.z = min(tmax4.z, max(lo2, hi2));
-    tmin4.w = max(tmin4.w, min(lo3, hi3));
-    tmax4.w = min(tmax4.w, max(lo3, hi3));
+    const float4 near_x = BVH_FETCH_NODE(node_addr + 2 + sx);
+    const float4 far_x = BVH_FETCH_NODE(node_addr + 3 - sx);
+    tmin0 = max(tmin, BVH_FMA(near_x.x, idir.x, neg_ood.x));
+    tmax0 = min(tmax, BVH_FMA(far_x.x, idir.x, neg_ood.x));
+    tmin1 = max(tmin, BVH_FMA(near_x.y, idir.x, neg_ood.x));
+    tmax1 = min(tmax, BVH_FMA(far_x.y, idir.x, neg_ood.x));
+    tmin2 = max(tmin, BVH_FMA(near_x.z, idir.x, neg_ood.x));
+    tmax2 = min(tmax, BVH_FMA(far_x.z, idir.x, neg_ood.x));
+    tmin3 = max(tmin, BVH_FMA(near_x.w, idir.x, neg_ood.x));
+    tmax3 = min(tmax, BVH_FMA(far_x.w, idir.x, neg_ood.x));
   }
 
   {
-    const float4 miny = kernel_data_fetch(bvh_nodes, node_addr + 4);
-    const float4 maxy = kernel_data_fetch(bvh_nodes, node_addr + 5);
-    const float lo0 = BVH_FMA(miny.x, idir.y, neg_ood.y);
-    const float hi0 = BVH_FMA(maxy.x, idir.y, neg_ood.y);
-    const float lo1 = BVH_FMA(miny.y, idir.y, neg_ood.y);
-    const float hi1 = BVH_FMA(maxy.y, idir.y, neg_ood.y);
-    const float lo2 = BVH_FMA(miny.z, idir.y, neg_ood.y);
-    const float hi2 = BVH_FMA(maxy.z, idir.y, neg_ood.y);
-    const float lo3 = BVH_FMA(miny.w, idir.y, neg_ood.y);
-    const float hi3 = BVH_FMA(maxy.w, idir.y, neg_ood.y);
-    tmin4.x = max(tmin4.x, min(lo0, hi0));
-    tmax4.x = min(tmax4.x, max(lo0, hi0));
-    tmin4.y = max(tmin4.y, min(lo1, hi1));
-    tmax4.y = min(tmax4.y, max(lo1, hi1));
-    tmin4.z = max(tmin4.z, min(lo2, hi2));
-    tmax4.z = min(tmax4.z, max(lo2, hi2));
-    tmin4.w = max(tmin4.w, min(lo3, hi3));
-    tmax4.w = min(tmax4.w, max(lo3, hi3));
+    const float4 near_y = BVH_FETCH_NODE(node_addr + 4 + sy);
+    const float4 far_y = BVH_FETCH_NODE(node_addr + 5 - sy);
+    tmin0 = max(tmin0, BVH_FMA(near_y.x, idir.y, neg_ood.y));
+    tmax0 = min(tmax0, BVH_FMA(far_y.x, idir.y, neg_ood.y));
+    tmin1 = max(tmin1, BVH_FMA(near_y.y, idir.y, neg_ood.y));
+    tmax1 = min(tmax1, BVH_FMA(far_y.y, idir.y, neg_ood.y));
+    tmin2 = max(tmin2, BVH_FMA(near_y.z, idir.y, neg_ood.y));
+    tmax2 = min(tmax2, BVH_FMA(far_y.z, idir.y, neg_ood.y));
+    tmin3 = max(tmin3, BVH_FMA(near_y.w, idir.y, neg_ood.y));
+    tmax3 = min(tmax3, BVH_FMA(far_y.w, idir.y, neg_ood.y));
   }
 
   {
-    const float4 minz = kernel_data_fetch(bvh_nodes, node_addr + 6);
-    const float4 maxz = kernel_data_fetch(bvh_nodes, node_addr + 7);
-    const float lo0 = BVH_FMA(minz.x, idir.z, neg_ood.z);
-    const float hi0 = BVH_FMA(maxz.x, idir.z, neg_ood.z);
-    const float lo1 = BVH_FMA(minz.y, idir.z, neg_ood.z);
-    const float hi1 = BVH_FMA(maxz.y, idir.z, neg_ood.z);
-    const float lo2 = BVH_FMA(minz.z, idir.z, neg_ood.z);
-    const float hi2 = BVH_FMA(maxz.z, idir.z, neg_ood.z);
-    const float lo3 = BVH_FMA(minz.w, idir.z, neg_ood.z);
-    const float hi3 = BVH_FMA(maxz.w, idir.z, neg_ood.z);
-    tmin4.x = max(tmin4.x, min(lo0, hi0));
-    tmax4.x = min(tmax4.x, max(lo0, hi0));
-    tmin4.y = max(tmin4.y, min(lo1, hi1));
-    tmax4.y = min(tmax4.y, max(lo1, hi1));
-    tmin4.z = max(tmin4.z, min(lo2, hi2));
-    tmax4.z = min(tmax4.z, max(lo2, hi2));
-    tmin4.w = max(tmin4.w, min(lo3, hi3));
-    tmax4.w = min(tmax4.w, max(lo3, hi3));
+    const float4 near_z = BVH_FETCH_NODE(node_addr + 6 + sz);
+    const float4 far_z = BVH_FETCH_NODE(node_addr + 7 - sz);
+    tmin0 = max(tmin0, BVH_FMA(near_z.x, idir.z, neg_ood.z));
+    tmax0 = min(tmax0, BVH_FMA(far_z.x, idir.z, neg_ood.z));
+    tmin1 = max(tmin1, BVH_FMA(near_z.y, idir.z, neg_ood.z));
+    tmax1 = min(tmax1, BVH_FMA(far_z.y, idir.z, neg_ood.z));
+    tmin2 = max(tmin2, BVH_FMA(near_z.z, idir.z, neg_ood.z));
+    tmax2 = min(tmax2, BVH_FMA(far_z.z, idir.z, neg_ood.z));
+    tmin3 = max(tmin3, BVH_FMA(near_z.w, idir.z, neg_ood.z));
+    tmax3 = min(tmax3, BVH_FMA(far_z.w, idir.z, neg_ood.z));
   }
 
-  dist[0] = tmin4.x;
-  dist[1] = tmin4.y;
-  dist[2] = tmin4.z;
-  dist[3] = tmin4.w;
+  dist[0] = tmin0;
+  dist[1] = tmin1;
+  dist[2] = tmin2;
+  dist[3] = tmin3;
 
 #ifdef __VISIBILITY_FLAG__
-  const float4 vis = kernel_data_fetch(bvh_nodes, node_addr + 0);
-  return (((tmax4.x >= tmin4.x) && (__float_as_uint(vis.x) & visibility)) ? 1 : 0) |
-         (((tmax4.y >= tmin4.y) && (__float_as_uint(vis.y) & visibility)) ? 2 : 0) |
-         (((tmax4.z >= tmin4.z) && (__float_as_uint(vis.z) & visibility)) ? 4 : 0) |
-         (((tmax4.w >= tmin4.w) && (__float_as_uint(vis.w) & visibility)) ? 8 : 0);
+  const float4 vis = BVH_FETCH_NODE(node_addr + 0);
+  return (((tmax0 >= tmin0) && (__float_as_uint(vis.x) & visibility)) ? 1 : 0) |
+         (((tmax1 >= tmin1) && (__float_as_uint(vis.y) & visibility)) ? 2 : 0) |
+         (((tmax2 >= tmin2) && (__float_as_uint(vis.z) & visibility)) ? 4 : 0) |
+         (((tmax3 >= tmin3) && (__float_as_uint(vis.w) & visibility)) ? 8 : 0);
 #else
-  const float4 cidx_f = kernel_data_fetch(bvh_nodes, node_addr + 1);
-  return (((tmax4.x >= tmin4.x) && (__float_as_int(cidx_f.x) != 0)) ? 1 : 0) |
-         (((tmax4.y >= tmin4.y) && (__float_as_int(cidx_f.y) != 0)) ? 2 : 0) |
-         (((tmax4.z >= tmin4.z) && (__float_as_int(cidx_f.z) != 0)) ? 4 : 0) |
-         (((tmax4.w >= tmin4.w) && (__float_as_int(cidx_f.w) != 0)) ? 8 : 0);
+  const float4 cidx_f = BVH_FETCH_NODE(node_addr + 1);
+  return (((tmax0 >= tmin0) && (__float_as_int(cidx_f.x) != 0)) ? 1 : 0) |
+         (((tmax1 >= tmin1) && (__float_as_int(cidx_f.y) != 0)) ? 2 : 0) |
+         (((tmax2 >= tmin2) && (__float_as_int(cidx_f.z) != 0)) ? 4 : 0) |
+         (((tmax3 >= tmin3) && (__float_as_int(cidx_f.w) != 0)) ? 8 : 0);
 #endif
 }
 
@@ -410,7 +397,7 @@ ccl_device_forceinline int bvh_next_node_dist_addr(KernelGlobals kg,
     return popped.addr;
   }
 
-  const float4 cidx_f = kernel_data_fetch(bvh_nodes, node_addr + 1);
+  const float4 cidx_f = BVH_FETCH_NODE(node_addr + 1);
   if ((mask & (mask - 1)) == 0) {
     return (mask == 1) ? __float_as_int(cidx_f.x) :
            (mask == 2) ? __float_as_int(cidx_f.y) :
@@ -478,7 +465,7 @@ ccl_device_forceinline int bvh_next_node_addr(KernelGlobals kg,
     --(*stack_ptr);
     return addr;
   }
-  const float4 cidx_f = kernel_data_fetch(bvh_nodes, node_addr + 1);
+  const float4 cidx_f = BVH_FETCH_NODE(node_addr + 1);
   if ((mask & (mask - 1)) == 0) {
     return (mask == 1) ? __float_as_int(cidx_f.x) :
            (mask == 2) ? __float_as_int(cidx_f.y) :
