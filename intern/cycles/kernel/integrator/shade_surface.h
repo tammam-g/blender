@@ -764,9 +764,9 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
 #endif /* defined(__AO__) */
 
 template<uint64_t node_feature_mask>
-ccl_device int integrate_surface(KernelGlobals kg,
-                                 IntegratorState state,
-                                 ccl_global float *ccl_restrict render_buffer)
+ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
+                                                 IntegratorState state,
+                                                 ccl_global float *ccl_restrict render_buffer)
 
 {
   PROFILING_INIT_FOR_SHADER(kg, PROFILING_SHADE_SURFACE_SETUP);

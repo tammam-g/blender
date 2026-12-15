@@ -1076,8 +1076,8 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   const int spec_svm_stack = clamp(
       (int)align_up((size_t)max(raw_svm_stack, 16), 8), 16, SVM_STACK_SIZE);
 
-  const int surface_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_SURFACE_THREADS", 384);
-  const int surface_min_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_SURFACE_MIN_BLOCKS", 1);
+  const int surface_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_SURFACE_THREADS", 256);
+  const int surface_min_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_SURFACE_MIN_BLOCKS", 2);
   const int other_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_OTHER_THREADS", 256);
   const int other_min_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_OTHER_MIN_BLOCKS", 2);
   const char *inline_env = getenv("CYCLES_CUDA_SPEC_INLINE_SVM");
