@@ -14,11 +14,39 @@ CCL_NAMESPACE_BEGIN
 
 /* CUDADeviceQueue */
 
-OptiXDeviceQueue::OptiXDeviceQueue(OptiXDevice *device) : CUDADeviceQueue(device) {}
+OptiXDeviceQueue::OptiXDeviceQueue(OptiXDevice *device) : CUDADeviceQueue(device)
+{
+  const CUDAContextScope scope(cuda_device_);
+  if (cuMemHostAlloc(reinterpret_cast<void **>(&pinned_staging_),
+                     kPinnedStagingBytes,
+                     CU_MEMHOSTALLOC_PORTABLE) != CUDA_SUCCESS)
+  {
+    pinned_staging_ = nullptr;
+  }
+}
+
+OptiXDeviceQueue::~OptiXDeviceQueue()
+{
+  if (pinned_staging_ != nullptr) {
+    const CUDAContextScope scope(cuda_device_);
+    cuStreamSynchronize(cuda_stream_);
+    cuMemFreeHost(pinned_staging_);
+    pinned_staging_ = nullptr;
+  }
+}
 
 void OptiXDeviceQueue::init_execution()
 {
   CUDADeviceQueue::init_execution();
+  cached_fields_mask_ = 0;
+  pinned_staging_used_ = 0;
+}
+
+bool OptiXDeviceQueue::synchronize()
+{
+  const bool ok = CUDADeviceQueue::synchronize();
+  pinned_staging_used_ = 0;
+  return ok;
 }
 
 static bool is_optix_specific_kernel(DeviceKernel kernel, bool osl_shading, bool osl_camera)
@@ -69,35 +97,82 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
   const device_ptr sbt_data_ptr = optix_device->sbt_data.device_pointer;
   const device_ptr launch_params_ptr = optix_device->launch_params.device_pointer;
 
-  auto set_launch_param = [&](size_t offset, size_t size, int arg) {
-    cuda_device_assert(
-        cuda_device_,
-        cuMemcpyHtoDAsync(launch_params_ptr + offset, args.values[arg], size, cuda_stream_));
+  if (launch_params_ptr != cached_launch_params_ptr_) {
+    cached_launch_params_ptr_ = launch_params_ptr;
+    cached_fields_mask_ = 0;
+  }
+
+  /* Cache KernelParamsOptiX prefix fields to skip redundant H2D copies, and stage changed fields
+   * through pinned host memory so cuMemcpyHtoDAsync never needs cuStreamSynchronize. */
+  bool need_sync = false;
+  auto set_launch_param_cached = [&](size_t offset, int arg, uint8_t bit, auto &cached_val) {
+    using T = std::decay_t<decltype(cached_val)>;
+    T val;
+    memcpy(&val, args.values[arg], sizeof(T));
+    if (!(cached_fields_mask_ & bit) || val != cached_val) {
+      if (pinned_staging_ != nullptr) {
+        const size_t aligned_size = align_up(sizeof(T), 16);
+        if (pinned_staging_used_ + aligned_size > kPinnedStagingBytes) {
+          cuda_device_assert(cuda_device_, cuStreamSynchronize(cuda_stream_));
+          pinned_staging_used_ = 0;
+        }
+        uint8_t *slot = pinned_staging_ + pinned_staging_used_;
+        memcpy(slot, &val, sizeof(T));
+        pinned_staging_used_ += aligned_size;
+        cuda_device_assert(
+            cuda_device_,
+            cuMemcpyHtoDAsync(launch_params_ptr + offset, slot, sizeof(T), cuda_stream_));
+      }
+      else {
+        cuda_device_assert(
+            cuda_device_,
+            cuMemcpyHtoDAsync(
+                launch_params_ptr + offset, args.values[arg], sizeof(T), cuda_stream_));
+        need_sync = true;
+      }
+      cached_val = val;
+      cached_fields_mask_ |= bit;
+    }
   };
 
-  set_launch_param(offsetof(KernelParamsOptiX, path_index_array), sizeof(device_ptr), 0);
+  set_launch_param_cached(
+      offsetof(KernelParamsOptiX, path_index_array), 0, (1u << 0), cached_path_index_array_);
 
   if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST ||
       kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW || device_kernel_has_shading(kernel))
   {
-    set_launch_param(offsetof(KernelParamsOptiX, render_buffer), sizeof(device_ptr), 1);
+    set_launch_param_cached(
+        offsetof(KernelParamsOptiX, render_buffer), 1, (1u << 1), cached_render_buffer_);
   }
   if (kernel == DEVICE_KERNEL_SHADER_EVAL_DISPLACE ||
       kernel == DEVICE_KERNEL_SHADER_EVAL_BACKGROUND ||
       kernel == DEVICE_KERNEL_SHADER_EVAL_CURVE_SHADOW_TRANSPARENCY ||
       kernel == DEVICE_KERNEL_SHADER_EVAL_VOLUME_DENSITY)
   {
-    set_launch_param(offsetof(KernelParamsOptiX, shader_eval_cache_miss), sizeof(device_ptr), 2);
-    set_launch_param(offsetof(KernelParamsOptiX, shader_eval_offset), sizeof(int32_t), 3);
+    set_launch_param_cached(offsetof(KernelParamsOptiX, shader_eval_cache_miss),
+                            2,
+                            (1u << 2),
+                            cached_shader_eval_cache_miss_);
+    set_launch_param_cached(offsetof(KernelParamsOptiX, shader_eval_offset),
+                            3,
+                            (1u << 3),
+                            cached_shader_eval_offset_);
   }
 
   if (kernel == DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA) {
-    set_launch_param(offsetof(KernelParamsOptiX, num_tiles), sizeof(int32_t), 1);
-    set_launch_param(offsetof(KernelParamsOptiX, render_buffer), sizeof(device_ptr), 2);
-    set_launch_param(offsetof(KernelParamsOptiX, max_tile_work_size), sizeof(int32_t), 3);
+    set_launch_param_cached(
+        offsetof(KernelParamsOptiX, num_tiles), 1, (1u << 4), cached_num_tiles_);
+    set_launch_param_cached(
+        offsetof(KernelParamsOptiX, render_buffer), 2, (1u << 1), cached_render_buffer_);
+    set_launch_param_cached(offsetof(KernelParamsOptiX, max_tile_work_size),
+                            3,
+                            (1u << 5),
+                            cached_max_tile_work_size_);
   }
 
-  cuda_device_assert(cuda_device_, cuStreamSynchronize(cuda_stream_));
+  if (need_sync) {
+    cuda_device_assert(cuda_device_, cuStreamSynchronize(cuda_stream_));
+  }
 
   OptixPipeline pipeline = nullptr;
   OptixShaderBindingTable sbt_params = {};
