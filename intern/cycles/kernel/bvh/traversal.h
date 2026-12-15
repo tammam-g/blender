@@ -35,10 +35,7 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
 
   /* Interleaved L1-cached traversal stack (single 64-bit load/store per push/pop; preserves full
    * 128 KB L1 cache on sm_89 without static shared-memory carveout). */
-  struct alignas(8) BVHStackEntry {
-    int addr;
-    float dist;
-  };
+  using BVHStackEntry = BVHDistStackEntry;
   BVHStackEntry traversal_stack[BVH_STACK_SIZE];
   traversal_stack[0] = {ENTRYPOINT_SENTINEL, -FLT_MAX};
 
@@ -70,53 +67,20 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
     do {
       /* traverse internal nodes */
       while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
-        int node_addr_child1, traverse_mask;
-        float dist[2];
-        float4 cnodes = kernel_data_fetch(bvh_nodes, node_addr + 0);
+        int4 cidx;
+        int traverse_mask;
+        float dist[4];
 
-        {
 #if BVH_FEATURE(BVH_HAIR)
-          traverse_mask = NODE_INTERSECT(
-              kg, P, dir, idir, tmin, isect->t, node_addr, visibility, dist);
+        traverse_mask = NODE_INTERSECT(
+            kg, P, dir, idir, tmin, isect->t, node_addr, visibility, dist, &cidx);
 #else
-          traverse_mask = bvh_aligned_node_intersect_fma(
-              kg, neg_ood, idir, tmin, isect->t, node_addr, cnodes, visibility, dist);
+        traverse_mask = bvh_aligned_node_intersect_fma(
+            kg, neg_ood, idir, tmin, isect->t, node_addr, visibility, dist, &cidx);
 #endif
-        }
 
-        node_addr = __float_as_int(cnodes.z);
-        node_addr_child1 = __float_as_int(cnodes.w);
-
-        if (traverse_mask == 3) {
-          /* Both children were intersected, push the farther one with its entry distance. */
-          bool is_closest_child1 = (dist[1] < dist[0]);
-          float far_dist = dist[1];
-          if (is_closest_child1) {
-            int tmp = node_addr;
-            node_addr = node_addr_child1;
-            node_addr_child1 = tmp;
-            far_dist = dist[0];
-          }
-
-          ++stack_ptr;
-          kernel_assert(stack_ptr < BVH_STACK_SIZE);
-          traversal_stack[stack_ptr] = {node_addr_child1, far_dist};
-        }
-        else {
-          /* One child was intersected. */
-          if (traverse_mask == 2) {
-            node_addr = node_addr_child1;
-          }
-          else if (traverse_mask == 0) {
-            /* Neither child was intersected; pop and prune subtrees beyond current hit t. */
-            BVHStackEntry popped;
-            do {
-              popped = traversal_stack[stack_ptr];
-              --stack_ptr;
-            } while (popped.dist > isect->t);
-            node_addr = popped.addr;
-          }
-        }
+        node_addr = bvh_next_node_dist(
+            cidx, dist, traverse_mask, isect->t, traversal_stack, &stack_ptr);
       }
 
       /* if node is leaf, fetch triangle list */

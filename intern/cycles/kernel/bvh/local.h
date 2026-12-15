@@ -79,13 +79,13 @@ ccl_device_inline
     do {
       /* traverse internal nodes */
       while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
-        int node_addr_child1, traverse_mask;
-        float dist[2];
-        float4 cnodes = kernel_data_fetch(bvh_nodes, node_addr + 0);
+        int4 cidx;
+        int traverse_mask;
+        float dist[4];
 
 #if BVH_FEATURE(BVH_HAIR)
         traverse_mask = NODE_INTERSECT(
-            kg, P, dir, idir, tmin, isect_t, node_addr, PATH_RAY_VISIBILITY_OBJECT_ALL, dist);
+            kg, P, dir, idir, tmin, isect_t, node_addr, PATH_RAY_VISIBILITY_OBJECT_ALL, dist, &cidx);
 #else
         traverse_mask = bvh_aligned_node_intersect_fma(kg,
                                                        neg_ood,
@@ -93,38 +93,12 @@ ccl_device_inline
                                                        tmin,
                                                        isect_t,
                                                        node_addr,
-                                                       cnodes,
                                                        PATH_RAY_VISIBILITY_OBJECT_ALL,
-                                                       dist);
+                                                       dist,
+                                                       &cidx);
 #endif
 
-        node_addr = __float_as_int(cnodes.z);
-        node_addr_child1 = __float_as_int(cnodes.w);
-
-        if (traverse_mask == 3) {
-          /* Both children were intersected, push the farther one. */
-          bool is_closest_child1 = (dist[1] < dist[0]);
-          if (is_closest_child1) {
-            int tmp = node_addr;
-            node_addr = node_addr_child1;
-            node_addr_child1 = tmp;
-          }
-
-          ++stack_ptr;
-          kernel_assert(stack_ptr < BVH_STACK_SIZE);
-          traversal_stack[stack_ptr] = node_addr_child1;
-        }
-        else {
-          /* One child was intersected. */
-          if (traverse_mask == 2) {
-            node_addr = node_addr_child1;
-          }
-          else if (traverse_mask == 0) {
-            /* Neither child was intersected. */
-            node_addr = traversal_stack[stack_ptr];
-            --stack_ptr;
-          }
-        }
+        node_addr = bvh_next_node(cidx, dist, traverse_mask, traversal_stack, &stack_ptr);
       }
 
       /* if node is leaf, fetch triangle list */

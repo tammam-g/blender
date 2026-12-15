@@ -17,7 +17,7 @@
 CCL_NAMESPACE_BEGIN
 
 // NOLINTBEGIN
-#define BVH_NODE_SIZE 4
+#define BVH_NODE_SIZE 8
 #define BVH_NODE_LEAF_SIZE 1
 #define BVH_UNALIGNED_NODE_SIZE 7
 // NOLINTEND
@@ -54,18 +54,15 @@ class BVH2 : public BVH {
   void pack_nodes(const BVHNode *root);
 
   void pack_leaf(const BVHStackEntry &e, const LeafNode *leaf);
-  void pack_inner(const BVHStackEntry &e, const BVHStackEntry &e0, const BVHStackEntry &e1);
+  void pack_inner(const BVHStackEntry &e, const BVHStackEntry children[4], const int num_children);
 
   void pack_aligned_inner(const BVHStackEntry &e,
-                          const BVHStackEntry &e0,
-                          const BVHStackEntry &e1);
+                          const BVHStackEntry children[4],
+                          const int num_children);
   void pack_aligned_node(const int idx,
-                         const BoundBox &b0,
-                         const BoundBox &b1,
-                         int c0,
-                         int c1,
-                         uint visibility0,
-                         uint visibility1);
+                         const BoundBox bounds[4],
+                         const int child[4],
+                         const uint visibility[4]);
 
   void pack_unaligned_inner(const BVHStackEntry &e,
                             const BVHStackEntry &e0,

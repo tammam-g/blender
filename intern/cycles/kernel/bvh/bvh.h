@@ -308,10 +308,7 @@ ccl_device_inline bool bvh_intersect_local_single_triangles(
   /* Closest-hit local traversal for random-walk SSS (single_hit=true, max_hits=1, lcg=nullptr):
    * shrinks isect_t on every hit, prunes popped nodes via distance-on-stack, uses coalesced
    * bvh_tris when available, and computes Ng[0] once after traversal completes. */
-  struct alignas(8) BVHLocalStackEntry {
-    int addr;
-    float dist;
-  };
+  using BVHLocalStackEntry = BVHDistStackEntry;
   BVHLocalStackEntry traversal_stack[BVH_STACK_SIZE];
   traversal_stack[0] = {ENTRYPOINT_SENTINEL, -FLT_MAX};
 
@@ -343,39 +340,15 @@ ccl_device_inline bool bvh_intersect_local_single_triangles(
 
   while (node_addr != ENTRYPOINT_SENTINEL) {
     while (node_addr >= 0 && node_addr != ENTRYPOINT_SENTINEL) {
-      int node_addr_child1, traverse_mask;
-      float dist[2];
-      float4 cnodes = kernel_data_fetch(bvh_nodes, node_addr + 0);
+      int4 cidx;
+      int traverse_mask;
+      float dist[4];
 
       traverse_mask = bvh_aligned_node_intersect_fma(
-          kg, neg_ood, idir, tmin, isect_t, node_addr, cnodes, PATH_RAY_VISIBILITY_OBJECT_ALL, dist);
+          kg, neg_ood, idir, tmin, isect_t, node_addr, PATH_RAY_VISIBILITY_OBJECT_ALL, dist, &cidx);
 
-      node_addr = __float_as_int(cnodes.z);
-      node_addr_child1 = __float_as_int(cnodes.w);
-
-      if (traverse_mask == 3) {
-        float push_dist = dist[1];
-        if (dist[1] < dist[0]) {
-          int tmp = node_addr;
-          node_addr = node_addr_child1;
-          node_addr_child1 = tmp;
-          push_dist = dist[0];
-        }
-        ++stack_ptr;
-        kernel_assert(stack_ptr < BVH_STACK_SIZE);
-        traversal_stack[stack_ptr] = {node_addr_child1, push_dist};
-      }
-      else if (traverse_mask == 2) {
-        node_addr = node_addr_child1;
-      }
-      else if (traverse_mask == 0) {
-        BVHLocalStackEntry popped;
-        do {
-          popped = traversal_stack[stack_ptr];
-          --stack_ptr;
-        } while (popped.dist > isect_t);
-        node_addr = popped.addr;
-      }
+      node_addr = bvh_next_node_dist(
+          cidx, dist, traverse_mask, isect_t, traversal_stack, &stack_ptr);
     }
 
     if (node_addr < 0) {
