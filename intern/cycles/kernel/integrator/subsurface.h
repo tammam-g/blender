@@ -74,10 +74,10 @@ ccl_device_inline bool subsurface_entry_bounce(KernelGlobals kg,
    * just skip all that instead. */
 }
 
-ccl_device int subsurface_bounce(KernelGlobals kg,
-                                 IntegratorState state,
-                                 ccl_private ShaderData *sd,
-                                 const ccl_private ShaderClosure *sc)
+ccl_device_spec_noinline int subsurface_bounce(KernelGlobals kg,
+                                               IntegratorState state,
+                                               ccl_private ShaderData *sd,
+                                               const ccl_private ShaderClosure *sc)
 {
 
   /* Setup path state for intersect_subsurface kernel. */
@@ -152,7 +152,8 @@ ccl_device int subsurface_bounce(KernelGlobals kg,
   return LABEL_SUBSURFACE_SCATTER;
 }
 
-ccl_device void subsurface_shader_data_setup(KernelGlobals kg, ccl_private ShaderData *sd)
+ccl_device_spec_noinline void subsurface_shader_data_setup(KernelGlobals kg,
+                                                           ccl_private ShaderData *sd)
 {
   /* Get bump mapped normal from shader evaluation at exit point. */
   float3 N = sd->N;

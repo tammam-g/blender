@@ -24,29 +24,15 @@ ccl_device_inline size_t film_write_cryptomatte_pass(ccl_global float *ccl_restr
   return depth * 4;
 }
 
-ccl_device_inline void film_write_data_passes(KernelGlobals kg,
-                                              IntegratorState state,
-                                              const uint32_t path_flag,
-                                              const ccl_private ShaderData *sd,
-                                              ccl_global float *ccl_restrict render_buffer)
+ccl_device_spec_noinline void film_write_data_passes_impl(
+    KernelGlobals kg,
+    IntegratorState state,
+    const uint32_t path_flag,
+    const int flag,
+    const ccl_private ShaderData *sd,
+    ccl_global float *ccl_restrict render_buffer)
 {
 #ifdef __PASSES__
-  if (!(path_flag & PATH_RAY_TRANSPARENT_BACKGROUND)) {
-    return;
-  }
-
-  /* Don't write data passes for paths that were split off for shadow catchers
-   * to avoid double-counting. */
-  if (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) {
-    return;
-  }
-
-  const int flag = kernel_data.film.pass_flag;
-
-  if (!(flag & PASS_ANY) && kernel_data.film.pass_denoising_backward_motion == PASS_UNUSED) {
-    return;
-  }
-
   ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
 
   if (!(path_flag & PATH_RAY_SINGLE_PASS_DONE)) {
@@ -168,6 +154,33 @@ ccl_device_inline void film_write_data_passes(KernelGlobals kg,
      * after rendering. */
     film_write_pass_float(buffer + kernel_data.film.pass_mist, mist_output);
   }
+#endif
+}
+
+ccl_device_inline void film_write_data_passes(KernelGlobals kg,
+                                              IntegratorState state,
+                                              const uint32_t path_flag,
+                                              const ccl_private ShaderData *sd,
+                                              ccl_global float *ccl_restrict render_buffer)
+{
+#ifdef __PASSES__
+  if (!(path_flag & PATH_RAY_TRANSPARENT_BACKGROUND)) {
+    return;
+  }
+
+  /* Don't write data passes for paths that were split off for shadow catchers
+   * to avoid double-counting. */
+  if (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) {
+    return;
+  }
+
+  const int flag = kernel_data.film.pass_flag;
+
+  if (!(flag & PASS_ANY) && kernel_data.film.pass_denoising_backward_motion == PASS_UNUSED) {
+    return;
+  }
+
+  film_write_data_passes_impl(kg, state, path_flag, flag, sd, render_buffer);
 #endif
 }
 

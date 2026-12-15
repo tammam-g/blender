@@ -119,11 +119,15 @@ ccl_device_forceinline bool integrate_surface_holdout(KernelGlobals kg,
   return true;
 }
 
-ccl_device_forceinline void integrate_surface_emission(KernelGlobals kg,
-                                                       IntegratorState state,
-                                                       const ccl_private ShaderData *sd,
-                                                       ccl_global float *ccl_restrict
-                                                           render_buffer)
+#if defined(__KERNEL_SPEC_OUTLINED_NOINLINE__) && __KERNEL_SPEC_OUTLINED_NOINLINE__
+ccl_device_spec_noinline
+#else
+ccl_device_forceinline
+#endif
+    void integrate_surface_emission(KernelGlobals kg,
+                                    IntegratorState state,
+                                    const ccl_private ShaderData *sd,
+                                    ccl_global float *ccl_restrict render_buffer)
 {
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
