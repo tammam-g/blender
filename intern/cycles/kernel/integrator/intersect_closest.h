@@ -49,10 +49,6 @@ ccl_device_forceinline bool integrator_intersect_terminate(KernelGlobals kg,
     }
   }
 
-  /* Load random number state. */
-  RNGState rng_state;
-  path_state_rng_load(state, &rng_state);
-
   /* We perform path termination in this kernel to avoid launching shade_surface
    * and evaluating the shader when not needed. Only for emission and transparent
    * surfaces in front of emission do we need to evaluate the shader, since we
@@ -64,9 +60,16 @@ ccl_device_forceinline bool integrator_intersect_terminate(KernelGlobals kg,
   guiding_record_continuation_probability(kg, state, continuation_probability);
 
   if (continuation_probability != 1.0f) {
-    const float terminate = path_state_rng_1D(kg, &rng_state, PRNG_TERMINATE);
+    bool should_terminate = (continuation_probability == 0.0f);
+    if (!should_terminate) {
+      /* Defer loading 3 separate global SoA RNG arrays until RR actually triggers. */
+      RNGState rng_state;
+      path_state_rng_load(state, &rng_state);
+      const float terminate = path_state_rng_1D(kg, &rng_state, PRNG_TERMINATE);
+      should_terminate = (terminate >= continuation_probability);
+    }
 
-    if (continuation_probability == 0.0f || terminate >= continuation_probability) {
+    if (should_terminate) {
       if (shader_flags & SD_HAS_EMISSION) {
         /* Mark path to be terminated right after shader evaluation on the surface. */
         INTEGRATOR_STATE_WRITE(state, path, flag) |= PATH_RAY_TERMINATE_ON_NEXT_SURFACE;
@@ -96,6 +99,9 @@ ccl_device_forceinline void integrator_split_shadow_catcher(
 {
   /* Test if we hit a shadow catcher object, and potentially split the path to continue tracing two
    * paths from here. */
+  if (!kernel_data.integrator.has_shadow_catcher) {
+    return;
+  }
   const uint object_flags = intersection_get_object_flags(kg, isect);
   if (!kernel_shadow_catcher_is_path_split_bounce(kg, state, object_flags)) {
     return;
@@ -174,9 +180,9 @@ ccl_device_forceinline void integrator_intersect_next_kernel_after_shadow_catche
 
   const int shader = intersection_get_shader(kg, &isect);
   const int shader_flags = kernel_data_fetch(shaders, shader).flags;
-  const uint object_flags = intersection_get_object_flags(kg, &isect);
   const bool use_caustics = kernel_data.integrator.use_caustics &&
-                            (object_flags & SD_OBJECT_CAUSTICS_RECEIVER);
+                            (intersection_get_object_flags(kg, &isect) &
+                             SD_OBJECT_CAUSTICS_RECEIVER);
   const bool use_raytrace_kernel = (shader_flags & SD_HAS_RAYTRACE);
 
   if (use_caustics) {
@@ -258,9 +264,9 @@ ccl_device_forceinline void integrator_intersect_next_kernel(
       const int flags = kernel_data_fetch(shaders, shader).flags;
 
       if (!integrator_intersect_terminate(kg, state, flags)) {
-        const uint object_flags = intersection_get_object_flags(kg, isect);
         const bool use_caustics = kernel_data.integrator.use_caustics &&
-                                  (object_flags & SD_OBJECT_CAUSTICS_RECEIVER);
+                                  (intersection_get_object_flags(kg, isect) &
+                                   SD_OBJECT_CAUSTICS_RECEIVER);
         const bool use_raytrace_kernel = (flags & SD_HAS_RAYTRACE);
         if (use_caustics) {
           integrator_path_next(state, current_kernel, DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE);
@@ -316,9 +322,9 @@ ccl_device_forceinline void integrator_intersect_next_kernel_after_volume(
     /* Hit a surface, continue with surface kernel unless terminated. */
     const int shader = intersection_get_shader(kg, isect);
     const int shader_flags = kernel_data_fetch(shaders, shader).flags;
-    const uint object_flags = intersection_get_object_flags(kg, isect);
     const bool use_caustics = kernel_data.integrator.use_caustics &&
-                              (object_flags & SD_OBJECT_CAUSTICS_RECEIVER);
+                              (intersection_get_object_flags(kg, isect) &
+                               SD_OBJECT_CAUSTICS_RECEIVER);
     const bool use_raytrace_kernel = (shader_flags & SD_HAS_RAYTRACE);
 
     if (use_caustics) {
@@ -354,6 +360,45 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
 {
   PROFILING_INIT(kg, PROFILING_INTERSECT_CLOSEST);
 
+  Intersection isect ccl_optional_struct_init;
+  isect.object = OBJECT_NONE;
+  isect.prim = PRIM_NONE;
+
+#ifdef __KERNEL_OPTIX__
+  /* Keep Ray and previous-intersection IDs strictly inside this scope so OptiX does not spill
+   * ~11 live registers across optixTraverse(); reload from L1-cached INTEGRATOR_STATE only if
+   * caustics or light MIS actually run below (before integrator_state_write_isect overwrites). */
+  float ray_tmax;
+  bool hit;
+  {
+    Ray ray ccl_optional_struct_init;
+    integrator_state_read_ray(state, &ray);
+    kernel_assert(ray.tmax != 0.0f);
+
+    const uint visibility = path_state_ray_visibility(state);
+    const int last_isect_prim = INTEGRATOR_STATE(state, isect, prim);
+    const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
+
+    /* Trick to use short AO rays to approximate indirect light at the end of the path. */
+    if (path_state_ao_bounce(kg, state)) {
+      ray.tmax = kernel_data.integrator.ao_bounces_distance;
+
+      if (last_isect_object != OBJECT_NONE) {
+        const float object_ao_distance = kernel_data_fetch(objects, last_isect_object).ao_distance;
+        if (object_ao_distance != 0.0f) {
+          ray.tmax = object_ao_distance;
+        }
+      }
+    }
+
+    ray_tmax = ray.tmax;
+    ray.self.object = last_isect_object;
+    ray.self.prim = last_isect_prim;
+    ray.self.light_object = OBJECT_NONE;
+    ray.self.light_prim = PRIM_NONE;
+    hit = scene_intersect(kg, &ray, visibility, &isect);
+  }
+#else
   /* Read ray from integrator state into local memory. */
   Ray ray ccl_optional_struct_init;
   integrator_state_read_ray(state, &ray);
@@ -376,23 +421,17 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
   }
 
   /* Scene Intersection. */
-  Intersection isect ccl_optional_struct_init;
-  isect.object = OBJECT_NONE;
-  isect.prim = PRIM_NONE;
   ray.self.object = last_isect_object;
   ray.self.prim = last_isect_prim;
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;
   bool hit = scene_intersect(kg, &ray, visibility, &isect);
+#endif
 
   /* TODO: remove this and do it in the various intersection functions instead. */
   if (!hit) {
     isect.prim = PRIM_NONE;
   }
-
-  /* Setup mnee flag to signal last intersection with a caster */
-  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
-  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
 
 #ifdef __MNEE__
   /* Path culling logic for MNEE (removes fireflies at the cost of bias) */
@@ -400,6 +439,10 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
     /* The following firefly removal mechanism works by culling light connections when
      * a ray comes from a caustic caster directly after bouncing off a different caustic
      * receiver */
+    const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+#  ifdef __KERNEL_OPTIX__
+    const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
+#  endif
     bool from_caustic_caster = false;
     bool from_caustic_receiver = false;
     if (!(path_visibility & PATH_RAY_VISIBILITY_CAMERA) && last_isect_object != OBJECT_NONE) {
@@ -422,9 +465,22 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
 
   /* Light intersection for MIS. */
   if (kernel_data.integrator.use_light_mis && !integrator_intersect_skip_lights(kg, state)) {
+    const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
+    const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
     /* NOTE: if we make lights visible to camera rays, we'll need to initialize
      * these in the path_state_init. */
     const int last_type = INTEGRATOR_STATE(state, isect, type);
+#ifdef __KERNEL_OPTIX__
+    const int last_isect_prim = INTEGRATOR_STATE(state, isect, prim);
+    const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
+    Ray ray ccl_optional_struct_init;
+    integrator_state_read_ray(state, &ray);
+    ray.tmax = ray_tmax;
+    ray.self.object = last_isect_object;
+    ray.self.prim = last_isect_prim;
+    ray.self.light_object = OBJECT_NONE;
+    ray.self.light_prim = PRIM_NONE;
+#endif
     hit = lights_intersect(kg,
                            state,
                            &ray,

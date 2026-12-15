@@ -501,15 +501,26 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
       OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_IS_READ |
           OPTIX_PAYLOAD_SEMANTICS_AH_READ,
   };
-  const unsigned int payload_sem_hits[7] = {
+  const unsigned int payload_sem_hits[9] = {
+      /* p0: state (non-hair register path) or BVHShadowAllPayload* lo (hair fallback) */
       OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      /* p1: packed hit counts + opaque bit (non-hair) or BVHShadowAllPayload* hi (hair) */
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_READ_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ_WRITE,
+      /* p2: ray.self.object */
       OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      /* p3: ray.self.prim */
       OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
-      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      /* p4: ray_visibility (locked for custom primitive IS shaders) */
       OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_IS_READ |
           OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      /* p5: ray.self.light_object */
       OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      /* p6: ray.self.light_prim */
       OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
+      /* p7: max_transparent_hits | (num_transparent_hits << 16) */
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ_WRITE,
+      /* p8: __float_as_uint(max_record_isect_t) */
+      OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ_WRITE,
   };
   const unsigned int payload_sem_hitl[7] = {
       OPTIX_PAYLOAD_SEMANTICS_TRACE_CALLER_WRITE | OPTIX_PAYLOAD_SEMANTICS_AH_READ,
@@ -527,7 +538,7 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
   };
   OptixPayloadType payload_types[4] = {};
   payload_types[0] = {5, payload_sem_hitd};
-  payload_types[1] = {7, payload_sem_hits};
+  payload_types[1] = {9, payload_sem_hits};
   payload_types[2] = {7, payload_sem_hitl};
   payload_types[3] = {3, payload_sem_hitv};
 

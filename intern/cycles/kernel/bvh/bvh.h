@@ -140,6 +140,14 @@ ccl_device_intersect void scene_intersect_shadow_all(KernelGlobals kg,
   }
 #  endif
 
+#  if defined(__KERNEL_OPTIX__)
+  if (!(kernel_data.kernel_features & KERNEL_FEATURE_HAIR)) {
+    scene_intersect_shadow_all_optix_reg(
+        state, ray, visibility, max_transparent_hits, num_recorded_hits, throughput);
+    return;
+  }
+#  endif
+
   BVHShadowAllPayload payload;
 
   /* A bit of a tricky initialization:
