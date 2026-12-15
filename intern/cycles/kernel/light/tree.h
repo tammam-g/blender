@@ -185,6 +185,10 @@ ccl_device void light_tree_importance(const float3 N_or_D,
   float cos_theta_o;
   float sin_theta_o;
   fast_sincosf(bcone.theta_o, &sin_theta_o, &cos_theta_o);
+  float cos_theta_e;
+  float sin_theta_e;
+  fast_sincosf(bcone.theta_e, &sin_theta_e, &cos_theta_e);
+  const float cos_theta_o_plus_e = cos_theta_o * cos_theta_e - sin_theta_o * sin_theta_e;
 
   /* Minimum angle an emitter's axis would form with the direction to the shading point,
    * cos(theta') in the paper. */
@@ -195,7 +199,7 @@ ccl_device void light_tree_importance(const float3 N_or_D,
     cos_min_outgoing_angle = 1.0f;
   }
   else if ((bcone.theta_o + bcone.theta_e > M_PI_F) ||
-           (cos_theta_minus_theta_u > cosf(bcone.theta_o + bcone.theta_e)))
+           (cos_theta_minus_theta_u > cos_theta_o_plus_e))
   {
     /* theta' = theta - theta_o - theta_u < theta_e */
     kernel_assert(
@@ -224,8 +228,9 @@ ccl_device void light_tree_importance(const float3 N_or_D,
   /* cos(theta + theta_o + theta_u) if theta + theta_o + theta_u < theta_e, 0 otherwise */
   float cos_max_outgoing_angle;
   const float cos_theta_plus_theta_u = cos_theta * cos_theta_u - sin_theta * sin_theta_u;
+  const float cos_theta_e_minus_o = cos_theta_e * cos_theta_o + sin_theta_e * sin_theta_o;
   if (bcone.theta_e - bcone.theta_o < 0 || cos_theta < 0 || cos_theta_u < 0 ||
-      cos_theta_plus_theta_u < fast_cosf(bcone.theta_e - bcone.theta_o))
+      cos_theta_plus_theta_u < cos_theta_e_minus_o)
   {
     min_importance = 0.0f;
   }
@@ -243,7 +248,8 @@ ccl_device bool compute_emitter_centroid_and_dir(KernelGlobals kg,
                                                  const ccl_global KernelLightTreeEmitter *kemitter,
                                                  const float3 P,
                                                  ccl_private float3 &centroid,
-                                                 ccl_private packed_float3 &dir)
+                                                 ccl_private packed_float3 &dir,
+                                                 ccl_private float3 tri_vertices[3])
 {
   if (is_light(kemitter)) {
     const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ~(kemitter->light.id));
@@ -275,14 +281,14 @@ ccl_device bool compute_emitter_centroid_and_dir(KernelGlobals kg,
   else {
     kernel_assert(is_triangle(kemitter));
     const int object = kemitter->object_id;
-    float3 vertices[3];
-    triangle_vertices(kg, object, kemitter->triangle.id, vertices);
-    centroid = (vertices[0] + vertices[1] + vertices[2]) / 3.0f;
+    triangle_vertices(kg, object, kemitter->triangle.id, tri_vertices);
+    centroid = (tri_vertices[0] + tri_vertices[1] + tri_vertices[2]) * (1.0f / 3.0f);
 
     const bool is_front_only = (kemitter->triangle.emission_sampling == EMISSION_SAMPLING_FRONT);
     const bool is_back_only = (kemitter->triangle.emission_sampling == EMISSION_SAMPLING_BACK);
     if (is_front_only || is_back_only) {
-      dir = safe_normalize(cross(vertices[1] - vertices[0], vertices[2] - vertices[0]));
+      dir = safe_normalize(cross(tri_vertices[1] - tri_vertices[0],
+                                 tri_vertices[2] - tri_vertices[0]));
       if (is_back_only) {
         dir = -dir;
       }
@@ -294,7 +300,7 @@ ccl_device bool compute_emitter_centroid_and_dir(KernelGlobals kg,
     }
     else {
       /* Double-sided: any vector in the plane. */
-      dir = safe_normalize(vertices[0] - vertices[1]);
+      dir = safe_normalize(tri_vertices[0] - tri_vertices[1]);
     }
   }
   return true;
@@ -361,8 +367,9 @@ ccl_device void light_tree_node_importance(const float3 P,
     else {
       const float3 N = N_or_D;
       const float3 bbox_extent = bbox.max - centroid;
+      const float3 delta = centroid - P;
       const bool bbox_is_visible = has_transmission |
-                                   (dot(N, centroid - P) + dot(fabs(N), fabs(bbox_extent)) > 0);
+                                   (dot(N, delta) + dot(fabs(N), fabs(bbox_extent)) > 0);
 
       /* If the node is guaranteed to be behind the surface we're sampling, and the surface is
        * opaque, then we can give the node an importance of 0 as it contributes nothing to the
@@ -371,12 +378,20 @@ ccl_device void light_tree_node_importance(const float3 P,
         return;
       }
 
-      point_to_centroid = normalize_len(centroid - P, &distance);
-      cos_theta_u = light_tree_cos_bound_subtended_angle(bbox, centroid, P);
+      const float distance_sq = len_squared(delta);
+      const float radius_sq = len_squared(bbox_extent);
+      const float inv_dist = (distance_sq > 0.0f) ? inversesqrtf(distance_sq) : 0.0f;
+      distance = distance_sq * inv_dist;
+      point_to_centroid = delta * inv_dist;
+      cos_theta_u = (distance_sq <= radius_sq) ? -1.0f : safe_sqrtf(1.0f - (radius_sq / distance_sq));
       theta_d = 1.0f;
+      /* Clamp distance to half the radius of the cluster when splitting is disabled. */
+      distance = fmaxf(0.5f * sqrtf(radius_sq), distance);
     }
-    /* Clamp distance to half the radius of the cluster when splitting is disabled. */
-    distance = fmaxf(0.5f * len(centroid - bbox.max), distance);
+    if (in_volume_segment) {
+      /* Clamp distance to half the radius of the cluster when splitting is disabled. */
+      distance = fmaxf(0.5f * len(centroid - bbox.max), distance);
+    }
   }
   /* TODO: currently max_distance = min_distance, max_importance = min_importance for the
    * nodes. Do we need better weights for complex scenes? */
@@ -428,7 +443,9 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
   float3 point_to_centroid;
   float3 P_c = P;
 
-  if (!compute_emitter_centroid_and_dir<in_volume_segment>(kg, kemitter, P, centroid, bcone.axis))
+  float3 tri_vertices[3];
+  if (!compute_emitter_centroid_and_dir<in_volume_segment>(
+          kg, kemitter, P, centroid, bcone.axis, tri_vertices))
   {
     return;
   }
@@ -452,7 +469,7 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
   float energy = kemitter->energy;
   if (is_triangle(kemitter)) {
     is_visible = triangle_light_tree_parameters<in_volume_segment>(
-        kg, kemitter, centroid, P_c, N_or_D, bcone, cos_theta_u, distance, point_to_centroid);
+        tri_vertices, centroid, P_c, N_or_D, bcone, cos_theta_u, distance, point_to_centroid);
   }
   else {
     kernel_assert(is_light(kemitter));
