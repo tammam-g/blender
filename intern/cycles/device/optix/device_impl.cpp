@@ -65,6 +65,29 @@ OptiXDevice::OptiXDevice(const DeviceInfo &info, Stats &stats, Profiler &profile
   }
   const CUDAContextScope scope(this);
 
+  /* Defer optixDeviceContextCreate to async preload / first use so OptiX initialization
+   * (~140 ms) overlaps with Blender scene synchronization. */
+
+  /* Fix weird compiler bug that assigns wrong size. */
+  launch_params.data_elements = sizeof(KernelParamsOptiX);
+
+  /* Allocate launch parameter buffer memory on device. */
+  launch_params.alloc_to_device(1);
+  int default_anyhit_vis = 1;
+  update_launch_params(offsetof(KernelParamsOptiX, tlas_requires_anyhit_visibility),
+                       &default_anyhit_vis,
+                       sizeof(default_anyhit_vis));
+}
+
+void OptiXDevice::init_optix_context()
+{
+  const thread_scoped_lock lock(optix_context_mutex_);
+  if (context != nullptr || !cuContext || have_error()) {
+    return;
+  }
+
+  const CUDAContextScope scope(this);
+
   /* Create OptiX context for this device. */
   OptixDeviceContextOptions options = {};
   options.logCallbackLevel = 4; /* Fatal = 1, Error = 2, Warning = 3, Print = 4. */
@@ -91,27 +114,29 @@ OptiXDevice::OptiXDevice(const DeviceInfo &info, Stats &stats, Profiler &profile
     options.validationMode = OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_ALL;
   }
   optix_assert(optixDeviceContextCreate(cuContext, &options, &context));
-  optix_assert(optixDeviceContextSetLogCallback(
-      context, options.logCallbackFunction, options.logCallbackData, options.logCallbackLevel));
+  if (context != nullptr) {
+    optix_assert(optixDeviceContextSetLogCallback(
+        context, options.logCallbackFunction, options.logCallbackData, options.logCallbackLevel));
 
-  unsigned int rtcore_version = 0;
-  optix_assert(optixDeviceContextGetProperty(
-      context, OPTIX_DEVICE_PROPERTY_RTCORE_VERSION, &rtcore_version, sizeof(rtcore_version)));
-  this->info.use_hardware_raytracing = rtcore_version > 0;
+    unsigned int rtcore_version = 0;
+    optix_assert(optixDeviceContextGetProperty(
+        context, OPTIX_DEVICE_PROPERTY_RTCORE_VERSION, &rtcore_version, sizeof(rtcore_version)));
+    this->info.use_hardware_raytracing = rtcore_version > 0;
+  }
+}
 
-  /* Fix weird compiler bug that assigns wrong size. */
-  launch_params.data_elements = sizeof(KernelParamsOptiX);
-
-  /* Allocate launch parameter buffer memory on device. */
-  launch_params.alloc_to_device(1);
-  int default_anyhit_vis = 1;
-  update_launch_params(offsetof(KernelParamsOptiX, tlas_requires_anyhit_visibility),
-                       &default_anyhit_vis,
-                       sizeof(default_anyhit_vis));
+void OptiXDevice::ensure_optix_context()
+{
+  wait_preload_kernels();
+  if (context == nullptr) {
+    init_optix_context();
+  }
 }
 
 OptiXDevice::~OptiXDevice()
 {
+  wait_preload_kernels();
+
   /* Make CUDA context current. */
   const CUDAContextScope scope(this);
 
@@ -173,11 +198,14 @@ OptiXDevice::~OptiXDevice()
   osl_colorsystem.free();
 #  endif
 
-  optixDeviceContextDestroy(context);
+  if (context != nullptr) {
+    optixDeviceContextDestroy(context);
+  }
 }
 
 unique_ptr<DeviceQueue> OptiXDevice::gpu_queue_create()
 {
+  wait_preload_kernels();
   return make_unique<OptiXDeviceQueue>(this);
 }
 
@@ -272,6 +300,8 @@ static unsigned int hit_program_continuation_stack_size(const OptixStackSizes *s
 
 bool OptiXDevice::load_kernels(const uint64_t kernel_features)
 {
+  ensure_optix_context();
+
   if (have_error()) {
     /* Abort early if context creation failed already. */
     return false;
@@ -1141,6 +1171,8 @@ bool OptiXDevice::load_osl_kernels()
     osl_kernels.emplace_back(get_osl_kernel(group));
   }
 
+  ensure_optix_context();
+
   if (have_error()) {
     return false;
   }
@@ -1455,6 +1487,8 @@ bool OptiXDevice::build_optix_bvh(BVHOptiX *bvh,
                                   const OptixBuildInput &build_input,
                                   const uint16_t num_motion_steps)
 {
+  ensure_optix_context();
+
   /* Allocate and build acceleration structures only one at a time, to prevent parallel builds
    * from running out of memory (since both original and compacted acceleration structure memory
    * may be allocated at the same time for the duration of this function). The builds would
@@ -1610,6 +1644,8 @@ bool OptiXDevice::build_geometries_bvh_batch(const vector<Geometry *> &geometrie
   if (bvh_layout != BVH_LAYOUT_OPTIX) {
     return false;
   }
+
+  ensure_optix_context();
 
   struct BatchItem {
     size_t geom_idx = 0;
@@ -1926,6 +1962,8 @@ bool OptiXDevice::build_geometries_bvh_batch(const vector<Geometry *> &geometrie
 
 void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
 {
+  ensure_optix_context();
+
   const bool use_fast_trace_bvh = (bvh->params.bvh_type == BVH_TYPE_STATIC);
 
   free_bvh_memory_delayed();
@@ -2524,6 +2562,7 @@ void OptiXDevice::const_copy_to(const char *name, void *host, const size_t size)
 
 void OptiXDevice::update_launch_params(const size_t offset, void *data, const size_t data_size)
 {
+  wait_preload_kernels();
   const CUDAContextScope scope(this);
 
   cuda_assert(cuMemcpyHtoD(launch_params.device_pointer + offset, data, data_size));

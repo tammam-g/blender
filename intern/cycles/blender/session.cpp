@@ -160,6 +160,12 @@ void BlenderSession::create_session()
   if ((b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0 && !b_v3d) {
     b_engine.flag |= blender::RE_ENGINE_HIGHLIGHT_TILES;
   }
+
+  /* Overlap precompiled GPU kernel loading + local memory reservation with Blender depsgraph
+   * evaluation and scene synchronization during offline renders. */
+  if (background && session && session->device) {
+    session->device->preload_kernels();
+  }
 }
 
 void BlenderSession::reset_session(blender::Main &b_data, blender::Depsgraph &b_depsgraph)
@@ -339,6 +345,10 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
   if (session->progress.get_cancel()) {
     update_status_progress();
     return;
+  }
+
+  if (session && session->device) {
+    session->device->preload_kernels();
   }
 
   /* Create driver to write out render results. */

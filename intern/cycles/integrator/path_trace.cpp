@@ -42,14 +42,6 @@ PathTrace::PathTrace(Device *device,
 {
   DCHECK_NE(device_, nullptr);
 
-  {
-    vector<DeviceInfo> cpu_devices;
-    device_cpu_info(cpu_devices);
-
-    cpu_device_ = device_cpu_create(
-        cpu_devices[0], device->stats, device->profiler, device_->headless);
-  }
-
   /* Create path tracing work in advance, so that it can be reused by incremental sampling as much
    * as possible. */
   device_->foreach_device([&](Device *path_trace_device) {
@@ -69,6 +61,19 @@ PathTrace::PathTrace(Device *device,
 PathTrace::~PathTrace()
 {
   destroy_gpu_resources();
+}
+
+Device *PathTrace::get_cpu_device()
+{
+  const thread_scoped_lock lock(cpu_device_mutex_);
+  if (!cpu_device_) {
+    vector<DeviceInfo> cpu_devices;
+    device_cpu_info(cpu_devices);
+
+    cpu_device_ = device_cpu_create(
+        cpu_devices[0], device_->stats, device_->profiler, device_->headless);
+  }
+  return cpu_device_.get();
 }
 
 void PathTrace::load_kernels()
@@ -575,7 +580,7 @@ void PathTrace::set_denoiser_params(const DenoiseParams &params)
   }
 
   Device *effective_denoise_device;
-  Device *cpu_fallback_device = cpu_device_.get();
+  Device *cpu_fallback_device = get_cpu_device();
   const DenoiseParams effective_denoise_params = get_effective_denoise_params(
       denoise_device_, cpu_fallback_device, params, interop_device, effective_denoise_device);
 
@@ -882,7 +887,7 @@ void PathTrace::rebalance(const RenderWork &render_work)
     return;
   }
 
-  RenderBuffers big_tile_cpu_buffers(cpu_device_.get());
+  RenderBuffers big_tile_cpu_buffers(get_cpu_device());
   big_tile_cpu_buffers.reset(render_state_.effective_big_tile_params);
 
   copy_to_render_buffers(&big_tile_cpu_buffers);
@@ -1039,17 +1044,18 @@ void PathTrace::tile_buffer_write_to_disk()
 
   /* Get access to the CPU-side render buffers of the current big tile. */
   RenderBuffers *buffers;
-  RenderBuffers big_tile_cpu_buffers(cpu_device_.get());
+  unique_ptr<RenderBuffers> big_tile_cpu_buffers;
 
   if (path_trace_works_.size() == 1) {
     path_trace_works_[0]->copy_render_buffers_from_device();
     buffers = path_trace_works_[0]->get_render_buffers();
   }
   else {
-    big_tile_cpu_buffers.reset(render_state_.effective_big_tile_params);
-    copy_to_render_buffers(&big_tile_cpu_buffers);
+    big_tile_cpu_buffers = make_unique<RenderBuffers>(get_cpu_device());
+    big_tile_cpu_buffers->reset(render_state_.effective_big_tile_params);
+    copy_to_render_buffers(big_tile_cpu_buffers.get());
 
-    buffers = &big_tile_cpu_buffers;
+    buffers = big_tile_cpu_buffers.get();
   }
 
   if (!tile_manager_.write_tile(*buffers)) {
@@ -1146,7 +1152,7 @@ void PathTrace::process_full_buffer_from_disk(string_view filename)
 
   progress_set_status("Reading full buffer from disk");
 
-  RenderBuffers full_frame_buffers(cpu_device_.get());
+  RenderBuffers full_frame_buffers(get_cpu_device());
 
   DenoiseParams denoise_params;
   if (!tile_manager_.read_full_buffer_from_disk(filename, &full_frame_buffers, &denoise_params)) {

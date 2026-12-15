@@ -4,6 +4,9 @@
 
 #ifdef WITH_CUDA
 
+#  include <atomic>
+#  include <thread>
+
 #  include "device/cuda/kernel.h"
 #  include "device/cuda/queue.h"
 #  include "device/cuda/util.h"
@@ -56,8 +59,12 @@ class CUDADevice : public GPUDevice {
 
   string compile_kernel_get_common_cflags(uint64_t kernel_features);
 
+  string find_precompiled_cubin(const char *name);
+
   string compile_kernel(const string &cflags, const char *name, bool optix = false);
 
+  void preload_kernels() override;
+  void wait_preload_kernels();
   bool load_kernels(uint64_t kernel_features) override;
   void reserve_local_memory(uint64_t kernel_features);
 
@@ -117,6 +124,20 @@ class CUDADevice : public GPUDevice {
   CUevent pinned_d2h_events_[2] = {nullptr, nullptr};
   void *pinned_d2h_buf_[2] = {nullptr, nullptr};
   size_t pinned_d2h_chunk_bytes_ = 0;
+
+  virtual bool needs_extra_preload() const
+  {
+    return false;
+  }
+  virtual void preload_extra_on_worker() {}
+
+  std::thread preload_thread_;
+  thread_mutex preload_mutex_;
+  std::atomic<bool> preload_active_{false};
+  bool preload_attempted_ = false;
+  bool preload_cubin_attempted_ = false;
+  bool preload_reserved_raytrace_ = false;
+  CUresult preload_result_ = CUDA_SUCCESS;
 
   bool get_device_attribute(CUdevice_attribute attribute, int *value);
   int get_device_default_attribute(CUdevice_attribute attribute, const int default_value);

@@ -268,8 +268,13 @@ class PathTrace {
    * to the device */
   Device *denoise_device_ = nullptr;
 
+  /* Lazily initialize CPU fallback device so single-GPU non-denoising renders avoid CPUDevice
+   * and Embree initialization overhead. */
+  Device *get_cpu_device();
+
   /* CPU device for creating temporary render buffers on the CPU side. */
   unique_ptr<Device> cpu_device_;
+  thread_mutex cpu_device_mutex_;
 
   Film *film_;
   DeviceScene *device_scene_;

@@ -145,6 +145,7 @@ CUDADevice::CUDADevice(const DeviceInfo &info, Stats &stats, Profiler &profiler,
 
 CUDADevice::~CUDADevice()
 {
+  wait_preload_kernels();
   image_info.free();
   if (cuContext) {
     const CUDAContextScope scope(this);
@@ -444,15 +445,113 @@ string CUDADevice::compile_kernel(const string &common_cflags, const char *name,
   return cubin;
 }
 
+string CUDADevice::find_precompiled_cubin(const char *name)
+{
+  int major = 0, minor = 0;
+  cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cuDevId);
+  cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cuDevId);
+
+  /* Binaries within a major version are compatible, so find the closest one. */
+  int cubin_minor = minor;
+  while (cubin_minor >= 0) {
+    const string cubin = path_get(
+        string_printf("lib/%s_sm_%d%d.cubin.zst", name, major, cubin_minor));
+    if (path_exists(cubin)) {
+      return cubin;
+    }
+    cubin_minor--;
+  }
+
+  /* The driver can JIT-compile PTX generated for older generations, so find the closest one. */
+  int ptx_major = major, ptx_minor = minor;
+  while (ptx_major >= 5) {
+    const string ptx = path_get(
+        string_printf("lib/%s_compute_%d%d.ptx.zst", name, ptx_major, ptx_minor));
+    if (path_exists(ptx)) {
+      return ptx;
+    }
+    if (ptx_minor > 0) {
+      ptx_minor--;
+    }
+    else {
+      ptx_major--;
+      ptx_minor = 9;
+    }
+  }
+
+  return string();
+}
+
+void CUDADevice::preload_kernels()
+{
+  const thread_scoped_lock lock(preload_mutex_);
+  if (preload_attempted_ || cuContext == nullptr) {
+    return;
+  }
+
+  string cubin;
+  if (cuModule == nullptr && !use_adaptive_compilation() && support_device(0)) {
+    cubin = find_precompiled_cubin("kernel");
+  }
+
+  if (cubin.empty() && !needs_extra_preload()) {
+    return;
+  }
+
+  preload_attempted_ = true;
+  preload_cubin_attempted_ = !cubin.empty();
+  preload_result_ = cubin.empty() ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
+  preload_active_.store(true, std::memory_order_release);
+
+  preload_thread_ = std::thread([this, cubin]() {
+    if (!cubin.empty()) {
+      string cubin_data;
+      CUresult result = CUDA_ERROR_FILE_NOT_FOUND;
+      if (path_read_compressed_text(cubin, cubin_data)) {
+        const CUDAContextScope scope(this);
+        CUmodule mod = nullptr;
+        result = cuModuleLoadData(&mod, cubin_data.c_str());
+        if (result == CUDA_SUCCESS) {
+          cuModule = mod;
+          kernels.load(this);
+          reserve_local_memory(0);
+        }
+      }
+      preload_result_ = result;
+    }
+    preload_extra_on_worker();
+  });
+}
+
+void CUDADevice::wait_preload_kernels()
+{
+  if (!preload_active_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const thread_scoped_lock lock(preload_mutex_);
+  if (preload_thread_.joinable()) {
+    preload_thread_.join();
+  }
+  preload_active_.store(false, std::memory_order_release);
+}
+
 bool CUDADevice::load_kernels(const uint64_t kernel_features)
 {
+  wait_preload_kernels();
+
   /* TODO(sergey): Support kernels re-load for CUDA devices adaptive compile.
    *
    * Currently re-loading kernel will invalidate memory pointers,
    * causing problems in cuCtxSynchronize.
    */
   if (cuModule) {
-    if (use_adaptive_compilation()) {
+    if (preload_cubin_attempted_ && preload_result_ == CUDA_SUCCESS &&
+        (kernel_features & KERNEL_FEATURE_NODE_RAYTRACE) != 0 && !preload_reserved_raytrace_)
+    {
+      reserve_local_memory(kernel_features);
+      preload_reserved_raytrace_ = true;
+    }
+    else if (use_adaptive_compilation()) {
       LOG_INFO << "Skipping CUDA kernel reload for adaptive compilation, not currently supported.";
     }
     return true;
@@ -576,6 +675,7 @@ GPUDevice::Mem *CUDADevice::generic_alloc(device_memory &mem, const size_t pitch
 
 void CUDADevice::get_device_memory_info(size_t &total, size_t &free)
 {
+  wait_preload_kernels();
   CUDAContextScope scope(this);
 
   cuMemGetInfo(&free, &total);
@@ -583,6 +683,7 @@ void CUDADevice::get_device_memory_info(size_t &total, size_t &free)
 
 bool CUDADevice::alloc_device(void *&device_pointer, const size_t size)
 {
+  wait_preload_kernels();
   CUDAContextScope scope(this);
 
   CUresult mem_alloc_result = cuMemAlloc((CUdeviceptr *)&device_pointer, size);
@@ -591,6 +692,7 @@ bool CUDADevice::alloc_device(void *&device_pointer, const size_t size)
 
 void CUDADevice::free_device(void *device_pointer)
 {
+  wait_preload_kernels();
   CUDAContextScope scope(this);
 
   cuda_assert(cuMemFree((CUdeviceptr)device_pointer));
@@ -598,6 +700,7 @@ void CUDADevice::free_device(void *device_pointer)
 
 bool CUDADevice::shared_alloc(void *&shared_pointer, const size_t size)
 {
+  wait_preload_kernels();
   const CUDAContextScope scope(this);
 
 #  if 1
@@ -645,6 +748,7 @@ void *CUDADevice::shared_to_device_pointer(const void *shared_pointer)
 
 void CUDADevice::copy_host_to_device(void *device_pointer, void *host_pointer, const size_t size)
 {
+  wait_preload_kernels();
   const CUDAContextScope scope(this);
 
   cuda_assert(cuMemcpyHtoD((CUdeviceptr)device_pointer, host_pointer, size));
@@ -869,6 +973,7 @@ device_ptr CUDADevice::mem_alloc_sub_ptr(device_memory &mem, const size_t offset
 
 void CUDADevice::const_copy_to(const char *name, void *host, const size_t size)
 {
+  wait_preload_kernels();
   CUDAContextScope scope(this);
   CUdeviceptr mem;
   size_t bytes;
@@ -951,6 +1056,7 @@ static CUDA_MEMCPY2D tex_2d_copy_param(const device_image &mem, const int pitch_
 
 void CUDADevice::image_alloc(device_image &mem)
 {
+  wait_preload_kernels();
   CUDAContextScope scope(this);
 
   CUaddress_mode address_mode = CU_TR_ADDRESS_MODE_WRAP;
@@ -1172,6 +1278,7 @@ void CUDADevice::image_free(device_image &mem)
 
 unique_ptr<DeviceQueue> CUDADevice::gpu_queue_create()
 {
+  wait_preload_kernels();
   return make_unique<CUDADeviceQueue>(this);
 }
 

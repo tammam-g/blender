@@ -123,10 +123,23 @@ class OptiXDevice : public CUDADevice {
   OptixTraversableHandle tlas_handle = 0;
   vector<unique_ptr<device_only_memory<char>>> delayed_free_bvh_memory;
   thread_mutex delayed_free_bvh_mutex;
+  thread_mutex optix_context_mutex_;
+
+  void init_optix_context();
+  bool needs_extra_preload() const override
+  {
+    return cuContext != nullptr && context == nullptr;
+  }
+  void preload_extra_on_worker() override
+  {
+    init_optix_context();
+  }
 
  public:
   OptiXDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);
   ~OptiXDevice() override;
+
+  void ensure_optix_context();
 
   BVHLayoutMask get_bvh_layout_mask(uint64_t kernel_features) const override;
 

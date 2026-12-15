@@ -205,6 +205,9 @@ class Device {
     return true;
   }
 
+  /* Optionally start loading precompiled kernels asynchronously in the background. */
+  virtual void preload_kernels() {}
+
   virtual bool load_osl_kernels()
   {
     return true;

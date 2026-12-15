@@ -216,6 +216,13 @@ class MultiDevice : public Device {
     return true;
   }
 
+  void preload_kernels() override
+  {
+    for (SubDevice &sub : devices) {
+      sub.device->preload_kernels();
+    }
+  }
+
   bool load_osl_kernels() override
   {
     for (SubDevice &sub : devices) {

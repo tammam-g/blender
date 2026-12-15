@@ -101,11 +101,11 @@ bool OptiXDenoiser::denoise_create_if_needed(DenoiseContext &context)
   denoiser_options.guideNormal = use_pass_normal;
   denoiser_options.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
 
+  OptiXDevice *optix_denoiser_device = static_cast<OptiXDevice *>(denoiser_device_);
+  optix_denoiser_device->ensure_optix_context();
+
   const OptixResult result = optixDenoiserCreate(
-      static_cast<OptiXDevice *>(denoiser_device_)->context,
-      model,
-      &denoiser_options,
-      &optix_denoiser_);
+      optix_denoiser_device->context, model, &denoiser_options, &optix_denoiser_);
 
   if (result != OPTIX_SUCCESS) {
     set_error("Failed to create OptiX denoiser");
