@@ -89,7 +89,12 @@ ccl_device_inline Float3Type svm_texco_camera(KernelGlobals kg,
 }
 
 template<typename Float3Type>
-ccl_device_noinline Float3Type svm_node_tex_coord_eval(KernelGlobals kg,
+#if defined(__KERNEL_SPEC_OUTLINED_NOINLINE__) && __KERNEL_SPEC_OUTLINED_NOINLINE__
+ccl_device_noinline_always
+#else
+ccl_device_noinline
+#endif
+    Float3Type svm_node_tex_coord_eval(KernelGlobals kg,
                                                        ccl_private ShaderData *sd,
                                                        const PathRayVisibility path_visibility,
                                                        const NodeTexCoord type,
@@ -226,39 +231,40 @@ ccl_device_noinline int svm_node_tex_coord_derivative(
   return offset;
 }
 
-ccl_device_noinline void svm_node_normal_map(KernelGlobals kg,
-                                             ccl_private ShaderData *sd,
-                                             ccl_private float *ccl_restrict stack,
-                                             const ccl_global SVMNodeNormalMap &ccl_restrict node)
+ccl_device_spec_noinline float3 svm_normal_map_eval(KernelGlobals kg,
+                                                    ccl_private ShaderData *sd,
+                                                    float3 color,
+                                                    float strength,
+                                                    const NodeNormalMapSpace space,
+                                                    const int invert_green,
+                                                    const int use_original_base,
+                                                    const int node_attr,
+                                                    const int node_attr_sign)
 {
-  float3 color = stack_load(stack, node.color);
   color = 2.0f * make_float3(color.x - 0.5f, color.y - 0.5f, color.z - 0.5f);
 
-  if (node.invert_green) {
+  if (invert_green) {
     color.y = -color.y;
   }
 
   const bool is_backfacing = (sd->runtime_flag & SR_BACKFACING) != 0;
   float3 N;
-  float strength = stack_load(stack, node.strength);
   bool linear_interpolate_strength = false;
 
-  if (node.space == NODE_NORMAL_MAP_TANGENT) {
+  if (space == NODE_NORMAL_MAP_TANGENT) {
     /* tangent space */
     if (sd->object == OBJECT_NONE || (sd->type & PRIMITIVE_TRIANGLE) == 0) {
       /* Fall back to unperturbed normal. */
-      stack_store_float3(stack, node.normal_offset, sd->N);
-      return;
+      return sd->N;
     }
 
     /* first try to get tangent attribute */
-    const AttributeDescriptor attr = find_attribute(kg, sd, node.attr);
-    const AttributeDescriptor attr_sign = find_attribute(kg, sd, node.attr_sign);
+    const AttributeDescriptor attr = find_attribute(kg, sd, node_attr);
+    const AttributeDescriptor attr_sign = find_attribute(kg, sd, node_attr_sign);
 
     if (!is_attribute_found(attr) || !is_attribute_found(attr_sign)) {
       /* Fall back to unperturbed normal. */
-      stack_store_float3(stack, node.normal_offset, sd->N);
-      return;
+      return sd->N;
     }
 
     /* get _unnormalized_ interpolated normal and tangent */
@@ -268,7 +274,7 @@ ccl_device_noinline void svm_node_normal_map(KernelGlobals kg,
 
     if (sd->shader & SHADER_SMOOTH_NORMAL) {
       const AttributeDescriptor attr_undisplaced_normal =
-          (node.use_original_base) ?
+          (use_original_base) ?
               find_attribute(kg, sd->object, sd->prim, ATTR_STD_NORMAL_UNDISPLACED) :
               attribute_not_found();
       if (is_attribute_found(attr_undisplaced_normal)) {
@@ -314,9 +320,7 @@ ccl_device_noinline void svm_node_normal_map(KernelGlobals kg,
     linear_interpolate_strength = true;
 
     /* strange blender convention */
-    if (node.space == NODE_NORMAL_MAP_BLENDER_OBJECT ||
-        node.space == NODE_NORMAL_MAP_BLENDER_WORLD)
-    {
+    if (space == NODE_NORMAL_MAP_BLENDER_OBJECT || space == NODE_NORMAL_MAP_BLENDER_WORLD) {
       color.y = -color.y;
       color.z = -color.z;
     }
@@ -324,7 +328,7 @@ ccl_device_noinline void svm_node_normal_map(KernelGlobals kg,
     /* object, world space */
     N = color;
 
-    if (node.space == NODE_NORMAL_MAP_OBJECT || node.space == NODE_NORMAL_MAP_BLENDER_OBJECT) {
+    if (space == NODE_NORMAL_MAP_OBJECT || space == NODE_NORMAL_MAP_BLENDER_OBJECT) {
       object_normal_transform(kg, sd, &N);
     }
     else {
@@ -347,23 +351,42 @@ ccl_device_noinline void svm_node_normal_map(KernelGlobals kg,
     N = sd->N;
   }
 
+  return N;
+}
+
+ccl_device_noinline void svm_node_normal_map(KernelGlobals kg,
+                                             ccl_private ShaderData *sd,
+                                             ccl_private float *ccl_restrict stack,
+                                             const ccl_global SVMNodeNormalMap &ccl_restrict node)
+{
+  const float3 color = stack_load(stack, node.color);
+  const float strength = stack_load(stack, node.strength);
+  const float3 N = svm_normal_map_eval(kg,
+                                       sd,
+                                       color,
+                                       strength,
+                                       node.space,
+                                       node.invert_green,
+                                       node.use_original_base,
+                                       node.attr,
+                                       node.attr_sign);
   stack_store_float3(stack, node.normal_offset, N);
 }
 
 template<typename Float3Type>
-ccl_device_noinline void svm_node_tangent(KernelGlobals kg,
-                                          ccl_private ShaderData *sd,
-                                          ccl_private float *stack,
-                                          const ccl_global SVMNodeTangent &ccl_restrict node)
+ccl_device_spec_noinline Float3Type svm_tangent_eval(KernelGlobals kg,
+                                                     ccl_private ShaderData *sd,
+                                                     const int node_attr,
+                                                     const NodeTangentDirectionType direction_type,
+                                                     const NodeTangentAxis axis)
 {
-  const AttributeDescriptor desc = find_attribute(kg, sd, node.attr);
+  const AttributeDescriptor desc = find_attribute(kg, sd, node_attr);
 
   Float3Type tangent;
-  if (node.direction_type == NODE_TANGENT_UVMAP) {
+  if (direction_type == NODE_TANGENT_UVMAP) {
     /* UV map */
     if (!is_attribute_found(desc)) {
-      stack_store(stack, node.tangent_offset, Float3Type());
-      return;
+      return Float3Type();
     }
     if (desc.type == NODE_ATTR_FLOAT2) {
       if constexpr (is_dual_v<Float3Type>) {
@@ -397,10 +420,10 @@ ccl_device_noinline void svm_node_tangent(KernelGlobals kg,
 
     if constexpr (is_dual_v<Float3Type>) {
       using FloatType = dual_scalar_t<Float3Type>;
-      if (node.axis == NODE_TANGENT_AXIS_X) {
+      if (axis == NODE_TANGENT_AXIS_X) {
         tangent = make_float3(FloatType(), -(generated.z() - 0.5f), (generated.y() - 0.5f));
       }
-      else if (node.axis == NODE_TANGENT_AXIS_Y) {
+      else if (axis == NODE_TANGENT_AXIS_Y) {
         tangent = make_float3(-(generated.z() - 0.5f), FloatType(), (generated.x() - 0.5f));
       }
       else {
@@ -408,10 +431,10 @@ ccl_device_noinline void svm_node_tangent(KernelGlobals kg,
       }
     }
     else {
-      if (node.axis == NODE_TANGENT_AXIS_X) {
+      if (axis == NODE_TANGENT_AXIS_X) {
         tangent = make_float3(0.0f, -(generated.z - 0.5f), (generated.y - 0.5f));
       }
-      else if (node.axis == NODE_TANGENT_AXIS_Y) {
+      else if (axis == NODE_TANGENT_AXIS_Y) {
         tangent = make_float3(-(generated.z - 0.5f), 0.0f, (generated.x - 0.5f));
       }
       else {
@@ -422,6 +445,17 @@ ccl_device_noinline void svm_node_tangent(KernelGlobals kg,
 
   object_normal_transform(kg, sd, &tangent);
   tangent = cross(sd->N, normalize(cross(tangent, sd->N)));
+  return tangent;
+}
+
+template<typename Float3Type>
+ccl_device_noinline void svm_node_tangent(KernelGlobals kg,
+                                          ccl_private ShaderData *sd,
+                                          ccl_private float *stack,
+                                          const ccl_global SVMNodeTangent &ccl_restrict node)
+{
+  const Float3Type tangent = svm_tangent_eval<Float3Type>(
+      kg, sd, node.attr, node.direction_type, node.axis);
   stack_store(stack, node.tangent_offset, tangent);
 }
 
