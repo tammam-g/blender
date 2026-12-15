@@ -18,5 +18,5 @@
 #if defined(__APPLE__) || defined(__KERNEL_METAL__)
 #  define GPU_PARALLEL_SORT_BLOCK_SIZE 1024
 #else
-#  define GPU_PARALLEL_SORT_BLOCK_SIZE 512
+#  define GPU_PARALLEL_SORT_BLOCK_SIZE 256
 #endif

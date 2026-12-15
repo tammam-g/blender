@@ -691,11 +691,11 @@ void PathTraceWorkGPU::compute_sorted_queued_paths(DeviceKernel queued_kernel,
         (int)divide_up(num_queued, target_active_per_partition), 1, num_sort_partitions_);
 
     const int target_phys_blocks = min(
-        max((int)divide_up(work_size, 12288), 1), num_sort_partitions_);
+        max((int)divide_up(work_size, 4096), 1), num_sort_partitions_);
     const int min_phys_blocks = min(
-        max((int)divide_up(work_size, 4096), 1), max(num_sort_partitions_ / 2, 1));
+        max((int)divide_up(work_size, 2048), 1), num_sort_partitions_);
     const int sm_floor_sub_blocks = (int)divide_up(min_phys_blocks, logical_partitions);
-    const int max_sub_blocks = max(clamp(256 / max_shaders, 2, 8), sm_floor_sub_blocks);
+    const int max_sub_blocks = max(clamp(512 / max_shaders, 2, 16), sm_floor_sub_blocks);
     int sub_blocks = max(target_phys_blocks / logical_partitions, sm_floor_sub_blocks);
     sub_blocks = min(sub_blocks, max(num_sort_partitions_ / logical_partitions, 1));
     sub_blocks = min(sub_blocks, max_sub_blocks);

@@ -78,10 +78,10 @@ int CUDADeviceQueue::num_sort_partitions(int max_num_paths, uint max_scene_shade
    * ensure the amount of shared memory required is within the limit. */
   if (max_scene_shaders < min(300, cuda_device_->max_shared_mem_bytes / (int)sizeof(int))) {
     const int num_sms = cuda_device_->get_num_multiprocessors();
-    /* Allocate enough physical sort blocks to saturate all SMs (2 blocks/SM at 512 threads/block);
-     * logical partition granularity is chosen dynamically by active path and shader counts. */
-    const int sm_target_blocks = max(num_sms * 2, 1);
-    const int max_useful_blocks = max(max_num_paths / 4096, 1);
+    /* Allocate enough physical sort blocks to saturate all SMs (4x256-thread blocks/SM = 1024
+     * threads/SM) so wave tails shrink while logical partitions still track active paths/shaders. */
+    const int sm_target_blocks = max(num_sms * 4, 1);
+    const int max_useful_blocks = max(max_num_paths / 2048, 1);
     return min(max(max_num_paths / 12288, sm_target_blocks), max_useful_blocks);
   }
   else {
