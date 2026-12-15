@@ -50,6 +50,8 @@ template<typename Mesh> class Mikktspace {
     bool groupWithAny : 1;
     bool orientPreserving : 1;
 
+    Triangle() = default;
+
     Triangle(uint faceIdx_, uint tSpaceIdx_)
         : tangent{0.0f},
           faceIdx{faceIdx_},
@@ -140,6 +142,7 @@ template<typename Mesh> class Mikktspace {
 
   int nrThreads;
   bool isParallel;
+  bool allTriangles = false;
 
  public:
   Mikktspace(Mesh &mesh_) : mesh(mesh_) {}
@@ -264,14 +267,29 @@ template<typename Mesh> class Mikktspace {
   void generateInitialVerticesIndexList()
   {
     nrTriangles = 0;
+    allTriangles = true;
     for (uint f = 0; f < nrFaces; f++) {
       const uint verts = mesh.GetNumVerticesOfFace(f);
       if (verts == 3) {
         nrTriangles += 1;
       }
-      else if (verts == 4) {
-        nrTriangles += 2;
+      else {
+        allTriangles = false;
+        if (verts == 4) {
+          nrTriangles += 2;
+        }
       }
+    }
+
+    if (allTriangles) {
+      nrTSpaces = nrFaces * 3u;
+      triangles.resize(nrFaces);
+      runParallel(0u, nrFaces, [&](uint f) {
+        Triangle &tri = triangles[f];
+        tri = Triangle(f, f * 3u);
+        tri.setVertices(0, 1, 2);
+      });
+      return;
     }
 
     triangles.reserve(nrTriangles);
@@ -394,18 +412,20 @@ template<typename Mesh> class Mikktspace {
       return;
     }
 
-    // locate quads with only one good triangle
-    runParallel(0u, totalTriangles - 1, [&](uint t) {
-      Triangle &triangleA = triangles[t], &triangleB = triangles[t + 1];
-      if (triangleA.faceIdx != triangleB.faceIdx) {
-        /* Individual triangle, skip. */
-        return;
-      }
-      if (triangleA.markDegenerate != triangleB.markDegenerate) {
-        triangleA.quadOneDegenTri = true;
-        triangleB.quadOneDegenTri = true;
-      }
-    });
+    if (!allTriangles) {
+      // locate quads with only one good triangle
+      runParallel(0u, totalTriangles - 1, [&](uint t) {
+        Triangle &triangleA = triangles[t], &triangleB = triangles[t + 1];
+        if (triangleA.faceIdx != triangleB.faceIdx) {
+          /* Individual triangle, skip. */
+          return;
+        }
+        if (triangleA.markDegenerate != triangleB.markDegenerate) {
+          triangleA.quadOneDegenTri = true;
+          triangleB.quadOneDegenTri = true;
+        }
+      });
+    }
 
     std::stable_partition(triangles.begin(), triangles.end(), [](const Triangle &tri) {
       return !tri.markDegenerate;
@@ -418,38 +438,61 @@ template<typename Mesh> class Mikktspace {
       return;
     }
 
-    std::unordered_map<uint, uint> goodTriangleMap;
-    for (uint t = 0; t < nrTriangles; t++) {
-      for (uint i = 0; i < 3; i++) {
-        goodTriangleMap.emplace(triangles[t].vertices[i], pack_index(t, i));
-      }
-    }
-
-    // deal with degenerate triangles
-    // punishment for degenerate triangles is O(nrTriangles) extra memory.
+    /* Collect only the unique welded vertices actually needed by degenerate triangles,
+     * avoiding an O(3 * nrTriangles) heap-allocated unordered_map when few triangles are degen. */
+    std::unordered_map<uint, uint> wantedMap;
     for (uint t = nrTriangles; t < totalTriangles; t++) {
-      // degenerate triangles on a quad with one good triangle are skipped
-      // here but processed in the next loop
       if (triangles[t].quadOneDegenTri) {
         continue;
       }
-
       for (uint i = 0; i < 3; i++) {
-        const auto entry = goodTriangleMap.find(triangles[t].vertices[i]);
-        if (entry == goodTriangleMap.end()) {
-          // Matching vertex from good triangle is not found.
+        wantedMap.emplace(triangles[t].vertices[i], UNSET_ENTRY);
+      }
+    }
+
+    if (!wantedMap.empty()) {
+      size_t remaining = wantedMap.size();
+      for (uint t = 0; t < nrTriangles && remaining > 0; t++) {
+        const Triangle &tri = triangles[t];
+        for (uint i = 0; i < 3; i++) {
+          auto it = wantedMap.find(tri.vertices[i]);
+          if (it != wantedMap.end() && it->second == UNSET_ENTRY) {
+            it->second = pack_index(t, i);
+            if (--remaining == 0) {
+              break;
+            }
+          }
+        }
+      }
+
+      for (uint t = nrTriangles; t < totalTriangles; t++) {
+        // degenerate triangles on a quad with one good triangle are skipped
+        // here but processed in the next loop
+        if (triangles[t].quadOneDegenTri) {
           continue;
         }
 
-        uint tSrc, iSrc;
-        unpack_index(tSrc, iSrc, entry->second);
-        const uint iSrcVert = triangles[tSrc].faceVertex[iSrc];
-        const uint iSrcOffs = triangles[tSrc].tSpaceIdx;
-        const uint iDstVert = triangles[t].faceVertex[i];
-        const uint iDstOffs = triangles[t].tSpaceIdx;
-        // copy tspace
-        tSpaces[iDstOffs + iDstVert] = tSpaces[iSrcOffs + iSrcVert];
+        for (uint i = 0; i < 3; i++) {
+          const auto entry = wantedMap.find(triangles[t].vertices[i]);
+          if (entry == wantedMap.end() || entry->second == UNSET_ENTRY) {
+            // Matching vertex from good triangle is not found.
+            continue;
+          }
+
+          uint tSrc, iSrc;
+          unpack_index(tSrc, iSrc, entry->second);
+          const uint iSrcVert = triangles[tSrc].faceVertex[iSrc];
+          const uint iSrcOffs = triangles[tSrc].tSpaceIdx;
+          const uint iDstVert = triangles[t].faceVertex[i];
+          const uint iDstOffs = triangles[t].tSpaceIdx;
+          // copy tspace
+          tSpaces[iDstOffs + iDstVert] = tSpaces[iSrcOffs + iSrcVert];
+        }
       }
+    }
+
+    if (allTriangles) {
+      return;
     }
 
     // deal with degenerate quads with one good triangle
@@ -560,34 +603,36 @@ template<typename Mesh> class Mikktspace {
       }
     });
 
-    // force otherwise healthy quads to a fixed orientation
-    runParallel(0u, nrTriangles - 1, [&](uint t) {
-      Triangle &triangleA = triangles[t], &triangleB = triangles[t + 1];
-      if (triangleA.faceIdx != triangleB.faceIdx) {
-        // this is not a quad
-        return;
-      }
-
-      // bad triangles should already have been removed by
-      // degenPrologue(), but just in case check that neither are degenerate
-      if (!(triangleA.markDegenerate || triangleB.markDegenerate)) {
-        // if this happens the quad has extremely bad mapping!!
-        if (triangleA.orientPreserving != triangleB.orientPreserving) {
-          bool chooseOrientFirstTri = false;
-          if (triangleB.groupWithAny) {
-            chooseOrientFirstTri = true;
-          }
-          else if (calcTexArea(t) >= calcTexArea(t + 1)) {
-            chooseOrientFirstTri = true;
-          }
-
-          // force match
-          const uint t0 = chooseOrientFirstTri ? t : (t + 1);
-          const uint t1 = chooseOrientFirstTri ? (t + 1) : t;
-          triangles[t1].orientPreserving = triangles[t0].orientPreserving;
+    if (!allTriangles) {
+      // force otherwise healthy quads to a fixed orientation
+      runParallel(0u, nrTriangles - 1, [&](uint t) {
+        Triangle &triangleA = triangles[t], &triangleB = triangles[t + 1];
+        if (triangleA.faceIdx != triangleB.faceIdx) {
+          // this is not a quad
+          return;
         }
-      }
-    });
+
+        // bad triangles should already have been removed by
+        // degenPrologue(), but just in case check that neither are degenerate
+        if (!(triangleA.markDegenerate || triangleB.markDegenerate)) {
+          // if this happens the quad has extremely bad mapping!!
+          if (triangleA.orientPreserving != triangleB.orientPreserving) {
+            bool chooseOrientFirstTri = false;
+            if (triangleB.groupWithAny) {
+              chooseOrientFirstTri = true;
+            }
+            else if (calcTexArea(t) >= calcTexArea(t + 1)) {
+              chooseOrientFirstTri = true;
+            }
+
+            // force match
+            const uint t0 = chooseOrientFirstTri ? t : (t + 1);
+            const uint t1 = chooseOrientFirstTri ? (t + 1) : t;
+            triangles[t1].orientPreserving = triangles[t0].orientPreserving;
+          }
+        }
+      });
+    }
   }
 
   /////////////////////////////////////////////////////////////////////////////////////////////
@@ -595,11 +640,13 @@ template<typename Mesh> class Mikktspace {
 
   struct NeighborShard {
     struct Entry {
+      Entry() = default;
       Entry(uint32_t key_, uint data_) : key(key_), data(data_) {}
       uint key, data;
     };
     std::vector<Entry> entries;
 
+    NeighborShard() = default;
     NeighborShard(size_t capacity)
     {
       entries.reserve(capacity);
@@ -658,7 +705,6 @@ template<typename Mesh> class Mikktspace {
      * key go into the same shard.
      * This is done by hashing the key to get the shard index of each vertex.
      */
-    // TODO: Two-step filling that first counts and then fills? Could be parallel then.
     uint targetNrShards = isParallel ? uint(4 * nrThreads) : 1;
     uint nrShards = 1, hashShift = 32;
     while (nrShards < targetNrShards) {
@@ -666,21 +712,76 @@ template<typename Mesh> class Mikktspace {
       hashShift -= 1;
     }
 
-    /* Reserve 25% extra to account for variation due to hashing. */
-    size_t reserveSize = size_t(double(3 * nrTriangles) * 1.25 / nrShards);
-    std::vector<NeighborShard> shards(nrShards, {reserveSize});
+    std::vector<NeighborShard> shards(nrShards);
 
-    for (uint t = 0; t < nrTriangles; t++) {
-      Triangle &triangle = triangles[t];
-      for (uint i = 0; i < 3; i++) {
-        const uint i0 = triangle.vertices[i];
-        const uint i1 = triangle.vertices[(i != 2) ? (i + 1) : 0];
-        const uint high = std::max(i0, i1), low = std::min(i0, i1);
-        const uint hash = hash_uint3(high, low, 0);
-        /* TODO: Reusing the hash here means less hash space inside each shard.
-         * Computing a second hash with a different seed it probably not worth it? */
-        const uint shard = isParallel ? (hash >> hashShift) : 0;
-        shards[shard].entries.emplace_back(hash, pack_index(t, i));
+    if (isParallel && nrShards > 1) {
+      /* Two-step parallel shard fill: count per chunk, prefix-sum offsets, scatter in exact
+       * increasing (t, i) order so radixsort stability matches the serial loop bit-for-bit. */
+      const uint numChunks = std::min(uint(nrThreads), nrTriangles);
+      const uint chunkSize = (nrTriangles + numChunks - 1u) / numChunks;
+      std::vector<uint> chunkCounts(size_t(numChunks) * nrShards, 0u);
+
+      runParallel(0u, numChunks, [&](uint c) {
+        const uint tStart = c * chunkSize;
+        if (tStart >= nrTriangles) {
+          return;
+        }
+        const uint tEnd = std::min(tStart + chunkSize, nrTriangles);
+        uint *counts = &chunkCounts[size_t(c) * nrShards];
+        for (uint t = tStart; t < tEnd; t++) {
+          const Triangle &triangle = triangles[t];
+          for (uint i = 0; i < 3; i++) {
+            const uint i0 = triangle.vertices[i];
+            const uint i1 = triangle.vertices[(i != 2) ? (i + 1) : 0];
+            const uint high = std::max(i0, i1), low = std::min(i0, i1);
+            const uint hash = hash_uint3(high, low, 0);
+            counts[hash >> hashShift]++;
+          }
+        }
+      });
+
+      std::vector<uint> chunkOffsets(size_t(numChunks) * nrShards, 0u);
+      for (uint s = 0; s < nrShards; s++) {
+        uint offset = 0;
+        for (uint c = 0; c < numChunks; c++) {
+          chunkOffsets[size_t(c) * nrShards + s] = offset;
+          offset += chunkCounts[size_t(c) * nrShards + s];
+        }
+        shards[s].entries.resize(offset);
+      }
+
+      runParallel(0u, numChunks, [&](uint c) {
+        const uint tStart = c * chunkSize;
+        if (tStart >= nrTriangles) {
+          return;
+        }
+        const uint tEnd = std::min(tStart + chunkSize, nrTriangles);
+        uint *offsets = &chunkOffsets[size_t(c) * nrShards];
+        for (uint t = tStart; t < tEnd; t++) {
+          const Triangle &triangle = triangles[t];
+          for (uint i = 0; i < 3; i++) {
+            const uint i0 = triangle.vertices[i];
+            const uint i1 = triangle.vertices[(i != 2) ? (i + 1) : 0];
+            const uint high = std::max(i0, i1), low = std::min(i0, i1);
+            const uint hash = hash_uint3(high, low, 0);
+            const uint shard = hash >> hashShift;
+            shards[shard].entries[offsets[shard]++] = typename NeighborShard::Entry(
+                hash, pack_index(t, i));
+          }
+        }
+      });
+    }
+    else {
+      shards[0].entries.reserve(size_t(3) * nrTriangles);
+      for (uint t = 0; t < nrTriangles; t++) {
+        const Triangle &triangle = triangles[t];
+        for (uint i = 0; i < 3; i++) {
+          const uint i0 = triangle.vertices[i];
+          const uint i1 = triangle.vertices[(i != 2) ? (i + 1) : 0];
+          const uint high = std::max(i0, i1), low = std::min(i0, i1);
+          const uint hash = hash_uint3(high, low, 0);
+          shards[0].entries.emplace_back(hash, pack_index(t, i));
+        }
       }
     }
 
@@ -743,6 +844,7 @@ template<typename Mesh> class Mikktspace {
 
   void build4RuleGroups()
   {
+    groups.reserve(nrTriangles);
     /* NOTE: This could be parallelized by grouping all [t, i] pairs into
      * shards by hash(triangles[t].vertices[i]). This way, each shard can be processed
      * independently and in parallel.
@@ -819,27 +921,41 @@ template<typename Mesh> class Mikktspace {
       }
     }
 
-    /* TODO: Worth parallelizing? Probably not. */
-    for (Group &group : groups) {
-      group.normalizeTSpace();
-    }
+    runParallel(0u, uint(groups.size()), [&](uint g) { groups[g].normalizeTSpace(); });
 
     tSpaces.resize(nrTSpaces);
 
-    for (uint t = 0; t < nrTriangles; t++) {
-      Triangle &triangle = triangles[t];
-      for (uint i = 0; i < 3; i++) {
-        uint groupId = triangle.group[i];
-        if (groupId == UNSET_ENTRY) {
-          continue;
-        }
-        const Group group = groups[groupId];
-        assert(triangle.orientPreserving == group.orientPreserving);
-
-        // output tspace
+    if (allTriangles) {
+      runParallel(0u, nrTriangles, [&](uint t) {
+        const Triangle &triangle = triangles[t];
         const uint offset = triangle.tSpaceIdx;
-        const uint faceVertex = triangle.faceVertex[i];
-        tSpaces[offset + faceVertex].accumulateGroup(group);
+        for (uint i = 0; i < 3; i++) {
+          const uint groupId = triangle.group[i];
+          if (groupId == UNSET_ENTRY) {
+            continue;
+          }
+          const Group &group = groups[groupId];
+          assert(triangle.orientPreserving == group.orientPreserving);
+          tSpaces[offset + triangle.faceVertex[i]].accumulateGroup(group);
+        }
+      });
+    }
+    else {
+      for (uint t = 0; t < nrTriangles; t++) {
+        Triangle &triangle = triangles[t];
+        for (uint i = 0; i < 3; i++) {
+          uint groupId = triangle.group[i];
+          if (groupId == UNSET_ENTRY) {
+            continue;
+          }
+          const Group group = groups[groupId];
+          assert(triangle.orientPreserving == group.orientPreserving);
+
+          // output tspace
+          const uint offset = triangle.tSpaceIdx;
+          const uint faceVertex = triangle.faceVertex[i];
+          tSpaces[offset + faceVertex].accumulateGroup(group);
+        }
       }
     }
   }

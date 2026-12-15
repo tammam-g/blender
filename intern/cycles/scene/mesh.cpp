@@ -30,13 +30,17 @@ CCL_NAMESPACE_BEGIN
 struct MikkMeshWrapper {
   MikkMeshWrapper(const Mesh *mesh,
                   const packed_normal *vertex_normal,
+                  const mikk::float3 *decoded_vertex_normal,
                   const packed_normal *corner_normal,
                   const float2 *uv,
                   packed_float3 *tangent,
                   float *tangent_sign)
       : mesh(mesh),
         position(mesh->get_position()),
+        triangles(mesh->get_triangles().data()),
+        smooth(mesh->get_smooth().data()),
         vertex_normal(vertex_normal),
+        decoded_vertex_normal(decoded_vertex_normal),
         corner_normal(corner_normal),
         uv(uv),
         tangent(tangent),
@@ -62,7 +66,7 @@ struct MikkMeshWrapper {
   int VertexIndex(const int face_num, const int vert_num)
   {
     const int corner = CornerIndex(face_num, vert_num);
-    return mesh->get_triangles()[corner];
+    return triangles[corner];
   }
 
   mikk::float3 GetPosition(const int face_num, const int vert_num)
@@ -88,16 +92,17 @@ struct MikkMeshWrapper {
 
   mikk::float3 GetNormal(const int face_num, const int vert_num)
   {
-    float3 vN;
-    if (mesh->get_smooth()[face_num]) {
-      vN = ((corner_normal) ? corner_normal[CornerIndex(face_num, vert_num)] :
-                              vertex_normal[VertexIndex(face_num, vert_num)])
-               .decode();
+    if (smooth[face_num]) {
+      if (decoded_vertex_normal != nullptr) {
+        return decoded_vertex_normal[VertexIndex(face_num, vert_num)];
+      }
+      const float3 vN = ((corner_normal) ? corner_normal[CornerIndex(face_num, vert_num)] :
+                                           vertex_normal[VertexIndex(face_num, vert_num)])
+                            .decode();
+      return mikk::float3(vN.x, vN.y, vN.z);
     }
-    else {
-      const Mesh::Triangle tri = mesh->get_triangle(face_num);
-      vN = tri.compute_normal(position);
-    }
+    const Mesh::Triangle tri = mesh->get_triangle(face_num);
+    const float3 vN = tri.compute_normal(position);
     return mikk::float3(vN.x, vN.y, vN.z);
   }
 
@@ -117,8 +122,11 @@ struct MikkMeshWrapper {
 
   const Mesh *mesh;
   const packed_float3 *position;
+  const int *triangles;
+  const bool *smooth;
 
   const packed_normal *vertex_normal;
+  const mikk::float3 *decoded_vertex_normal;
   const packed_normal *corner_normal;
   const float2 *uv;
 
@@ -173,7 +181,24 @@ static void mikk_compute_tangents(Attribute *attr_uv,
     tangent_sign = attr_sign->data_for_write<float>();
   }
 
-  MikkMeshWrapper userdata(mesh, vertex_normal, corner_normal, uv, tangent, tangent_sign);
+  /* Pre-decode octahedral vertex normals once in parallel to avoid repeating decode() + sqrtf()
+   * ~20x per vertex across hash-set welding and tangent accumulation. */
+  vector<mikk::float3> decoded_vN;
+  const mikk::float3 *decoded_vN_ptr = nullptr;
+  if (corner_normal == nullptr && vertex_normal != nullptr && mesh->num_triangles() >= 4096) {
+    const size_t num_verts = mesh->num_verts();
+    decoded_vN.resize(num_verts);
+    parallel_for(blocked_range<size_t>(0, num_verts, 4096), [&](const blocked_range<size_t> &r) {
+      for (size_t i = r.begin(); i < r.end(); ++i) {
+        const float3 vN = vertex_normal[i].decode();
+        decoded_vN[i] = mikk::float3(vN.x, vN.y, vN.z);
+      }
+    });
+    decoded_vN_ptr = decoded_vN.data();
+  }
+
+  MikkMeshWrapper userdata(
+      mesh, vertex_normal, decoded_vN_ptr, corner_normal, uv, tangent, tangent_sign);
   /* Compute tangents. */
   mikk::Mikktspace(userdata).genTangSpace();
 }
