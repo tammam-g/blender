@@ -109,9 +109,15 @@ ccl_device_forceinline void point_light_mnee_sample_update(const ccl_global Kern
 {
   ls->D = safe_normalize_len(ls->P - P, &ls->t);
 
+#ifdef __KERNEL_CUDA__
+  const float radius = __ldg(&klight->spot.radius);
+
+  if (__ldg(&klight->spot.is_sphere)) {
+#else
   const float radius = klight->spot.radius;
 
   if (klight->spot.is_sphere) {
+#endif
     const float d_sq = len_squared(P - klight->co);
     const float r_sq = sqr(radius);
     const float t_sq = sqr(ls->t);
@@ -195,9 +201,15 @@ ccl_device_forceinline bool point_light_tree_parameters(const ccl_global KernelL
     return true;
   }
 
+#ifdef __KERNEL_CUDA__
+  const float radius = __ldg(&klight->spot.radius);
+
+  if (__ldg(&klight->spot.is_sphere)) {
+#else
   const float radius = klight->spot.radius;
 
   if (klight->spot.is_sphere) {
+#endif
     if (min_distance > radius) {
       /* Equivalent to a disk light with the same angular span. */
       cos_theta_u = cos_from_sin(radius / min_distance);

@@ -309,9 +309,18 @@ ccl_device_inline void attribute_data_fetch_3(KernelGlobals kg,
       attribute_data_fetch_normals(kg, offset, i0, i1, i2, f);
     }
     else {
+#ifdef __KERNEL_CUDA__
+      const ccl_global packed_float3 *p0 = &kernel_data_fetch(attributes_float3, offset + i0);
+      const ccl_global packed_float3 *p1 = &kernel_data_fetch(attributes_float3, offset + i1);
+      const ccl_global packed_float3 *p2 = &kernel_data_fetch(attributes_float3, offset + i2);
+      f[0] = make_float3(__ldg(&p0->x), __ldg(&p0->y), __ldg(&p0->z));
+      f[1] = make_float3(__ldg(&p1->x), __ldg(&p1->y), __ldg(&p1->z));
+      f[2] = make_float3(__ldg(&p2->x), __ldg(&p2->y), __ldg(&p2->z));
+#else
       f[0] = kernel_data_fetch(attributes_float3, offset + i0);
       f[1] = kernel_data_fetch(attributes_float3, offset + i1);
       f[2] = kernel_data_fetch(attributes_float3, offset + i2);
+#endif
     }
   }
   else {
@@ -328,9 +337,15 @@ ccl_device_template_spec Transform attribute_data_fetch(KernelGlobals kg,
 {
   Transform tfm;
 
+#ifdef __KERNEL_CUDA__
+  tfm.x = __ldg(&kernel_data_fetch(attributes_float4, offset + 0));
+  tfm.y = __ldg(&kernel_data_fetch(attributes_float4, offset + 1));
+  tfm.z = __ldg(&kernel_data_fetch(attributes_float4, offset + 2));
+#else
   tfm.x = kernel_data_fetch(attributes_float4, offset + 0);
   tfm.y = kernel_data_fetch(attributes_float4, offset + 1);
   tfm.z = kernel_data_fetch(attributes_float4, offset + 2);
+#endif
 
   return tfm;
 }
@@ -339,7 +354,12 @@ ccl_device_template_spec Quaternion attribute_data_fetch(KernelGlobals kg,
                                                          AttributeElement /*element*/,
                                                          const int offset)
 {
+#ifdef __KERNEL_CUDA__
+  const ccl_global Quaternion *q = &kernel_data_fetch(attributes_quaternion, offset);
+  return make_quaternion(__ldg(&q->w), __ldg(&q->x), __ldg(&q->y), __ldg(&q->z));
+#else
   return kernel_data_fetch(attributes_quaternion, offset);
+#endif
 }
 
 /* Transform matrix attribute on meshes */

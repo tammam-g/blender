@@ -19,6 +19,35 @@
 
 CCL_NAMESPACE_BEGIN
 
+#if defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) && !__KERNEL_SPEC_HAS_TILED_IMAGES__
+#  if defined(__KERNEL_SPEC_HAS_UDIM_IMAGES__) && !__KERNEL_SPEC_HAS_UDIM_IMAGES__ && \
+      defined(__KERNEL_SPEC_HAS_BICUBIC_IMAGES__) && !__KERNEL_SPEC_HAS_BICUBIC_IMAGES__
+ccl_device_inline
+#  else
+ccl_device_spec_noinline
+#  endif
+    float4 svm_image_texture_notiled(KernelGlobals kg,
+                                     const int id,
+                                     const float2 uv_val,
+                                     const uint flags,
+                                     const float4 missing_rgba)
+{
+  float4 r = kernel_image_interp_with_udim(kg, nullptr, id, dual2(uv_val), missing_rgba);
+  const float alpha = r.w;
+
+  if ((flags & NODE_IMAGE_ALPHA_UNASSOCIATE) && alpha != 1.0f && alpha != 0.0f) {
+    r /= alpha;
+    r.w = alpha;
+  }
+
+  if (flags & NODE_IMAGE_COMPRESS_AS_SRGB) {
+    r = color_srgb_to_linear_v4(r);
+  }
+
+  return r;
+}
+#endif
+
 #if defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) && !__KERNEL_SPEC_HAS_TILED_IMAGES__ && \
     defined(__KERNEL_SPEC_HAS_UDIM_IMAGES__) && !__KERNEL_SPEC_HAS_UDIM_IMAGES__ && \
     defined(__KERNEL_SPEC_HAS_BICUBIC_IMAGES__) && !__KERNEL_SPEC_HAS_BICUBIC_IMAGES__
@@ -76,15 +105,18 @@ ccl_device_jit_node_inline void svm_node_tex_image(KernelGlobals kg,
   const float3 missing = stack_load(stack, node.missing);
   const float missing_alpha = stack_load(stack, node.missing_alpha);
 #if defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) && !__KERNEL_SPEC_HAS_TILED_IMAGES__
+  (void)sd;
   const float3 co = stack_load<float3>(stack, node.co);
-  const dual2 tex_co(svm_node_tex_image_mapping(co, node.projection));
+  const float2 tex_co = svm_node_tex_image_mapping(co, node.projection);
+  const float4 f = svm_image_texture_notiled(
+      kg, node.id, tex_co, node.flags, make_float4(missing, missing_alpha));
 #else
   const Float3Type co = stack_load<Float3Type>(stack, node.co);
   const dual2 tex_co(svm_node_tex_image_mapping(co, node.projection));
-#endif
 
   const float4 f = svm_image_texture(
       kg, sd, node.id, tex_co, node.flags, make_float4(missing, missing_alpha));
+#endif
 
   if (stack_valid(node.out_offset)) {
     stack_store_float3(stack, node.out_offset, make_float3(f));
@@ -174,6 +206,23 @@ ccl_device_noinline void svm_node_tex_image_box(KernelGlobals kg,
   const dual3 co = dual3(stack_load<Float3Type>(stack, node.co));
 
   /* Map so that no textures are flipped, rotation is somewhat arbitrary. */
+#if defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) && !__KERNEL_SPEC_HAS_TILED_IMAGES__
+  if (weight.x > 0.0f) {
+    const float2 uv = make_float2((signed_N.x < 0.0f) ? 1.0f - co.val.y : co.val.y, co.val.z);
+    f += weight.x *
+         svm_image_texture_notiled(kg, node.id, uv, node.flags, make_float4(missing, missing_alpha));
+  }
+  if (weight.y > 0.0f) {
+    const float2 uv = make_float2((signed_N.y > 0.0f) ? 1.0f - co.val.x : co.val.x, co.val.z);
+    f += weight.y *
+         svm_image_texture_notiled(kg, node.id, uv, node.flags, make_float4(missing, missing_alpha));
+  }
+  if (weight.z > 0.0f) {
+    const float2 uv = make_float2((signed_N.z > 0.0f) ? 1.0f - co.val.y : co.val.y, co.val.x);
+    f += weight.z *
+         svm_image_texture_notiled(kg, node.id, uv, node.flags, make_float4(missing, missing_alpha));
+  }
+#else
   if (weight.x > 0.0f) {
     const dual2 uv = make_float2((signed_N.x < 0.0f) ? 1.0f - co.y() : co.y(), co.z());
     f += weight.x *
@@ -189,6 +238,7 @@ ccl_device_noinline void svm_node_tex_image_box(KernelGlobals kg,
     f += weight.z *
          svm_image_texture(kg, sd, node.id, uv, node.flags, make_float4(missing, missing_alpha));
   }
+#endif
 
   if (stack_valid(node.out_offset)) {
     stack_store_float3(stack, node.out_offset, make_float3(f.x, f.y, f.z));
@@ -218,15 +268,18 @@ ccl_device_jit_node_inline void svm_node_tex_environment(
   const float3 missing = stack_load(stack, node.missing);
   const float missing_alpha = stack_load(stack, node.missing_alpha);
 #if defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) && !__KERNEL_SPEC_HAS_TILED_IMAGES__
+  (void)sd;
   const float3 co = stack_load<float3>(stack, node.co);
-  const dual2 uv(svm_node_tex_environment_projection(co, node.projection));
+  const float2 uv = svm_node_tex_environment_projection(co, node.projection);
+  const float4 f = svm_image_texture_notiled(
+      kg, node.id, uv, node.flags, make_float4(missing, missing_alpha));
 #else
   const Float3Type co = stack_load<Float3Type>(stack, node.co);
   const dual2 uv(svm_node_tex_environment_projection(co, node.projection));
-#endif
 
   const float4 f = svm_image_texture(
       kg, sd, node.id, uv, node.flags, make_float4(missing, missing_alpha));
+#endif
 
   if (stack_valid(node.out_offset)) {
     stack_store_float3(stack, node.out_offset, make_float3(f.x, f.y, f.z));

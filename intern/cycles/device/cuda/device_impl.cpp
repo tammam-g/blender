@@ -1062,17 +1062,38 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   }
 
   uint light_type_mask = 0u;
+  bool has_sun_light_mis = false;
+  bool has_non_constant_sun_lights = false;
+  bool has_non_constant_std_lights = false;
   if (scene->dscene.lights.size() > 0) {
     if (scene->dscene.lights.data() == nullptr) {
       light_type_mask = ~0u;
+      has_sun_light_mis = true;
+      has_non_constant_sun_lights = true;
+      has_non_constant_std_lights = true;
     }
     else {
       const KernelLight *klights = scene->dscene.lights.data();
       const size_t num_klights = scene->dscene.lights.size();
+      const KernelShader *kshaders = scene->dscene.shaders.data();
+      const size_t num_kshaders = scene->dscene.shaders.size();
       for (size_t i = 0; i < num_klights; i++) {
         const uint t = (uint)klights[i].type;
         if (t < 32u) {
           light_type_mask |= (1u << t);
+        }
+        const int sid = klights[i].shader_id & SHADER_MASK;
+        const bool is_const_em = (kshaders != nullptr && sid >= 0 && (size_t)sid < num_kshaders) ?
+                                     ((kshaders[sid].flags & SD_HAS_CONSTANT_EMISSION) != 0) :
+                                     false;
+        if (klights[i].type == LIGHT_SUN && (klights[i].shader_id & SHADER_USE_MIS)) {
+          has_sun_light_mis = true;
+          if (!is_const_em) {
+            has_non_constant_sun_lights = true;
+          }
+        }
+        if (klights[i].type != LIGHT_BACKGROUND && !is_const_em) {
+          has_non_constant_std_lights = true;
         }
       }
     }
@@ -1227,16 +1248,24 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   const bool has_custom_normal = svm_scan.has_custom_normal;
 
   bool has_volume_attributes = (scene->dscene.object_flag.data() == nullptr);
-  if (!has_volume_attributes) {
+  bool has_holdout_objects = (scene->dscene.object_flag.data() == nullptr);
+  if (scene->dscene.object_flag.data() != nullptr) {
     const uint *obj_flags = scene->dscene.object_flag.data();
     const size_t num_obj_flags = scene->dscene.object_flag.size();
     for (size_t i = 0; i < num_obj_flags; i++) {
       if (obj_flags[i] & SD_OBJECT_HAS_VOLUME_ATTRIBUTES) {
         has_volume_attributes = true;
+      }
+      if (obj_flags[i] & SD_OBJECT_HOLDOUT_MASK) {
+        has_holdout_objects = true;
+      }
+      if (has_volume_attributes && has_holdout_objects) {
         break;
       }
     }
   }
+  const bool has_holdout = has_holdout_objects ||
+                           ((closure_mask & cuda_spec_closure_bit(CLOSURE_HOLDOUT_ID)) != 0ULL);
 
   const int spec_max_closures = clamp(
       max(max_surface_closures, min_surface_closures), min_surface_closures, MAX_CLOSURE);
@@ -1318,6 +1347,14 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   global_defines += string_printf("#define __KERNEL_SPEC_SHADOW_TERMINATOR_GEOMETRY__ %d\n",
                                   has_shadow_terminator_geometry ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_LIGHT_TYPE_MASK__ %uu\n", light_type_mask);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_SUN_LIGHT_MIS__ %d\n",
+                                  has_sun_light_mis ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_NON_CONSTANT_SUN_LIGHTS__ %d\n",
+                                  has_non_constant_sun_lights ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_NON_CONSTANT_STD_LIGHTS__ %d\n",
+                                  has_non_constant_std_lights ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_HOLDOUT__ %d\n",
+                                  has_holdout ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_HAS_MESH_LIGHTS__ %d\n",
                                   has_mesh_lights ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_HAS_STD_LIGHTS__ %d\n",
@@ -1697,6 +1734,10 @@ void CUDADevice::optimize_for_scene(Scene *scene)
            << ", sterm=" << (has_shadow_terminator_shading ? 1 : 0)
            << "/" << (has_shadow_terminator_geometry ? 1 : 0)
            << ", lmask=0x" << std::hex << light_type_mask << std::dec
+           << ", sun=" << (has_sun_light_mis ? 1 : 0) << "/"
+           << (has_non_constant_sun_lights ? 1 : 0)
+           << ", std_nc=" << (has_non_constant_std_lights ? 1 : 0)
+           << ", holdout=" << (has_holdout ? 1 : 0)
            << ", mesh_l=" << (has_mesh_lights ? 1 : 0)
            << ", std_l=" << (has_std_lights ? 1 : 0)
            << ", img=(t:" << (has_tiled_images ? 1 : 0) << ",u:" << (has_udim_images ? 1 : 0)

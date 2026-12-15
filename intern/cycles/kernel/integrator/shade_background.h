@@ -39,6 +39,14 @@ CCL_NAMESPACE_BEGIN
 #  endif
 #endif
 
+#ifndef CUDA_SPEC_HAS_SUN_LIGHT_MIS
+#  ifdef __KERNEL_SPEC_HAS_SUN_LIGHT_MIS__
+#    define CUDA_SPEC_HAS_SUN_LIGHT_MIS ((__KERNEL_SPEC_HAS_SUN_LIGHT_MIS__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_SUN_LIGHT_MIS (true)
+#  endif
+#endif
+
 ccl_device void integrator_shade_background_cache_miss_set_resume_offset(IntegratorState state,
                                                                          const int resume_offset)
 {
@@ -107,7 +115,11 @@ ccl_device Spectrum integrator_eval_background_shader(KernelGlobals kg,
   surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_BACKGROUND>(
       kg, state, emission_sd, render_buffer, path_visibility, path_flag | PATH_RAY_EMISSION);
 
+#if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
   result = (emission_sd->runtime_flag & SR_CACHE_MISS) ? SHADER_EVAL_CACHE_MISS : SHADER_EVAL_OK;
+#else
+  result = SHADER_EVAL_OK;
+#endif
   return surface_shader_background(emission_sd);
 }
 
@@ -242,13 +254,17 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
 
     /* Evaluate light shader. */
     Spectrum shader_eval;
-    const ShaderEvalResult eval_result = light_sample_shader_eval_forward(
+    const ShaderEvalResult eval_result = light_sample_shader_eval_forward<true>(
         kg, state, lamp, zero_float3(), ray_D, FLT_MAX, ray_time, shader_eval);
 
+#if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
     if (eval_result == SHADER_EVAL_CACHE_MISS) {
       integrator_shade_background_cache_miss_set_resume_offset(state, lamp);
       return SHADER_EVAL_CACHE_MISS;
     }
+#else
+    (void)eval_result;
+#endif
 
     const float3 eval = shader_eval * light_eval.eval_fac;
     if (is_zero(eval)) {
@@ -275,16 +291,25 @@ ccl_device void integrator_shade_background(KernelGlobals kg,
   PROFILING_INIT(kg, PROFILING_SHADE_LIGHT_SETUP);
 
   /* TODO: unify these in a single loop to only have a single shader evaluation call. */
-  ShaderEvalResult result = integrate_sun_lights(kg, state, render_buffer);
-  if (result == SHADER_EVAL_CACHE_MISS) {
-    integrator_path_cache_miss(state, DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND);
-    return;
+  ShaderEvalResult result = SHADER_EVAL_OK;
+  if constexpr (CUDA_SPEC_HAS_SUN_LIGHT_MIS) {
+    result = integrate_sun_lights(kg, state, render_buffer);
+#if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
+    if (result == SHADER_EVAL_CACHE_MISS) {
+      integrator_path_cache_miss(state, DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND);
+      return;
+    }
+#endif
   }
   result = integrate_background(kg, state, render_buffer);
+#if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
   if (result == SHADER_EVAL_CACHE_MISS) {
     integrator_path_cache_miss(state, DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND);
     return;
   }
+#else
+  (void)result;
+#endif
 
 #ifdef __SHADOW_CATCHER__
   if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SHADOW_CATCHER_BACKGROUND) {

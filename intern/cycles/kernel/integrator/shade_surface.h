@@ -176,26 +176,44 @@ ccl_device_forceinline float3 integrate_surface_ray_offset(KernelGlobals kg,
   return ray_offset(ray_P, sd->Ng);
 }
 
+#ifndef CUDA_SPEC_HAS_HOLDOUT
+#  ifdef __KERNEL_SPEC_HAS_HOLDOUT__
+#    define CUDA_SPEC_HAS_HOLDOUT ((__KERNEL_SPEC_HAS_HOLDOUT__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_HOLDOUT (true)
+#  endif
+#endif
+
 ccl_device_forceinline bool integrate_surface_holdout(KernelGlobals kg,
                                                       ConstIntegratorState state,
                                                       const uint32_t path_flag,
                                                       ccl_private ShaderData *sd,
                                                       ccl_global float *ccl_restrict render_buffer)
 {
-  /* Write holdout transparency to render buffer and stop if fully holdout. */
-  if (((sd->runtime_flag & SR_HOLDOUT) || (sd->object_flag & SD_OBJECT_HOLDOUT_MASK)) &&
-      (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND))
-  {
-    const Spectrum holdout_weight = surface_shader_apply_holdout(sd);
-    const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
-    const float transparent = average(holdout_weight * throughput);
-    film_write_holdout(kg, state, path_flag, transparent, render_buffer);
-    if (isequal(holdout_weight, one_spectrum())) {
-      return false;
-    }
+  if constexpr (!CUDA_SPEC_HAS_HOLDOUT) {
+    (void)kg;
+    (void)state;
+    (void)path_flag;
+    (void)sd;
+    (void)render_buffer;
+    return true;
   }
+  else {
+    /* Write holdout transparency to render buffer and stop if fully holdout. */
+    if (((sd->runtime_flag & SR_HOLDOUT) || (sd->object_flag & SD_OBJECT_HOLDOUT_MASK)) &&
+        (path_flag & PATH_RAY_TRANSPARENT_BACKGROUND))
+    {
+      const Spectrum holdout_weight = surface_shader_apply_holdout(sd);
+      const Spectrum throughput = INTEGRATOR_STATE(state, path, throughput);
+      const float transparent = average(holdout_weight * throughput);
+      film_write_holdout(kg, state, path_flag, transparent, render_buffer);
+      if (isequal(holdout_weight, one_spectrum())) {
+        return false;
+      }
+    }
 
-  return true;
+    return true;
+  }
 }
 
 #if defined(__KERNEL_SPEC_OUTLINED_NOINLINE__) && __KERNEL_SPEC_OUTLINED_NOINLINE__

@@ -85,7 +85,11 @@ ccl_device_inline bool shadow_intersections_has_remaining(const uint packed_num_
 
 #ifdef __TRANSPARENT_SHADOWS__
 ccl_device_inline TransparentShadowEvalResult integrate_transparent_surface_shadow(
-    KernelGlobals kg, IntegratorShadowState state, const int num_hits, const int hit)
+    KernelGlobals kg,
+    IntegratorShadowState state,
+    const int num_hits,
+    const int hit,
+    const ccl_private Ray *ccl_restrict ray)
 {
   PROFILING_INIT(kg, PROFILING_SHADE_SHADOW_SURFACE);
 
@@ -101,21 +105,22 @@ ccl_device_inline TransparentShadowEvalResult integrate_transparent_surface_shad
   Intersection isect ccl_optional_struct_init;
   integrator_state_read_shadow_isect(state, &isect, hit);
 
-  Ray ray ccl_optional_struct_init;
-  integrator_state_read_shadow_ray(state, &ray);
-
-  shader_setup_from_ray(kg, shadow_sd, &ray, &isect);
+  shader_setup_from_ray(kg, shadow_sd, ray, &isect);
 
   /* Evaluate shader. */
   if (!(shadow_sd->shader_flag & SD_HAS_ONLY_VOLUME)) {
     surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_SHADOW>(
         kg, state, shadow_sd, nullptr, PATH_RAY_VISIBILITY_SHADOW, PATH_RAY_FLAG_NONE);
+#  if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
     if (shadow_sd->runtime_flag & SR_CACHE_MISS) {
       /* Store resume state at current hit. */
       INTEGRATOR_STATE_WRITE(state, shadow_path, packed_num_hits) = shadow_num_hits_pack(
           num_hits, hit, true);
       return TRANSPARENT_SHADOW_EVAL_CACHE_MISS;
     }
+#  else
+    (void)num_hits;
+#  endif
   }
   else {
     INTEGRATOR_STATE_WRITE(state, shadow_path, volume_bounds_bounce) += 1;
@@ -213,6 +218,11 @@ ccl_device_inline TransparentShadowEvalResult integrate_transparent_shadow(
   const uint resume_hit = shadow_resume_hit_get(packed_num_hits);
   const bool cache_miss_surface = shadow_surface_cache_miss_get(packed_num_hits);
 
+  Ray surface_ray ccl_optional_struct_init;
+  if (resume_hit < num_recorded_hits) {
+    integrator_state_read_shadow_ray(state, &surface_ray);
+  }
+
   /* Plus one to account for world volume, which has no boundary to hit but casts shadows. */
   for (uint hit = resume_hit; hit < num_recorded_hits + 1; hit++) {
     /* Skip volume if resuming after volume completed but surface had cache miss. */
@@ -239,7 +249,7 @@ ccl_device_inline TransparentShadowEvalResult integrate_transparent_shadow(
     /* Surface shaders. */
     if (hit < num_recorded_hits) {
       const TransparentShadowEvalResult result = integrate_transparent_surface_shadow(
-          kg, state, num_hits, hit);
+          kg, state, num_hits, hit, &surface_ray);
       if (result != TRANSPARENT_SHADOW_EVAL_CONTINUE) {
         return result;
       }

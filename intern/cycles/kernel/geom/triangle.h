@@ -158,7 +158,11 @@ ccl_device_inline void triangle_vertices_and_normals(KernelGlobals kg,
 ccl_device_inline float3 triangle_smooth_normal(
     KernelGlobals kg, float3 Ng, int object, int object_flag, int prim, float u, float v)
 {
+#ifdef __KERNEL_CUDA__
+  const int normal_offset = __ldg(&kernel_data_fetch(objects, object).mesh_volume.normal_offset);
+#else
   const int normal_offset = kernel_data_fetch(objects, object).mesh_volume.normal_offset;
+#endif
   int i0, i1, i2;
 
   if (object_flag & SD_OBJECT_HAS_CORNER_NORMALS) {
@@ -167,10 +171,17 @@ ccl_device_inline float3 triangle_smooth_normal(
     i2 = prim * 3 + 2;
   }
   else {
+#ifdef __KERNEL_CUDA__
+    const ccl_global packed_uint3 *vi = &kernel_data_fetch(tri_vindex, prim);
+    i0 = __ldg(&vi->x);
+    i1 = __ldg(&vi->y);
+    i2 = __ldg(&vi->z);
+#else
     const uint3 tri_vindex = kernel_data_fetch(tri_vindex, prim);
     i0 = tri_vindex.x;
     i1 = tri_vindex.y;
     i2 = tri_vindex.z;
+#endif
   }
 
   const float3 N = safe_normalize(
@@ -192,7 +203,11 @@ ccl_device_inline float3 triangle_smooth_normal(KernelGlobals kg,
                                                 ccl_private float3 &N_x,
                                                 ccl_private float3 &N_y)
 {
+#ifdef __KERNEL_CUDA__
+  const int normal_offset = __ldg(&kernel_data_fetch(objects, object).mesh_volume.normal_offset);
+#else
   const int normal_offset = kernel_data_fetch(objects, object).mesh_volume.normal_offset;
+#endif
   int i0, i1, i2;
 
   if (object_flag & SD_OBJECT_HAS_CORNER_NORMALS) {
@@ -201,10 +216,17 @@ ccl_device_inline float3 triangle_smooth_normal(KernelGlobals kg,
     i2 = prim * 3 + 2;
   }
   else {
+#ifdef __KERNEL_CUDA__
+    const ccl_global packed_uint3 *vi = &kernel_data_fetch(tri_vindex, prim);
+    i0 = __ldg(&vi->x);
+    i1 = __ldg(&vi->y);
+    i2 = __ldg(&vi->z);
+#else
     const uint3 tri_vindex = kernel_data_fetch(tri_vindex, prim);
     i0 = tri_vindex.x;
     i1 = tri_vindex.y;
     i2 = tri_vindex.z;
+#endif
   }
 
   float3 n[3];
@@ -225,7 +247,12 @@ ccl_device_inline float3 triangle_smooth_normal(KernelGlobals kg,
 ccl_device_inline float3 triangle_smooth_normal_unnormalized_object_space(
     KernelGlobals kg, ccl_private const ShaderData *sd)
 {
+#ifdef __KERNEL_CUDA__
+  const int normal_offset = __ldg(
+      &kernel_data_fetch(objects, sd->object).mesh_volume.normal_offset);
+#else
   const int normal_offset = kernel_data_fetch(objects, sd->object).mesh_volume.normal_offset;
+#endif
   int i0, i1, i2;
 
   if (sd->object_flag & SD_OBJECT_HAS_CORNER_NORMALS) {
@@ -234,10 +261,17 @@ ccl_device_inline float3 triangle_smooth_normal_unnormalized_object_space(
     i2 = sd->prim * 3 + 2;
   }
   else {
+#ifdef __KERNEL_CUDA__
+    const ccl_global packed_uint3 *vi = &kernel_data_fetch(tri_vindex, sd->prim);
+    i0 = __ldg(&vi->x);
+    i1 = __ldg(&vi->y);
+    i2 = __ldg(&vi->z);
+#else
     const uint3 tri_vindex = kernel_data_fetch(tri_vindex, sd->prim);
     i0 = tri_vindex.x;
     i1 = tri_vindex.y;
     i2 = tri_vindex.z;
+#endif
   }
 
   float3 n[3];
@@ -315,10 +349,17 @@ ccl_device T triangle_attribute(KernelGlobals kg,
     int i0, i1, i2;
 
     if (desc.element & ATTR_ELEMENT_VERTEX) {
+#ifdef __KERNEL_CUDA__
+      const ccl_global packed_uint3 *vi = &kernel_data_fetch(tri_vindex, sd->prim);
+      i0 = __ldg(&vi->x);
+      i1 = __ldg(&vi->y);
+      i2 = __ldg(&vi->z);
+#else
       const uint3 tri_vindex = kernel_data_fetch(tri_vindex, sd->prim);
       i0 = tri_vindex.x;
       i1 = tri_vindex.y;
       i2 = tri_vindex.z;
+#endif
     }
     else {
       /* Corner attributes. */

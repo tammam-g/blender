@@ -50,8 +50,25 @@ ccl_device bool light_sample_shader_eval_nee_constant(KernelGlobals kg,
   return is_constant;
 }
 
+#ifndef CUDA_SPEC_HAS_NON_CONSTANT_SUN_LIGHTS
+#  ifdef __KERNEL_SPEC_HAS_NON_CONSTANT_SUN_LIGHTS__
+#    define CUDA_SPEC_HAS_NON_CONSTANT_SUN_LIGHTS ((__KERNEL_SPEC_HAS_NON_CONSTANT_SUN_LIGHTS__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_NON_CONSTANT_SUN_LIGHTS (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_HAS_NON_CONSTANT_STD_LIGHTS
+#  ifdef __KERNEL_SPEC_HAS_NON_CONSTANT_STD_LIGHTS__
+#    define CUDA_SPEC_HAS_NON_CONSTANT_STD_LIGHTS ((__KERNEL_SPEC_HAS_NON_CONSTANT_STD_LIGHTS__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_NON_CONSTANT_STD_LIGHTS (true)
+#  endif
+#endif
+
 /* Evaluate shader on light. Not supported for background and triangle lights, that happens
  * in shade_surface and shader_background. */
+template<bool sun_only = false>
 ccl_device_noinline_cpu ShaderEvalResult
 light_sample_shader_eval_forward(KernelGlobals kg,
                                  IntegratorState state,
@@ -68,6 +85,9 @@ light_sample_shader_eval_forward(KernelGlobals kg,
   Spectrum eval = zero_spectrum();
 
   if (!surface_shader_constant_emission(kg, klight->shader_id, &eval)) {
+    if constexpr (sun_only ? CUDA_SPEC_HAS_NON_CONSTANT_SUN_LIGHTS :
+                             CUDA_SPEC_HAS_NON_CONSTANT_STD_LIGHTS)
+    {
     /* Setup shader data and call surface_shader_eval once, better
      * for GPU coherence and compile times. */
     PROFILING_INIT_FOR_SHADER(kg, PROFILING_SHADE_LIGHT_SETUP);
@@ -102,12 +122,22 @@ light_sample_shader_eval_forward(KernelGlobals kg,
      * weak but we'd have to do multiple evaluations otherwise. */
     surface_shader_eval<KERNEL_FEATURE_NODE_MASK_SURFACE_LIGHT>(
         kg, state, emission_sd, nullptr, PATH_RAY_VISIBILITY_NONE, PATH_RAY_EMISSION);
+#if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
     if (emission_sd->runtime_flag & SR_CACHE_MISS) {
       return SHADER_EVAL_CACHE_MISS;
     }
+#endif
 
     /* Evaluate closures. */
     eval = surface_shader_emission(emission_sd);
+    }
+    else {
+      (void)state;
+      (void)ray_P;
+      (void)ray_D;
+      (void)t;
+      (void)time;
+    }
   }
 
   {

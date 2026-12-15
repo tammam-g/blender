@@ -32,6 +32,22 @@ CCL_NAMESPACE_BEGIN
 #  endif
 #endif
 
+#ifndef CUDA_SPEC_HAS_MESH_LIGHTS
+#  ifdef __KERNEL_SPEC_HAS_MESH_LIGHTS__
+#    define CUDA_SPEC_HAS_MESH_LIGHTS ((__KERNEL_SPEC_HAS_MESH_LIGHTS__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_MESH_LIGHTS (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_LIGHT_TYPE_MASK
+#  ifdef __KERNEL_SPEC_LIGHT_TYPE_MASK__
+#    define CUDA_SPEC_LIGHT_TYPE_MASK (__KERNEL_SPEC_LIGHT_TYPE_MASK__)
+#  else
+#    define CUDA_SPEC_LIGHT_TYPE_MASK (~0u)
+#  endif
+#endif
+
 ccl_device_inline ShaderEvalResult integrate_light_forward(
     KernelGlobals kg, IntegratorState state, ccl_global float *ccl_restrict render_buffer)
 {
@@ -73,11 +89,15 @@ ccl_device_inline ShaderEvalResult integrate_light_forward(
 
   /* Evaluate light shader. */
   Spectrum shader_eval;
-  const ShaderEvalResult eval_result = light_sample_shader_eval_forward(
+  const ShaderEvalResult eval_result = light_sample_shader_eval_forward<false>(
       kg, state, isect.prim, ray_P, ray_D, isect.t, ray_time, shader_eval);
+#if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
   if (eval_result == SHADER_EVAL_CACHE_MISS) {
     return SHADER_EVAL_CACHE_MISS;
   }
+#else
+  (void)eval_result;
+#endif
   const float3 eval = shader_eval * light_eval.eval_fac;
   if (is_zero(eval)) {
     return SHADER_EVAL_EMPTY;
@@ -163,14 +183,21 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
     isect.type = kernel_data_fetch(objects, isect.object).primitive_type;
     isect.t = ray.tmax;
 
-    if (isect.type & PRIMITIVE_TRIANGLE) {
-      /* Triangles. */
-      const float2 uv = triangle_light_uv(kg, isect.object, isect.prim, ray.time, ray.P, ray.D);
-      isect.u = uv.x;
-      isect.v = uv.y;
+    if constexpr (CUDA_SPEC_HAS_MESH_LIGHTS) {
+      if (isect.type & PRIMITIVE_TRIANGLE) {
+        /* Triangles. */
+        const float2 uv = triangle_light_uv(kg, isect.object, isect.prim, ray.time, ray.P, ray.D);
+        isect.u = uv.x;
+        isect.v = uv.y;
+      }
+      else {
+        /* No NEE sampling for curves, points, etc. */
+        kernel_assert(isect.type == PRIMITIVE_LAMP);
+        isect.u = 0.0f;
+        isect.v = 0.0f;
+      }
     }
     else {
-      /* No NEE sampling for curves, points, etc. */
       kernel_assert(isect.type == PRIMITIVE_LAMP);
       isect.u = 0.0f;
       isect.v = 0.0f;
@@ -188,12 +215,17 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
   ccl_private ShaderData *emission_sd = AS_SHADER_DATA(&emission_sd_storage);
 
   PROFILING_INIT_FOR_SHADER(kg, PROFILING_SHADE_LIGHT_SETUP);
-  if (isect.type == PRIMITIVE_LAMP) {
+  const bool may_have_mesh_light = CUDA_SPEC_HAS_MESH_LIGHTS ||
+                                   ((kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_LINKING) !=
+                                    0);
+  if (!may_have_mesh_light || isect.type == PRIMITIVE_LAMP) {
     /* Lights. */
     const ccl_global KernelLight *klight = &kernel_data_fetch(lights, isect.prim);
     const LightType light_type = LightType(klight->type);
 
-    if (light_type == LIGHT_BACKGROUND) {
+    constexpr bool has_non_bg_lights =
+        ((CUDA_SPEC_LIGHT_TYPE_MASK & ~(1u << LIGHT_BACKGROUND)) != 0u);
+    if (!has_non_bg_lights || light_type == LIGHT_BACKGROUND) {
       /* Background light. */
 #ifdef __RAY_DIFFERENTIALS__
       const float ray_dD = CUDA_SPEC_NEED_RAY_DIFF ? background_light_clamp_dD(kg, ray.dD) :
@@ -205,6 +237,7 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
       is_background = true;
     }
     else {
+      if constexpr (has_non_bg_lights) {
       /* Other light types.
        * Compute Ng and UV on demand so we don't have to store it in integrator state. */
       const float3 P = (ray.tmax == FLT_MAX) ? -ray.D : ray.P + ray.tmax * ray.D;
@@ -226,10 +259,13 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
                                ray.time,
                                false,
                                true);
+      }
     }
   }
   else {
-    shader_setup_from_ray(kg, emission_sd, &ray, &isect);
+    if (may_have_mesh_light) {
+      shader_setup_from_ray(kg, emission_sd, &ray, &isect);
+    }
   }
 
   /* Evaluate shader. */
@@ -249,9 +285,11 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
   }
 #endif
 
+#if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
   if (emission_sd->runtime_flag & SR_CACHE_MISS) {
     return SHADER_EVAL_CACHE_MISS;
   }
+#endif
 
   /* Evaluate emission closures. */
   eval = (is_background) ? surface_shader_background(emission_sd) :

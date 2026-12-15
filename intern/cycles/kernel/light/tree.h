@@ -63,6 +63,133 @@ CCL_NAMESPACE_BEGIN
 #  define CUDA_SPEC_HAS_LIGHT_TREE_DISTANT (true)
 #endif
 
+struct LightTreeNodeMeta {
+  LightTreeNodeType type;
+  int num_emitters;
+  int child0; /* leaf.first_emitter / inner.left_child / instance.reference */
+  int child1; /* inner.right_child */
+};
+
+ccl_device_forceinline LightTreeNodeMeta
+light_tree_load_node_meta(const ccl_global KernelLightTreeNode *knode)
+{
+  LightTreeNodeMeta meta;
+#ifdef __KERNEL_CUDA__
+#  ifndef __CUDACC_RTC__
+  static_assert(sizeof(KernelLightTreeNode) == 80, "Expected 80-byte KernelLightTreeNode");
+  static_assert(offsetof(KernelLightTreeNode, bbox) == 0, "Unexpected bbox offset");
+  static_assert(offsetof(KernelLightTreeNode, bcone) == 24, "Unexpected bcone offset");
+  static_assert(offsetof(KernelLightTreeNode, energy) == 44, "Unexpected energy offset");
+  static_assert(offsetof(KernelLightTreeNode, type) == 48, "Unexpected type offset");
+  static_assert(offsetof(KernelLightTreeNode, num_emitters) == 52, "Unexpected num_emitters offset");
+  static_assert(offsetof(KernelLightTreeNode, inner) == 56, "Unexpected inner offset");
+  static_assert(offsetof(KernelLightTreeNode, bit_trail) == 64, "Unexpected bit_trail offset");
+  static_assert(offsetof(KernelLightTreeNode, bit_skip) == 68, "Unexpected bit_skip offset");
+#  endif
+  const uint4 w3 = __ldg(reinterpret_cast<const ccl_global uint4 *>(knode) + 3);
+  meta.type = (LightTreeNodeType)(w3.x & 0xffu);
+  meta.num_emitters = (int)w3.y;
+  meta.child0 = (int)w3.z;
+  meta.child1 = (int)w3.w;
+#else
+  meta.type = knode->type;
+  meta.num_emitters = knode->num_emitters;
+  if (knode->type >= LIGHT_TREE_LEAF) {
+    meta.child0 = knode->leaf.first_emitter;
+    meta.child1 = 0;
+  }
+  else if (knode->type == LIGHT_TREE_INSTANCE) {
+    meta.child0 = knode->instance.reference;
+    meta.child1 = 0;
+  }
+  else {
+    meta.child0 = knode->inner.left_child;
+    meta.child1 = knode->inner.right_child;
+  }
+#endif
+  return meta;
+}
+
+ccl_device_forceinline bool light_tree_is_leaf_type(const LightTreeNodeType type)
+{
+  /* The distant node is also considered a leaf node. */
+  return type >= LIGHT_TREE_LEAF;
+}
+
+struct LightTreeEmitterData {
+  float theta_o;
+  float theta_e;
+  float energy;
+  int id;      /* triangle.id / light.id / mesh.object_id */
+  int payload; /* triangle.emission_sampling / mesh.node_id */
+  int object_id;
+  int bit_trail;
+};
+
+ccl_device_forceinline LightTreeEmitterData
+light_tree_load_emitter(const ccl_global KernelLightTreeEmitter *kemitter)
+{
+  LightTreeEmitterData em;
+#ifdef __KERNEL_CUDA__
+#  ifndef __CUDACC_RTC__
+  static_assert(sizeof(KernelLightTreeEmitter) == 32, "Expected 32-byte KernelLightTreeEmitter");
+  static_assert(offsetof(KernelLightTreeEmitter, theta_o) == 0, "Unexpected theta_o offset");
+  static_assert(offsetof(KernelLightTreeEmitter, theta_e) == 4, "Unexpected theta_e offset");
+  static_assert(offsetof(KernelLightTreeEmitter, energy) == 8, "Unexpected energy offset");
+  static_assert(offsetof(KernelLightTreeEmitter, light) == 12, "Unexpected light offset");
+  static_assert(offsetof(KernelLightTreeEmitter, object_id) == 20, "Unexpected object_id offset");
+  static_assert(offsetof(KernelLightTreeEmitter, bit_trail) == 28, "Unexpected bit_trail offset");
+#  endif
+  const ccl_global uint4 *p = reinterpret_cast<const ccl_global uint4 *>(kemitter);
+  const uint4 w0 = __ldg(p);
+  const uint4 w1 = __ldg(p + 1);
+  em.theta_o = __uint_as_float(w0.x);
+  em.theta_e = __uint_as_float(w0.y);
+  em.energy = __uint_as_float(w0.z);
+  em.id = (int)w0.w;
+  em.payload = (int)w1.x;
+  em.object_id = (int)w1.y;
+  em.bit_trail = (int)w1.w;
+#else
+  em.theta_o = kemitter->theta_o;
+  em.theta_e = kemitter->theta_e;
+  em.energy = kemitter->energy;
+  em.object_id = kemitter->object_id;
+  em.bit_trail = kemitter->bit_trail;
+  if (kemitter->light.id < 0) {
+    em.id = kemitter->light.id;
+    em.payload = 0;
+  }
+  else if (kemitter->object_id == OBJECT_NONE) {
+    em.id = kemitter->mesh.object_id;
+    em.payload = kemitter->mesh.node_id;
+  }
+  else {
+    em.id = kemitter->triangle.id;
+    em.payload = (int)kemitter->triangle.emission_sampling;
+  }
+#endif
+  return em;
+}
+
+ccl_device_forceinline void light_tree_load_light_type_co(const ccl_global KernelLight *klight,
+                                                          ccl_private int &type,
+                                                          ccl_private float3 &co)
+{
+#ifdef __KERNEL_CUDA__
+#  ifndef __CUDACC_RTC__
+  static_assert(offsetof(KernelLight, type) == 0 && offsetof(KernelLight, co) == 4,
+                "Expected KernelLight type+co in first 16 bytes");
+#  endif
+  const uint4 w0 = __ldg(reinterpret_cast<const ccl_global uint4 *>(klight));
+  type = (int)w0.x;
+  co = make_float3(__uint_as_float(w0.y), __uint_as_float(w0.z), __uint_as_float(w0.w));
+#else
+  type = klight->type;
+  co = klight->co;
+#endif
+}
+
 /* Cosine of the angle subtended by the smallest enclosing sphere of the node bounding box. */
 ccl_device float light_tree_cos_bound_subtended_angle(const KernelBoundingBox bbox,
                                                       const float3 centroid,
@@ -281,21 +408,32 @@ ccl_device void light_tree_importance(const float3 N_or_D,
 
 template<bool in_volume_segment>
 ccl_device bool compute_emitter_centroid_and_dir(KernelGlobals kg,
-                                                 const ccl_global KernelLightTreeEmitter *kemitter,
+                                                 const LightTreeEmitterData &em,
                                                  const float3 P,
                                                  ccl_private float3 &centroid,
                                                  ccl_private packed_float3 &dir,
-                                                 ccl_private float3 tri_vertices[3])
+                                                 ccl_private float3 tri_vertices[3],
+                                                 ccl_private int &light_type)
 {
-  if (is_light(kemitter)) {
+  if (em.id < 0) {
     if constexpr (CUDA_SPEC_HAS_STD_LIGHTS) {
-      const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ~(kemitter->light.id));
-      centroid = klight->co;
+      const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ~(em.id));
+      light_tree_load_light_type_co(klight, light_type, centroid);
 
-      switch (klight->type) {
+      switch (light_type) {
         case LIGHT_SPOT:
           if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SPOT)) {
+#ifdef __KERNEL_CUDA__
+#  ifndef __CUDACC_RTC__
+            static_assert(offsetof(KernelLight, spot) == 48 &&
+                              offsetof(KernelSpotLight, dir) == 0,
+                          "Expected KernelSpotLight::dir at offset 48");
+#  endif
+            const uint4 sd = __ldg(reinterpret_cast<const ccl_global uint4 *>(klight) + 3);
+            dir = make_float3(__uint_as_float(sd.x), __uint_as_float(sd.y), __uint_as_float(sd.z));
+#else
             dir = klight->spot.dir;
+#endif
             break;
           }
           return false;
@@ -308,7 +446,17 @@ ccl_device bool compute_emitter_centroid_and_dir(KernelGlobals kg,
           return false;
         case LIGHT_AREA:
           if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_AREA)) {
+#ifdef __KERNEL_CUDA__
+#  ifndef __CUDACC_RTC__
+            static_assert(offsetof(KernelLight, area) == 48 &&
+                              offsetof(KernelAreaLight, dir) == 32,
+                          "Expected KernelAreaLight::dir at offset 80");
+#  endif
+            const uint4 ad = __ldg(reinterpret_cast<const ccl_global uint4 *>(klight) + 5);
+            dir = make_float3(__uint_as_float(ad.x), __uint_as_float(ad.y), __uint_as_float(ad.z));
+#else
             dir = klight->area.dir;
+#endif
             break;
           }
           return false;
@@ -336,13 +484,13 @@ ccl_device bool compute_emitter_centroid_and_dir(KernelGlobals kg,
   }
   else {
     if constexpr (CUDA_SPEC_HAS_MESH_LIGHTS) {
-      kernel_assert(is_triangle(kemitter));
-      const int object = kemitter->object_id;
-      triangle_vertices(kg, object, kemitter->triangle.id, tri_vertices);
+      kernel_assert(em.object_id != OBJECT_NONE);
+      const int object = em.object_id;
+      triangle_vertices(kg, object, em.id, tri_vertices);
       centroid = (tri_vertices[0] + tri_vertices[1] + tri_vertices[2]) * (1.0f / 3.0f);
 
-      const bool is_front_only = (kemitter->triangle.emission_sampling == EMISSION_SAMPLING_FRONT);
-      const bool is_back_only = (kemitter->triangle.emission_sampling == EMISSION_SAMPLING_BACK);
+      const bool is_front_only = (em.payload == (int)EMISSION_SAMPLING_FRONT);
+      const bool is_back_only = (em.payload == (int)EMISSION_SAMPLING_BACK);
       if (is_front_only || is_back_only) {
         dir = safe_normalize(cross(tri_vertices[1] - tri_vertices[0],
                                    tri_vertices[2] - tri_vertices[0]));
@@ -377,17 +525,31 @@ ccl_device void light_tree_node_importance(const float3 P,
                                            const float t,
                                            const bool has_transmission,
                                            const ccl_global KernelLightTreeNode *knode,
+                                           const LightTreeNodeType node_type,
                                            ccl_private float &max_importance,
                                            ccl_private float &min_importance)
 {
-  const KernelBoundingCone bcone = knode->bcone;
-  const KernelBoundingBox bbox = knode->bbox;
-
+  KernelBoundingCone bcone;
+  float energy;
   float3 point_to_centroid;
   float cos_theta_u;
   float distance;
   float theta_d;
-  if (CUDA_SPEC_HAS_LIGHT_TREE_DISTANT && knode->type == LIGHT_TREE_DISTANT) {
+#ifdef __KERNEL_CUDA__
+  const ccl_global uint4 *p = reinterpret_cast<const ccl_global uint4 *>(knode);
+#endif
+  if (CUDA_SPEC_HAS_LIGHT_TREE_DISTANT && node_type == LIGHT_TREE_DISTANT) {
+#ifdef __KERNEL_CUDA__
+    const uint4 w1 = __ldg(p + 1);
+    const uint4 w2 = __ldg(p + 2);
+    bcone.axis = make_float3(__uint_as_float(w1.z), __uint_as_float(w1.w), __uint_as_float(w2.x));
+    bcone.theta_o = __uint_as_float(w2.y);
+    bcone.theta_e = __uint_as_float(w2.z);
+    energy = __uint_as_float(w2.w);
+#else
+    bcone = knode->bcone;
+    energy = knode->energy;
+#endif
     point_to_centroid = -bcone.axis;
     cos_theta_u = fast_cosf(bcone.theta_o + bcone.theta_e);
     distance = 1.0f;
@@ -404,9 +566,29 @@ ccl_device void light_tree_node_importance(const float3 P,
     }
   }
   else {
+    KernelBoundingBox bbox;
+#ifdef __KERNEL_CUDA__
+    const uint4 w0 = __ldg(p);
+    const uint4 w1 = __ldg(p + 1);
+    bbox.min = make_float3(__uint_as_float(w0.x), __uint_as_float(w0.y), __uint_as_float(w0.z));
+    bbox.max = make_float3(__uint_as_float(w0.w), __uint_as_float(w1.x), __uint_as_float(w1.y));
+#else
+    bbox = knode->bbox;
+#endif
     const float3 centroid = 0.5f * (bbox.min + bbox.max);
 
     if (in_volume_segment) {
+#ifdef __KERNEL_CUDA__
+      const uint4 w2 = __ldg(p + 2);
+      bcone.axis = make_float3(
+          __uint_as_float(w1.z), __uint_as_float(w1.w), __uint_as_float(w2.x));
+      bcone.theta_o = __uint_as_float(w2.y);
+      bcone.theta_e = __uint_as_float(w2.z);
+      energy = __uint_as_float(w2.w);
+#else
+      bcone = knode->bcone;
+      energy = knode->energy;
+#endif
       const float3 D = N_or_D;
       const float closest_t = dot(centroid - P, D);
       const float3 closest_point = P + D * clamp(closest_t, 0.0f, t);
@@ -443,6 +625,18 @@ ccl_device void light_tree_node_importance(const float3 P,
         return;
       }
 
+#ifdef __KERNEL_CUDA__
+      const uint4 w2 = __ldg(p + 2);
+      bcone.axis = make_float3(
+          __uint_as_float(w1.z), __uint_as_float(w1.w), __uint_as_float(w2.x));
+      bcone.theta_o = __uint_as_float(w2.y);
+      bcone.theta_e = __uint_as_float(w2.z);
+      energy = __uint_as_float(w2.w);
+#else
+      bcone = knode->bcone;
+      energy = knode->energy;
+#endif
+
       const float distance_sq = len_squared(delta);
       const float radius_sq = len_squared(bbox_extent);
       const float inv_dist = (distance_sq > 0.0f) ? inversesqrtf(distance_sq) : 0.0f;
@@ -467,7 +661,7 @@ ccl_device void light_tree_node_importance(const float3 P,
                                            bcone,
                                            distance,
                                            distance,
-                                           knode->energy,
+                                           energy,
                                            theta_d,
                                            max_importance,
                                            min_importance);
@@ -488,21 +682,29 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
 
   const ccl_global KernelLightTreeEmitter *kemitter = &kernel_data_fetch(light_tree_emitters,
                                                                          emitter_index);
+  const LightTreeEmitterData em = light_tree_load_emitter(kemitter);
 
   if constexpr (CUDA_SPEC_HAS_LIGHT_TREE_MESH) {
-    if (is_mesh(kemitter)) {
+    if (em.id >= 0 && em.object_id == OBJECT_NONE) {
       const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes,
-                                                                       kemitter->mesh.node_id);
-
+                                                                       em.payload);
+      LightTreeNodeType node_type = LIGHT_TREE_INNER;
+      if constexpr (CUDA_SPEC_HAS_LIGHT_TREE_DISTANT) {
+#ifdef __KERNEL_CUDA__
+        node_type = (LightTreeNodeType)__ldg(reinterpret_cast<const ccl_global uint8_t *>(&knode->type));
+#else
+        node_type = knode->type;
+#endif
+      }
       light_tree_node_importance<in_volume_segment>(
-          P, N_or_D, t, has_transmission, knode, max_importance, min_importance);
+          P, N_or_D, t, has_transmission, knode, node_type, max_importance, min_importance);
       return;
     }
   }
 
   KernelBoundingCone bcone;
-  bcone.theta_o = kemitter->theta_o;
-  bcone.theta_e = kemitter->theta_e;
+  bcone.theta_o = em.theta_o;
+  bcone.theta_e = em.theta_e;
   float cos_theta_u;
   float theta_d = 1.0f;
   float2 distance; /* distance.x = max_distance, distance.y = min_distance */
@@ -511,8 +713,9 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
   float3 P_c = P;
 
   float3 tri_vertices[3];
+  int light_type = 0;
   if (!compute_emitter_centroid_and_dir<in_volume_segment>(
-          kg, kemitter, P, centroid, bcone.axis, tri_vertices))
+          kg, em, P, centroid, bcone.axis, tri_vertices, light_type))
   {
     return;
   }
@@ -533,11 +736,18 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
 
   /* Early out if the emitter is guaranteed to be invisible. */
   bool is_visible;
-  float energy = kemitter->energy;
-  if (is_triangle(kemitter)) {
+  float energy = em.energy;
+  if (em.id >= 0 && em.object_id != OBJECT_NONE) {
     if constexpr (CUDA_SPEC_HAS_MESH_LIGHTS) {
-      is_visible = triangle_light_tree_parameters<in_volume_segment>(
-          tri_vertices, centroid, P_c, N_or_D, bcone, cos_theta_u, distance, point_to_centroid);
+      is_visible = triangle_light_tree_parameters<in_volume_segment>(tri_vertices,
+                                                                     centroid,
+                                                                     P_c,
+                                                                     N_or_D,
+                                                                     bcone,
+                                                                     has_transmission,
+                                                                     cos_theta_u,
+                                                                     distance,
+                                                                     point_to_centroid);
     }
     else {
       return;
@@ -545,9 +755,9 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
   }
   else {
     if constexpr (CUDA_SPEC_HAS_STD_LIGHTS) {
-      kernel_assert(is_light(kemitter));
-      const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ~(kemitter->light.id));
-      switch (klight->type) {
+      kernel_assert(em.id < 0);
+      const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ~(em.id));
+      switch (light_type) {
         /* Function templates only modifies cos_theta_u when in_volume_segment = true. */
         case LIGHT_SPOT:
           if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SPOT)) {
@@ -566,8 +776,15 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
           return;
         case LIGHT_AREA:
           if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_AREA)) {
-            is_visible = area_light_tree_parameters<in_volume_segment>(
-                klight, centroid, P_c, N_or_D, bcone.axis, cos_theta_u, distance, point_to_centroid);
+            is_visible = area_light_tree_parameters<in_volume_segment>(klight,
+                                                                       centroid,
+                                                                       P_c,
+                                                                       N_or_D,
+                                                                       bcone.axis,
+                                                                       has_transmission,
+                                                                       cos_theta_u,
+                                                                       distance,
+                                                                       point_to_centroid);
             break;
           }
           return;
@@ -603,13 +820,10 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
     /* Vector that forms a minimal angle with the emitter centroid. */
     point_to_centroid = -compute_v(centroid, P, N_or_D, bcone.axis, t);
 
-    if (is_light(kemitter)) {
-      const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ~(kemitter->light.id));
-      if (klight->type == LIGHT_SUN) {
-        /* For sun light `theta_min` is 0, but due to numerical issues this is not always true.
-         * Therefore explicitly assign `-bcone.axis` to `point_to_centroid` in this case. */
-        point_to_centroid = -bcone.axis;
-      }
+    if (em.id < 0 && light_type == LIGHT_SUN) {
+      /* For sun light `theta_min` is 0, but due to numerical issues this is not always true.
+       * Therefore explicitly assign `-bcone.axis` to `point_to_centroid` in this case. */
+      point_to_centroid = -bcone.axis;
     }
   }
 
@@ -639,19 +853,14 @@ ccl_device void light_tree_child_importance(KernelGlobals kg,
   max_importance = 0.0f;
   min_importance = 0.0f;
 
-  if (knode->num_emitters == 1) {
-    light_tree_emitter_importance<in_volume_segment>(kg,
-                                                     P,
-                                                     N_or_D,
-                                                     t,
-                                                     has_transmission,
-                                                     knode->leaf.first_emitter,
-                                                     max_importance,
-                                                     min_importance);
+  const LightTreeNodeMeta meta = light_tree_load_node_meta(knode);
+  if (meta.num_emitters == 1) {
+    light_tree_emitter_importance<in_volume_segment>(
+        kg, P, N_or_D, t, has_transmission, meta.child0, max_importance, min_importance);
   }
-  else if (knode->num_emitters != 0) {
+  else if (meta.num_emitters != 0) {
     light_tree_node_importance<in_volume_segment>(
-        P, N_or_D, t, has_transmission, knode, max_importance, min_importance);
+        P, N_or_D, t, has_transmission, knode, meta.type, max_importance, min_importance);
   }
 }
 
@@ -705,26 +914,27 @@ ccl_device int light_tree_cluster_select_emitter(KernelGlobals kg,
                                                  ccl_private float3 &N_or_D,
                                                  ccl_private float &t,
                                                  const bool has_transmission,
+                                                 const int num_emitters,
+                                                 const int first_emitter,
                                                  ccl_private int *node_index,
                                                  ccl_private float *pdf_factor)
 {
   float selected_importance[2] = {0.0f, 0.0f};
   float total_importance[2] = {0.0f, 0.0f};
   int selected_index = -1;
-  const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes, *node_index);
   *node_index = -1;
 
-  kernel_assert(knode->num_emitters <= sizeof(uint) * 8);
+  kernel_assert(num_emitters <= sizeof(uint) * 8);
   /* Mark emitters with valid importance. Used for reservoir when total minimum importance = 0. */
   uint has_importance = 0;
 
   const bool sample_max = (rand > 0.5f); /* Sampling using the maximum importance. */
-  if (knode->num_emitters > 1) {
+  if (num_emitters > 1) {
     rand = rand * 2.0f - float(sample_max);
   }
 
-  for (int i = 0; i < knode->num_emitters; i++) {
-    int current_index = knode->leaf.first_emitter + i;
+  for (int i = 0; i < num_emitters; i++) {
+    int current_index = first_emitter + i;
     /* maximum importance = importance[0], minimum importance = importance[1] */
     float importance[2];
     light_tree_emitter_importance<in_volume_segment>(
@@ -756,8 +966,8 @@ ccl_device int light_tree_cluster_select_emitter(KernelGlobals kg,
     }
     else {
       selected_index = -1;
-      for (int i = 0; i < knode->num_emitters; i++) {
-        const int current_index = knode->leaf.first_emitter + i;
+      for (int i = 0; i < num_emitters; i++) {
+        const int current_index = first_emitter + i;
         sample_reservoir(current_index,
                          float(has_importance & 1),
                          selected_index,
@@ -779,17 +989,19 @@ ccl_device int light_tree_cluster_select_emitter(KernelGlobals kg,
   if constexpr (CUDA_SPEC_HAS_LIGHT_TREE_MESH) {
     const ccl_global KernelLightTreeEmitter *kemitter = &kernel_data_fetch(light_tree_emitters,
                                                                            selected_index);
+    const LightTreeEmitterData em = light_tree_load_emitter(kemitter);
 
-    if (is_mesh(kemitter)) {
+    if (em.id >= 0 && em.object_id == OBJECT_NONE) {
       /* Transform ray from world to local space. */
-      light_tree_to_local_space<in_volume_segment>(kg, kemitter->mesh.object_id, P, N_or_D, t);
+      light_tree_to_local_space<in_volume_segment>(kg, em.id, P, N_or_D, t);
 
-      *node_index = kemitter->mesh.node_id;
+      *node_index = em.payload;
       const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes,
                                                                        *node_index);
-      if (knode->type == LIGHT_TREE_INSTANCE) {
+      const LightTreeNodeMeta meta = light_tree_load_node_meta(knode);
+      if (meta.type == LIGHT_TREE_INSTANCE) {
         /* Switch to the node with the subtree. */
-        *node_index = knode->instance.reference;
+        *node_index = meta.child0;
       }
     }
   }
@@ -876,11 +1088,21 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
   /* Traverse the light tree until a leaf node is reached. */
   while (true) {
     const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes, node_index);
+    const LightTreeNodeMeta meta = light_tree_load_node_meta(knode);
 
-    if (is_leaf(knode)) {
+    if (light_tree_is_leaf_type(meta.type)) {
       /* At a leaf node, we pick an emitter. */
       selected_emitter = light_tree_cluster_select_emitter<in_volume_segment>(
-          kg, rand_selection, local_P, N_or_D, t, has_transmission, &node_index, &pdf_selection);
+          kg,
+          rand_selection,
+          local_P,
+          N_or_D,
+          t,
+          has_transmission,
+          meta.num_emitters,
+          meta.child0,
+          &node_index,
+          &pdf_selection);
 
       if (selected_emitter < 0) {
         return false;
@@ -891,13 +1113,17 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
       }
 
       /* Continue with the picked mesh light. */
+#ifdef __KERNEL_CUDA__
+      ls->object = __ldg(&kernel_data_fetch(light_tree_emitters, selected_emitter).mesh.object_id);
+#else
       ls->object = kernel_data_fetch(light_tree_emitters, selected_emitter).mesh.object_id;
+#endif
       continue;
     }
 
     /* Inner node. */
-    const int left_index = knode->inner.left_child;
-    const int right_index = knode->inner.right_child;
+    const int left_index = meta.child0;
+    const int right_index = meta.child1;
 
     float left_prob;
     if (!get_left_probability<in_volume_segment>(
@@ -935,28 +1161,39 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
 
   const ccl_global KernelLightTreeEmitter *kemitter = &kernel_data_fetch(light_tree_emitters,
                                                                          index_emitter);
+  const LightTreeEmitterData target_em = light_tree_load_emitter(kemitter);
   int subtree_root_index;
   uint bit_trail;
   uint target_emitter;
 
-  if (is_triangle(kemitter)) {
+  if (target_em.id >= 0 && target_em.object_id != OBJECT_NONE) {
     /* If the target is an emissive triangle, first traverse the top level tree to find the mesh
      * light emitter, then traverse the subtree. */
+#ifdef __KERNEL_CUDA__
+    target_emitter = __ldg(&kernel_data_fetch(light_to_tree, object_emitter));
+#else
     target_emitter = kernel_data_fetch(light_to_tree, object_emitter);
+#endif
     const ccl_global KernelLightTreeEmitter *kmesh = &kernel_data_fetch(light_tree_emitters,
                                                                         target_emitter);
-    subtree_root_index = kmesh->mesh.node_id;
+    const LightTreeEmitterData mesh_em = light_tree_load_emitter(kmesh);
+    subtree_root_index = mesh_em.payload;
     const ccl_global KernelLightTreeNode *kroot = &kernel_data_fetch(light_tree_nodes,
                                                                      subtree_root_index);
+    const LightTreeNodeMeta root_meta = light_tree_load_node_meta(kroot);
+#ifdef __KERNEL_CUDA__
+    bit_trail = __ldg(&kroot->bit_trail);
+#else
     bit_trail = kroot->bit_trail;
+#endif
 
-    if (kroot->type == LIGHT_TREE_INSTANCE) {
-      subtree_root_index = kroot->instance.reference;
+    if (root_meta.type == LIGHT_TREE_INSTANCE) {
+      subtree_root_index = root_meta.child0;
     }
   }
   else {
     subtree_root_index = -1;
-    bit_trail = kemitter->bit_trail;
+    bit_trail = (uint)target_em.bit_trail;
     target_emitter = index_emitter;
   }
 
@@ -966,16 +1203,19 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
   /* Traverse the light tree until we reach the target leaf node. */
   while (true) {
     const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes, node_index);
+    const LightTreeNodeMeta meta = light_tree_load_node_meta(knode);
 
-    if (is_leaf(knode)) {
+    if (light_tree_is_leaf_type(meta.type)) {
       /* Iterate through leaf node to find the probability of sampling the target emitter. */
       float target_max_importance = 0.0f;
       float target_min_importance = 0.0f;
       float total_max_importance = 0.0f;
       float total_min_importance = 0.0f;
       int num_has_importance = 0;
-      for (int i = 0; i < knode->num_emitters; i++) {
-        const int emitter = knode->leaf.first_emitter + i;
+      const int num_emitters = meta.num_emitters;
+      const int first_emitter = meta.child0;
+      for (int i = 0; i < num_emitters; i++) {
+        const int emitter = first_emitter + i;
         float max_importance;
         float min_importance;
         light_tree_emitter_importance<in_volume_segment>(
@@ -1006,15 +1246,15 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
         node_index = subtree_root_index;
         subtree_root_index = -1;
         target_emitter = index_emitter;
-        bit_trail = kemitter->bit_trail;
+        bit_trail = (uint)target_em.bit_trail;
         continue;
       }
       return pdf;
     }
 
     /* Inner node. */
-    const int left_index = knode->inner.left_child;
-    const int right_index = knode->inner.right_child;
+    const int left_index = meta.child0;
+    const int right_index = meta.child1;
 
     float left_prob;
     if (!get_left_probability<in_volume_segment>(
@@ -1023,7 +1263,11 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
       return 0.0f;
     }
 
-    bit_trail >>= kernel_data_fetch(light_tree_nodes, node_index).bit_skip;
+#ifdef __KERNEL_CUDA__
+    bit_trail >>= __ldg(&knode->bit_skip);
+#else
+    bit_trail >>= knode->bit_skip;
+#endif
     const bool go_left = (bit_trail & 1) == 0;
     bit_trail >>= 1;
 

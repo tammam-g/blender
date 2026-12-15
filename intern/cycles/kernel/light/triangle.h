@@ -303,6 +303,7 @@ ccl_device_forceinline bool triangle_light_tree_parameters(
     const float3 P,
     const float3 N,
     const KernelBoundingCone bcone,
+    const bool has_transmission,
     ccl_private float &cos_theta_u,
     ccl_private float2 &distance,
     ccl_private float3 &point_to_centroid)
@@ -311,6 +312,12 @@ ccl_device_forceinline bool triangle_light_tree_parameters(
    * overhead to compute the accurate minimal distance? */
   float min_distance;
   point_to_centroid = safe_normalize_len(centroid - P, &min_distance);
+
+  const bool front_facing = bcone.theta_o != 0.0f || dot(bcone.axis, point_to_centroid) < 0;
+  if (!has_transmission && !front_facing) {
+    return false;
+  }
+
   distance = make_float2(min_distance, min_distance);
 
   cos_theta_u = FLT_MAX;
@@ -326,8 +333,6 @@ ccl_device_forceinline bool triangle_light_tree_parameters(
       distance.x = fmaxf(distance.x, distance_point_to_corner);
     }
   }
-
-  const bool front_facing = bcone.theta_o != 0.0f || dot(bcone.axis, point_to_centroid) < 0;
 
   return front_facing && shape_above_surface;
 }

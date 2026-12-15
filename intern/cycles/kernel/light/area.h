@@ -516,6 +516,7 @@ ccl_device_forceinline bool area_light_tree_parameters(const ccl_global KernelLi
                                                        const float3 P,
                                                        const float3 N,
                                                        const float3 bcone_axis,
+                                                       const bool has_transmission,
                                                        ccl_private float &cos_theta_u,
                                                        ccl_private float2 &distance,
                                                        ccl_private float3 &point_to_centroid)
@@ -523,13 +524,44 @@ ccl_device_forceinline bool area_light_tree_parameters(const ccl_global KernelLi
   /* TODO: a cheap substitute for minimal distance between point and primitive. Does it worth the
    * overhead to compute the accurate minimal distance? */
   float min_distance;
-  point_to_centroid = safe_normalize_len(centroid - P, &min_distance);
-  distance = make_float2(min_distance, min_distance);
+  const float3 delta = centroid - P;
+  point_to_centroid = safe_normalize_len(delta, &min_distance);
 
-  cos_theta_u = FLT_MAX;
+  const bool front_facing = dot(bcone_axis, point_to_centroid) < 0;
+  if (!has_transmission && !front_facing) {
+    return false;
+  }
 
+#ifdef __KERNEL_CUDA__
+#  ifndef __CUDACC_RTC__
+  static_assert(offsetof(KernelLight, area) == 48 &&
+                    offsetof(KernelAreaLight, axis_u) == 0 &&
+                    offsetof(KernelAreaLight, len_u) == 12 &&
+                    offsetof(KernelAreaLight, axis_v) == 16 &&
+                    offsetof(KernelAreaLight, len_v) == 28,
+                "Expected KernelAreaLight axis_u/len_u and axis_v/len_v 16-byte aligned");
+#  endif
+  const ccl_global float4 *ap = reinterpret_cast<const ccl_global float4 *>(klight);
+  const float4 au = __ldg(ap + 3);
+  const float4 av = __ldg(ap + 4);
+  const float3 extentu = make_float3(au.x, au.y, au.z) * au.w;
+  const float3 extentv = make_float3(av.x, av.y, av.z) * av.w;
+#else
   const float3 extentu = klight->area.axis_u * klight->area.len_u;
   const float3 extentv = klight->area.axis_v * klight->area.len_v;
+#endif
+
+  const bool shape_above_surface = dot(N, delta) + fabsf(dot(N, extentu)) +
+                                       fabsf(dot(N, extentv)) >
+                                   0;
+  const bool visible = front_facing && shape_above_surface;
+  if (!has_transmission && !visible) {
+    return false;
+  }
+
+  distance = make_float2(min_distance, min_distance);
+  cos_theta_u = FLT_MAX;
+
   for (int i = 0; i < 4; i++) {
     const float3 corner = ((i & 1) - 0.5f) * extentu + 0.5f * ((i & 2) - 1) * extentv + centroid;
     float distance_point_to_corner;
@@ -540,12 +572,7 @@ ccl_device_forceinline bool area_light_tree_parameters(const ccl_global KernelLi
     }
   }
 
-  const bool front_facing = dot(bcone_axis, point_to_centroid) < 0;
-  const bool shape_above_surface = dot(N, centroid - P) + fabsf(dot(N, extentu)) +
-                                       fabsf(dot(N, extentv)) >
-                                   0;
-
-  return front_facing && shape_above_surface;
+  return visible;
 }
 
 CCL_NAMESPACE_END

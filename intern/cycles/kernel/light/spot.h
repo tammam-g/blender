@@ -281,9 +281,15 @@ ccl_device_forceinline bool spot_light_tree_parameters(const ccl_global KernelLi
   point_to_centroid = safe_normalize_len(centroid - P, &min_distance);
   distance = min_distance * one_float2();
 
+#ifdef __KERNEL_CUDA__
+  const float radius = __ldg(&klight->spot.radius);
+
+  if (__ldg(&klight->spot.is_sphere)) {
+#else
   const float radius = klight->spot.radius;
 
   if (klight->spot.is_sphere) {
+#endif
     cos_theta_u = (min_distance > radius) ? cos_from_sin(radius / min_distance) : -1.0f;
 
     if (in_volume_segment) {
@@ -312,8 +318,12 @@ ccl_device_forceinline bool spot_light_tree_parameters(const ccl_global KernelLi
         fmaxf(0.0f, fast_acosf(dot(bcone.axis, -point_to_centroid)) - fast_acosf(cos_theta_u)));
     /* Use `cos(bcone.theta_e)` instead of `klight->spot.cos_half_spot_angle` to account for
      * non-uniform scaling. */
-    energy *= smoothstepf((cos_min_outgoing_angle - cosf(bcone.theta_e)) *
-                          klight->spot.spot_smooth);
+#ifdef __KERNEL_CUDA__
+    const float spot_smooth = __ldg(&klight->spot.spot_smooth);
+#else
+    const float spot_smooth = klight->spot.spot_smooth;
+#endif
+    energy *= smoothstepf((cos_min_outgoing_angle - cosf(bcone.theta_e)) * spot_smooth);
   }
 
   return true;
