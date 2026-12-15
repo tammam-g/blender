@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include <algorithm>
+#include <climits>
+#include <cstring>
+#include <type_traits>
 
 #include "bvh/build.h"
 #include "bvh/bvh.h"
@@ -934,11 +937,11 @@ void Mesh::update_tangents(Scene *scene, bool undisplaced)
 
 void Mesh::pack_shaders(Scene *scene, uint *tri_shader)
 {
-  uint shader_id = 0;
-  uint last_shader = -1;
-  bool last_smooth = false;
-
   const size_t triangles_size = num_triangles();
+  if (triangles_size == 0) {
+    return;
+  }
+
   const int *shader_ptr = shader.data();
 
   /* Corner normals override the smooth flag, as the flatness is already
@@ -946,6 +949,38 @@ void Mesh::pack_shaders(Scene *scene, uint *tri_shader)
   const bool use_corner_normals = attributes.find(ATTR_STD_CORNER_NORMAL) != nullptr;
   const bool *smooth_ptr = (use_corner_normals) ? nullptr : smooth.data();
   const bool smooth_constant = (use_corner_normals) ? true : false;
+
+  if (triangles_size >= 65536) {
+    const size_t num_used = used_shaders.size();
+    vector<uint> shader_ids_flat(num_used);
+    vector<uint> shader_ids_smooth(num_used);
+    for (size_t s = 0; s < num_used; s++) {
+      Shader *sh = static_cast<Shader *>(used_shaders[s]);
+      shader_ids_flat[s] = scene->shader_manager->get_shader_id(sh, false);
+      shader_ids_smooth[s] = scene->shader_manager->get_shader_id(sh, true);
+    }
+    const uint default_flat = scene->shader_manager->get_shader_id(scene->default_surface, false);
+    const uint default_smooth = scene->shader_manager->get_shader_id(scene->default_surface, true);
+
+    parallel_for(blocked_range<size_t>(0, triangles_size, 16384),
+                 [&](const blocked_range<size_t> &r) {
+                   for (size_t i = r.begin(); i < r.end(); i++) {
+                     const uint s = shader_ptr ? static_cast<uint>(shader_ptr[i]) : UINT_MAX;
+                     const bool sm = smooth_ptr ? smooth_ptr[i] : smooth_constant;
+                     if (s < num_used) {
+                       tri_shader[i] = sm ? shader_ids_smooth[s] : shader_ids_flat[s];
+                     }
+                     else {
+                       tri_shader[i] = sm ? default_smooth : default_flat;
+                     }
+                   }
+                 });
+    return;
+  }
+
+  uint shader_id = 0;
+  uint last_shader = -1;
+  bool last_smooth = false;
 
   for (size_t i = 0; i < triangles_size; i++) {
     const int new_shader = shader_ptr ? shader_ptr[i] : INT_MAX;
@@ -966,12 +1001,24 @@ void Mesh::pack_shaders(Scene *scene, uint *tri_shader)
 
 void Mesh::pack_triangles(packed_uint3 *tri_vindex)
 {
+  static_assert(sizeof(packed_uint3) == 3 * sizeof(int) &&
+                    std::is_trivially_copyable_v<packed_uint3>,
+                "packed_uint3 layout must match int[3]");
   const size_t triangles_size = num_triangles();
+  if (triangles_size == 0) {
+    return;
+  }
   const int *p_tris = triangles.data();
-  int off = 0;
-  for (size_t i = 0; i < triangles_size; i++) {
-    tri_vindex[i] = make_packed_uint3(p_tris[off + 0], p_tris[off + 1], p_tris[off + 2]);
-    off += 3;
+  if (triangles_size >= 65536) {
+    parallel_for(blocked_range<size_t>(0, triangles_size, 32768),
+                 [&](const blocked_range<size_t> &r) {
+                   memcpy(&tri_vindex[r.begin()],
+                          &p_tris[r.begin() * 3],
+                          (r.end() - r.begin()) * sizeof(packed_uint3));
+                 });
+  }
+  else {
+    memcpy(tri_vindex, p_tris, triangles_size * sizeof(packed_uint3));
   }
 }
 

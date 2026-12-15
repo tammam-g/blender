@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include <algorithm>
 #include <cstring>
 #include <type_traits>
 
@@ -24,6 +25,7 @@
 #include "util/map.h"
 #include "util/progress.h"
 #include "util/set.h"
+#include "util/tbb.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -285,10 +287,17 @@ void GeometryManager::update_svm_attributes(Device * /*unused*/,
   dscene->attributes_map.copy_to_device();
 }
 
+struct AttributeCopyChunk {
+  uint8_t *dst;
+  const uint8_t *src;
+  size_t bytes;
+};
+
 template<typename T> struct AttributeTableEntry {
   device_vector<T> &data;
   size_t offset;
   size_t size;
+  vector<AttributeCopyChunk> *copy_chunks;
 
   void reserve(const size_t attr_size)
   {
@@ -302,7 +311,19 @@ template<typename T> struct AttributeTableEntry {
     size_t start_offset = offset;
     if (modified && attr_size > 0) {
       if constexpr (std::is_same_v<T, U> && std::is_trivially_copyable_v<T>) {
-        memcpy(static_cast<void *>(&data[offset]), attr_data, attr_size * sizeof(T));
+        uint8_t *dst = reinterpret_cast<uint8_t *>(&data[offset]);
+        const uint8_t *src = reinterpret_cast<const uint8_t *>(attr_data);
+        const size_t total_bytes = attr_size * sizeof(T);
+        if (copy_chunks != nullptr) {
+          constexpr size_t kChunkBytes = 256 * 1024;
+          for (size_t pos = 0; pos < total_bytes; pos += kChunkBytes) {
+            copy_chunks->push_back(
+                {dst + pos, src + pos, std::min(kChunkBytes, total_bytes - pos)});
+          }
+        }
+        else {
+          memcpy(dst, src, total_bytes);
+        }
       }
       else {
         for (size_t k = 0; k < attr_size; k++) {
@@ -324,19 +345,22 @@ template<typename T> struct AttributeTableEntry {
 class AttributeTableBuilder {
  public:
   AttributeTableBuilder(DeviceScene *dscene)
-      : attr_float{dscene->attributes_float, 0, 0},
-        attr_float2{dscene->attributes_float2, 0, 0},
-        attr_float3{dscene->attributes_float3, 0, 0},
-        attr_float4{dscene->attributes_float4, 0, 0},
-        attr_uchar4{dscene->attributes_uchar4, 0, 0},
-        attr_normal{dscene->attributes_normal, 0, 0},
-        attr_quaternion{dscene->attributes_quaternion, 0, 0},
-        attr_spherical_harmonics_rest{dscene->attributes_spherical_harmonics_rest, 0, 0},
-        tri_verts{dscene->tri_verts, 0, 0},
-        curve_keys{dscene->curve_keys, 0, 0},
-        points{dscene->points, 0, 0}
+      : attr_float{dscene->attributes_float, 0, 0, &copy_chunks},
+        attr_float2{dscene->attributes_float2, 0, 0, &copy_chunks},
+        attr_float3{dscene->attributes_float3, 0, 0, &copy_chunks},
+        attr_float4{dscene->attributes_float4, 0, 0, &copy_chunks},
+        attr_uchar4{dscene->attributes_uchar4, 0, 0, &copy_chunks},
+        attr_normal{dscene->attributes_normal, 0, 0, &copy_chunks},
+        attr_quaternion{dscene->attributes_quaternion, 0, 0, &copy_chunks},
+        attr_spherical_harmonics_rest{
+            dscene->attributes_spherical_harmonics_rest, 0, 0, &copy_chunks},
+        tri_verts{dscene->tri_verts, 0, 0, &copy_chunks},
+        curve_keys{dscene->curve_keys, 0, 0, &copy_chunks},
+        points{dscene->points, 0, 0, &copy_chunks}
   {
   }
+
+  vector<AttributeCopyChunk> copy_chunks;
 
   AttributeTableEntry<float> attr_float;
   AttributeTableEntry<float2> attr_float2;
@@ -533,23 +557,38 @@ class AttributeTableBuilder {
     const int steps = attr_P->has_motion() ? geom->get_motion_steps() : 1;
     const size_t total_size = base_size * steps;
 
-    vector<float4> combined(total_size);
-    for (int step = 0; step < steps; step++) {
-      const packed_float3 *P = attr_P->data<packed_float3>(step);
-      const float *R = attr_R->data<float>(step);
-      const size_t dst_offset = size_t(step) * base_size;
-      for (size_t i = 0; i < base_size; i++) {
-        combined[dst_offset + i] = make_float4(P[i], R[i]);
-      }
-    }
-
     desc.element = attr_P->element;
     type = TypeFloat4;
 
     int &offset = desc.offset;
     const bool modified = attr_P->modified || attr_R->modified;
     AttributeTableEntry<float4> &table = geom->is_hair() ? curve_keys : points;
-    offset = table.add(combined.data(), total_size, modified);
+    assert(table.data.size() >= table.offset + total_size);
+    const size_t start_offset = table.offset;
+    if (modified && total_size > 0) {
+      float4 *dst_base = &table.data[start_offset];
+      for (int step = 0; step < steps; step++) {
+        const packed_float3 *P = attr_P->data<packed_float3>(step);
+        const float *R = attr_R->data<float>(step);
+        float4 *dst = dst_base + size_t(step) * base_size;
+        if (base_size >= 16384) {
+          parallel_for(blocked_range<size_t>(0, base_size, 4096),
+                       [&](const blocked_range<size_t> &r) {
+                         for (size_t i = r.begin(); i < r.end(); i++) {
+                           dst[i] = make_float4(P[i], R[i]);
+                         }
+                       });
+        }
+        else {
+          for (size_t i = 0; i < base_size; i++) {
+            dst[i] = make_float4(P[i], R[i]);
+          }
+        }
+      }
+      table.data.tag_modified();
+    }
+    table.offset += total_size;
+    offset = start_offset;
 
     /* Pointcloud uses global primitive index. */
     if (geom->is_pointcloud()) {
@@ -578,6 +617,29 @@ class AttributeTableBuilder {
     tri_verts.alloc();
     curve_keys.alloc();
     points.alloc();
+  }
+
+  void flush_copies()
+  {
+    if (copy_chunks.empty()) {
+      return;
+    }
+    size_t total_bytes = 0;
+    for (const AttributeCopyChunk &chunk : copy_chunks) {
+      total_bytes += chunk.bytes;
+    }
+    if (total_bytes >= 256 * 1024 && copy_chunks.size() > 1) {
+      parallel_for(static_cast<size_t>(0), copy_chunks.size(), [&](const size_t idx) {
+        const AttributeCopyChunk &c = copy_chunks[idx];
+        memcpy(c.dst, c.src, c.bytes);
+      });
+    }
+    else {
+      for (const AttributeCopyChunk &c : copy_chunks) {
+        memcpy(c.dst, c.src, c.bytes);
+      }
+    }
+    copy_chunks.clear();
   }
 
   void copy_to_device_if_modified()
@@ -824,6 +886,10 @@ void GeometryManager::device_update_attributes(Device *device,
       }
     }
   }
+
+  /* Execute deferred attribute copies in parallel across CPU cores to parallelize both memory
+   * bandwidth and initial page faults before device upload. */
+  builder.flush_copies();
 
   /* create attribute lookup maps */
   if (scene->shader_manager->use_osl()) {
