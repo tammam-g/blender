@@ -158,6 +158,7 @@ set(SRC_KERNEL_BVH_HEADERS
   bvh/nodes.h
   bvh/shadow_all.h
   bvh/local.h
+  bvh/cuda_bvh4_persistent.h
   bvh/traversal.h
   bvh/types.h
   bvh/util.h

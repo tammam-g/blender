@@ -31,6 +31,7 @@
 #include "kernel/integrator/intersect_dedicated_light.h"
 #include "kernel/integrator/intersect_mnee.h"
 #include "kernel/integrator/intersect_shadow.h"
+#include "kernel/bvh/cuda_bvh4_persistent.h"
 #include "kernel/integrator/intersect_subsurface.h"
 #include "kernel/integrator/intersect_volume_stack.h"
 #include "kernel/integrator/shade_background.h"
@@ -165,12 +166,17 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                              ccl_global float *render_buffer,
                              const int work_size)
 {
+#  if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && __CUDA_ARCH__ >= 700 && \
+      defined(__BVH2__)
+  cuda_bvh4_intersect_closest_persistent(path_index_array, render_buffer, work_size);
+#  else
   const int global_index = ccl_gpu_global_id_x();
 
   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
     ccl_gpu_kernel_call(integrator_intersect_closest(nullptr, state, render_buffer));
   }
+#  endif
 }
 ccl_gpu_kernel_postfix
 
@@ -184,12 +190,17 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
                              ccl_global float *render_buffer,
                              const int work_size)
 {
+#  if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && __CUDA_ARCH__ >= 700 && \
+      defined(__BVH2__)
+  cuda_bvh4_intersect_shadow_persistent(path_index_array, render_buffer, work_size);
+#  else
   const int global_index = ccl_gpu_global_id_x();
 
   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
     ccl_gpu_kernel_call(integrator_intersect_shadow(nullptr, state, render_buffer));
   }
+#  endif
 }
 ccl_gpu_kernel_postfix
 

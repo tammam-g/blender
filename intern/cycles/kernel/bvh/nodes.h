@@ -424,6 +424,132 @@ ccl_device_forceinline int bvh_next_node_dist_addr(KernelGlobals kg,
   return c0;
 }
 
+#if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && __CUDA_ARCH__ >= 700
+template<int kSmemDepth, int kBlockThreads>
+ccl_device_forceinline int bvh_next_node_dist_addr_smem(
+    KernelGlobals kg,
+    const int node_addr,
+    const float dist[4],
+    const int mask,
+    const float tmax,
+    int (*ccl_restrict smem_addr)[kBlockThreads],
+    float (*ccl_restrict smem_dist)[kBlockThreads],
+    BVHDistStackEntry *ccl_restrict spill_stack,
+    const int tid,
+    int *ccl_restrict stack_ptr)
+{
+  if (mask == 0) {
+    int sp = *stack_ptr;
+    int addr;
+    float d;
+    do {
+      if (sp < kSmemDepth) {
+        addr = smem_addr[sp][tid];
+        d = smem_dist[sp][tid];
+      }
+      else {
+        const BVHDistStackEntry e = spill_stack[sp - kSmemDepth];
+        addr = e.addr;
+        d = e.dist;
+      }
+      --sp;
+    } while (d > tmax);
+    *stack_ptr = sp;
+    return addr;
+  }
+
+  const float4 cidx_f = BVH_FETCH_NODE(node_addr + 1);
+  if ((mask & (mask - 1)) == 0) {
+    return (mask == 1) ? __float_as_int(cidx_f.x) :
+           (mask == 2) ? __float_as_int(cidx_f.y) :
+           (mask == 4) ? __float_as_int(cidx_f.z) :
+                         __float_as_int(cidx_f.w);
+  }
+  const int4 cidx = make_int4(__float_as_int(cidx_f.x),
+                              __float_as_int(cidx_f.y),
+                              __float_as_int(cidx_f.z),
+                              __float_as_int(cidx_f.w));
+
+  BVH4_ORDER_CHILDREN()
+
+  int sp = *stack_ptr;
+  auto push_entry = [&](const int addr, const float d) {
+    ++sp;
+    if (sp < kSmemDepth) {
+      smem_addr[sp][tid] = addr;
+      smem_dist[sp][tid] = d;
+    }
+    else {
+      spill_stack[sp - kSmemDepth] = {addr, d};
+    }
+  };
+  if (c3 != ENTRYPOINT_SENTINEL) {
+    push_entry(c3, d3);
+  }
+  if (c2 != ENTRYPOINT_SENTINEL) {
+    push_entry(c2, d2);
+  }
+  push_entry(c1, d1);
+  kernel_assert(sp < BVH_STACK_SIZE);
+  *stack_ptr = sp;
+  return c0;
+}
+
+template<int kSmemDepth, int kBlockThreads>
+ccl_device_forceinline int bvh_next_node_sorted_addr_smem(
+    KernelGlobals kg,
+    const int node_addr,
+    const float dist[4],
+    const int mask,
+    int (*ccl_restrict smem_addr)[kBlockThreads],
+    int *ccl_restrict spill_stack,
+    const int tid,
+    int *ccl_restrict stack_ptr)
+{
+  if (mask == 0) {
+    const int sp = *stack_ptr;
+    const int addr = (sp < kSmemDepth) ? smem_addr[sp][tid] : spill_stack[sp - kSmemDepth];
+    *stack_ptr = sp - 1;
+    return addr;
+  }
+
+  const float4 cidx_f = BVH_FETCH_NODE(node_addr + 1);
+  if ((mask & (mask - 1)) == 0) {
+    return (mask == 1) ? __float_as_int(cidx_f.x) :
+           (mask == 2) ? __float_as_int(cidx_f.y) :
+           (mask == 4) ? __float_as_int(cidx_f.z) :
+                         __float_as_int(cidx_f.w);
+  }
+  const int4 cidx = make_int4(__float_as_int(cidx_f.x),
+                              __float_as_int(cidx_f.y),
+                              __float_as_int(cidx_f.z),
+                              __float_as_int(cidx_f.w));
+
+  BVH4_ORDER_CHILDREN()
+
+  int sp = *stack_ptr;
+  auto push_addr = [&](const int addr) {
+    ++sp;
+    if (sp < kSmemDepth) {
+      smem_addr[sp][tid] = addr;
+    }
+    else {
+      spill_stack[sp - kSmemDepth] = addr;
+    }
+  };
+  if (c3 != ENTRYPOINT_SENTINEL) {
+    push_addr(c3);
+  }
+  if (c2 != ENTRYPOINT_SENTINEL) {
+    push_addr(c2);
+  }
+  push_addr(c1);
+  kernel_assert(sp < BVH_STACK_SIZE);
+  *stack_ptr = sp;
+  return c0;
+}
+#endif
+
 ccl_device_forceinline int bvh_next_node(const int4 cidx,
                                          const int mask,
                                          int *ccl_restrict stack,
