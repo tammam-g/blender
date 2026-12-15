@@ -92,12 +92,12 @@ ccl_device_inline void svm_raycast_attr_eval_and_store(
     ccl_global const SVMNodeAttr &attribute_node,
     ccl_private ShaderData &hit_sd)
 {
-  NodeAttributeOutputType type = NODE_ATTR_OUTPUT_FLOAT;
-  const AttributeDescriptor desc = svm_node_attr_init(kg, &hit_sd, attribute_node, &type);
+  const float3 missing = stack_load(stack, attribute_node.missing);
+  const float missing_alpha = stack_load(stack, attribute_node.missing_alpha);
 
   const float3 data = svm_node_attr_surface_eval<float3>(
-      kg, &hit_sd, stack, attribute_node, type, desc);
-  svm_node_attr_store(type, stack, attribute_node.out_offset, data);
+      kg, &hit_sd, attribute_node.attr, attribute_node.output_type, missing, missing_alpha);
+  svm_node_attr_store(attribute_node.output_type, stack, attribute_node.out_offset, data);
 }
 
 template<uint64_t node_feature_mask, typename ConstIntegratorGenericState>
