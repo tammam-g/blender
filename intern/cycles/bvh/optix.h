@@ -7,6 +7,8 @@
 
 #ifdef WITH_OPTIX
 
+#  include <memory>
+
 #  include "bvh/bvh.h"
 #  include "bvh/params.h"
 
@@ -21,6 +23,7 @@ class BVHOptiX : public BVH {
   Device *device;
   uint64_t traversable_handle;
   unique_ptr<device_only_memory<char>> as_data;
+  std::shared_ptr<device_only_memory<char>> shared_as_slab;
   unique_ptr<device_only_memory<char>> motion_transform_data;
 
   BVHOptiX(const BVHParams &params,

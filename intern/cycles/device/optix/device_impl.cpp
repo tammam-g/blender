@@ -1747,9 +1747,54 @@ bool OptiXDevice::build_geometries_bvh_batch(const vector<Geometry *> &geometrie
 
   const CUDAContextScope scope(this);
 
-  CUstream batch_stream = nullptr;
-  if (cuStreamCreate(&batch_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) {
+  constexpr size_t kMaxBatchStreams = 8;
+  const size_t num_streams = min(kMaxBatchStreams, candidates.size());
+  vector<CUstream> batch_streams;
+  batch_streams.reserve(num_streams);
+  vector<CUevent> stream_events;
+  stream_events.reserve(num_streams);
+  CUevent h2d_done_event = nullptr;
+
+  auto cleanup_streams = [&]() {
+    if (h2d_done_event != nullptr) {
+      cuEventDestroy(h2d_done_event);
+      h2d_done_event = nullptr;
+    }
+    for (CUevent ev : stream_events) {
+      if (ev != nullptr) {
+        cuEventDestroy(ev);
+      }
+    }
+    stream_events.clear();
+    for (CUstream st : batch_streams) {
+      if (st != nullptr) {
+        cuStreamDestroy(st);
+      }
+    }
+    batch_streams.clear();
+  };
+
+  if (cuEventCreate(&h2d_done_event, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) {
+    cleanup_streams();
     return false;
+  }
+  for (size_t s = 0; s < num_streams; ++s) {
+    CUstream st = nullptr;
+    CUevent ev = nullptr;
+    if (cuStreamCreate(&st, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS ||
+        cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS)
+    {
+      if (st != nullptr) {
+        cuStreamDestroy(st);
+      }
+      if (ev != nullptr) {
+        cuEventDestroy(ev);
+      }
+      cleanup_streams();
+      return false;
+    }
+    batch_streams.push_back(st);
+    stream_events.push_back(ev);
   }
 
   for (BatchItem &item : candidates) {
@@ -1860,18 +1905,26 @@ bool OptiXDevice::build_geometries_bvh_batch(const vector<Geometry *> &geometrie
       if (h_geom_pinned) {
         cuMemFreeHost(h_geom_pinned);
       }
-      cuStreamDestroy(batch_stream);
+      cleanup_streams();
       return false;
     }
 
     cuda_assert(cuMemcpyHtoDAsync(static_cast<CUdeviceptr>(d_geom_slab.device_pointer),
                                   h_geom_ptr,
                                   wave_geom_bytes,
-                                  batch_stream));
+                                  batch_streams[0]));
+    if (num_streams > 1) {
+      cuda_assert(cuEventRecord(h2d_done_event, batch_streams[0]));
+      for (size_t s = 1; s < num_streams; ++s) {
+        cuda_assert(cuStreamWaitEvent(batch_streams[s], h2d_done_event, 0));
+      }
+    }
 
-    /* Enqueue all optixAccelBuild calls back-to-back on the same stream with zero per-mesh sync. */
+    /* Enqueue optixAccelBuild calls round-robin across streams so small/medium meshes
+     * build concurrently across SMs instead of serializing on a single stream. */
     for (size_t k = wave_begin; k < wave_end; ++k) {
       BatchItem &item = candidates[k];
+      CUstream build_stream = batch_streams[(k - wave_begin) % num_streams];
       CUdeviceptr vtx_ptr = static_cast<CUdeviceptr>(d_geom_slab.device_pointer +
                                                      item.geom_vertex_offset);
       OptixBuildInput bi = {};
@@ -1896,7 +1949,7 @@ bool OptiXDevice::build_geometries_bvh_batch(const vector<Geometry *> &geometrie
 
       optix_assert(optixAccelBuild(
           context,
-          batch_stream,
+          build_stream,
           &options,
           &bi,
           1,
@@ -1909,13 +1962,17 @@ bool OptiXDevice::build_geometries_bvh_batch(const vector<Geometry *> &geometrie
           1));
     }
 
-    /* Single synchronize for all builds in the wave + single D2H readback of compacted sizes. */
+    /* Wait for all build streams on stream 0, then single D2H readback of compacted sizes. */
+    for (size_t s = 1; s < num_streams; ++s) {
+      cuda_assert(cuEventRecord(stream_events[s], batch_streams[s]));
+      cuda_assert(cuStreamWaitEvent(batch_streams[0], stream_events[s], 0));
+    }
     vector<uint64_t> h_compacted_sizes(wave_count);
     cuda_assert(cuMemcpyDtoHAsync(h_compacted_sizes.data(),
                                   static_cast<CUdeviceptr>(d_compacted_sizes.device_pointer),
                                   wave_count * sizeof(uint64_t),
-                                  batch_stream));
-    cuda_assert(cuStreamSynchronize(batch_stream));
+                                  batch_streams[0]));
+    cuda_assert(cuStreamSynchronize(batch_streams[0]));
 
     if (h_geom_pinned) {
       cuMemFreeHost(h_geom_pinned);
@@ -1925,29 +1982,48 @@ bool OptiXDevice::build_geometries_bvh_batch(const vector<Geometry *> &geometrie
     d_temp_slab.free();
     d_compacted_sizes.free();
 
-    /* Enqueue all compactions back-to-back into each mesh's owned final AS buffer. */
+    /* Allocate ONE shared compacted BLAS slab for the entire wave instead of N per-mesh
+     * cuMemAlloc calls, and run optixAccelCompact concurrently across streams. */
+    vector<size_t> compacted_offsets(wave_count);
+    size_t total_compacted_bytes = 0;
+    for (size_t idx = 0; idx < wave_count; ++idx) {
+      compacted_offsets[idx] = total_compacted_bytes;
+      total_compacted_bytes += align_up(static_cast<size_t>(h_compacted_sizes[idx]),
+                                        OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT);
+    }
+
+    std::shared_ptr<device_only_memory<char>> compacted_slab =
+        std::make_shared<device_only_memory<char>>(this, "optix blas slab", false);
+    compacted_slab->alloc_to_device(total_compacted_bytes);
+    if (!compacted_slab->device_pointer) {
+      progress.set_error("Failed to allocate compacted OptiX acceleration structure");
+      d_uncompacted_slab.free();
+      cleanup_streams();
+      return false;
+    }
+
     for (size_t k = wave_begin; k < wave_end; ++k) {
       BatchItem &item = candidates[k];
-      const uint64_t compacted_size = h_compacted_sizes[k - wave_begin];
-      device_only_memory<char> &out_data = *item.bvh_optix->as_data;
-      out_data.alloc_to_device(compacted_size);
-      if (!out_data.device_pointer) {
-        progress.set_error("Failed to allocate compacted OptiX acceleration structure");
-        break;
-      }
+      const size_t idx = k - wave_begin;
+      const uint64_t compacted_size = h_compacted_sizes[idx];
+      CUstream compact_stream = batch_streams[idx % num_streams];
 
       OptixTraversableHandle compacted_handle = 0;
-      optix_assert(optixAccelCompact(context,
-                                     batch_stream,
-                                     item.uncompacted_handle,
-                                     static_cast<CUdeviceptr>(out_data.device_pointer),
-                                     compacted_size,
-                                     &compacted_handle));
+      optix_assert(optixAccelCompact(
+          context,
+          compact_stream,
+          item.uncompacted_handle,
+          static_cast<CUdeviceptr>(compacted_slab->device_pointer + compacted_offsets[idx]),
+          compacted_size,
+          &compacted_handle));
+      item.bvh_optix->shared_as_slab = compacted_slab;
       item.bvh_optix->traversable_handle = static_cast<uint64_t>(compacted_handle);
     }
 
-    /* Single synchronize for all compactions in the wave. */
-    cuda_assert(cuStreamSynchronize(batch_stream));
+    /* Synchronize all compaction streams before freeing the uncompacted slab. */
+    for (size_t s = 0; s < num_streams; ++s) {
+      cuda_assert(cuStreamSynchronize(batch_streams[s]));
+    }
     d_uncompacted_slab.free();
 
     for (size_t k = wave_begin; k < wave_end; ++k) {
@@ -1960,7 +2036,7 @@ bool OptiXDevice::build_geometries_bvh_batch(const vector<Geometry *> &geometrie
     wave_begin = wave_end;
   }
 
-  cuStreamDestroy(batch_stream);
+  cleanup_streams();
   return true;
 }
 
@@ -1988,6 +2064,7 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
     }
     else {
       bvh_optix->as_data->free();
+      bvh_optix->shared_as_slab.reset();
       bvh_optix->traversable_handle = 0;
     }
 
@@ -2301,6 +2378,7 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
     unsigned int max_num_instances = 0xFFFFFFFF;
 
     bvh_optix->as_data->free();
+    bvh_optix->shared_as_slab.reset();
     bvh_optix->traversable_handle = 0;
     bvh_optix->motion_transform_data->free();
 
@@ -2605,6 +2683,9 @@ void OptiXDevice::release_bvh(BVH *bvh)
 
   delayed_free_bvh_memory.emplace_back(std::move(bvh_optix->as_data));
   delayed_free_bvh_memory.emplace_back(std::move(bvh_optix->motion_transform_data));
+  if (bvh_optix->shared_as_slab) {
+    delayed_free_bvh_slabs.emplace_back(std::move(bvh_optix->shared_as_slab));
+  }
   bvh_optix->traversable_handle = 0;
 }
 
@@ -2612,6 +2693,7 @@ void OptiXDevice::free_bvh_memory_delayed()
 {
   thread_scoped_lock lock(delayed_free_bvh_mutex);
   delayed_free_bvh_memory.free_memory();
+  delayed_free_bvh_slabs.free_memory();
 }
 
 void OptiXDevice::const_copy_to(const char *name, void *host, const size_t size)

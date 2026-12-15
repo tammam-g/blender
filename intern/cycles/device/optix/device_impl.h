@@ -7,6 +7,8 @@
 
 #ifdef WITH_OPTIX
 
+#  include <memory>
+
 #  include "device/cuda/device_impl.h"
 #  include "device/optix/util.h"  // IWYU pragma: keep
 #  include "kernel/osl/globals.h"
@@ -122,6 +124,7 @@ class OptiXDevice : public CUDADevice {
  private:
   OptixTraversableHandle tlas_handle = 0;
   vector<unique_ptr<device_only_memory<char>>> delayed_free_bvh_memory;
+  vector<std::shared_ptr<device_only_memory<char>>> delayed_free_bvh_slabs;
   thread_mutex delayed_free_bvh_mutex;
   thread_mutex optix_context_mutex_;
 
