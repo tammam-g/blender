@@ -584,7 +584,8 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORT_BLOCK_SIZE)
                              const int partition_size,
                              const int num_states_limit,
                              ccl_global int *indices,
-                             const int kernel_index)
+                             const int kernel_index,
+                             const int sub_blocks)
 #endif
 
 {
@@ -602,6 +603,18 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORT_BLOCK_SIZE)
       local_mem.get_multi_ptr<sycl::access::decorated::no>().get();
 #endif
 
+#if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__)
+  gpu_parallel_sort_write_pass(num_states,
+                               partition_size,
+                               num_states_limit,
+                               indices,
+                               kernel_data.max_shaders,
+                               kernel_index,
+                               d_queued_kernel,
+                               d_shader_sort_key,
+                               key_offsets,
+                               sub_blocks);
+#else
   gpu_parallel_sort_write_pass(num_states,
                                partition_size,
                                num_states_limit,
@@ -611,6 +624,7 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORT_BLOCK_SIZE)
                                d_queued_kernel,
                                d_shader_sort_key,
                                key_offsets);
+#endif
 }
 ccl_gpu_kernel_postfix
 

@@ -116,8 +116,26 @@ __device__
   ccl_gpu_syncthreads();
 #endif
 
-  /* Last thread in block converts per-warp sizes to offsets, increments global size of
-   * index array and gets offset to write to. */
+  /* Convert per-warp sizes to exclusive offsets, increment global index counter,
+   * and get block write offset (parallel warp-0 shuffle scan on CUDA >= sm_70). */
+#if defined(__KERNEL_CUDA__) && __CUDA_ARCH__ >= 700
+  if (warp_index == 0) {
+    const int val = (thread_warp < num_warps) ? warp_offset[thread_warp] : 0;
+    int sum = val;
+    for (int d = 1; d < 32; d <<= 1) {
+      const int n = __shfl_up_sync(0xFFFFFFFFu, sum, d);
+      if (thread_warp >= d) {
+        sum += n;
+      }
+    }
+    if (thread_warp < num_warps) {
+      warp_offset[thread_warp] = sum - val;
+    }
+    if (thread_warp == num_warps - 1) {
+      warp_offset[num_warps] = (sum > 0) ? atomic_fetch_and_add_uint32(num_indices, sum) : 0;
+    }
+  }
+#else
   if (thread_index == blocksize - 1) {
     /* TODO: parallelize this. */
     int offset = 0;
@@ -128,8 +146,11 @@ __device__
     }
 
     const uint block_num_active = warp_offset[warp_index] + thread_offset + is_active;
-    warp_offset[num_warps] = atomic_fetch_and_add_uint32(num_indices, block_num_active);
+    warp_offset[num_warps] = (block_num_active > 0) ?
+                                 atomic_fetch_and_add_uint32(num_indices, block_num_active) :
+                                 0;
   }
+#endif
 
 #ifdef __KERNEL_ONEAPI__
   /* NOTE(@nsirgien): For us here only important local memory writing (warp_offset),

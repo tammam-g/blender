@@ -264,6 +264,10 @@ void PathTraceWorkGPU::alloc_integrator_sorting()
                                                                 num_sort_partitions_);
 
   if (num_sort_partitions_ > 1 && queue_->supports_local_atomic_sort()) {
+    /* Local atomic sort computes partitions dynamically in sort kernels; set divisor to
+     * max_num_paths_ so INTEGRATOR_SORT_KEY stores raw shader index (< max_shaders). */
+    integrator_state_gpu_.sort_partition_divisor = max_num_paths_;
+
     /* Allocate array for partitioned shader sorting using local atomics. */
     const int num_offsets = (device_scene_->data.max_shaders + 1) * num_sort_partitions_;
     if (integrator_shader_sort_partition_key_offsets_.size() < num_offsets) {
@@ -677,17 +681,40 @@ void PathTraceWorkGPU::compute_sorted_queued_paths(DeviceKernel queued_kernel,
     const int work_size = kernel_max_active_main_path_index(queued_kernel);
     device_ptr d_queued_paths = queued_paths_.device_pointer;
 
-    int partition_size = (int)integrator_state_gpu_.sort_partition_divisor;
+    /* Choose logical partition count from actual active queued paths and shader count so
+     * high-shader scenes and late bounces preserve full shader warps, while low-shader scenes get
+     * tighter spatial/L2 locality. Decouple physical block count via sub_blocks to saturate SMs. */
+    const int num_queued = max(integrator_queue_counter_.data()->num_queued[queued_kernel], 1);
+    const int max_shaders = max((int)device_scene_->data.max_shaders, 1);
+    const int target_active_per_partition = clamp(max_shaders * 512, 12288, 24576);
+    const int logical_partitions = clamp(
+        (int)divide_up(num_queued, target_active_per_partition), 1, num_sort_partitions_);
 
-    const DeviceKernelArguments args(
+    const int target_phys_blocks = min(
+        max((int)divide_up(work_size, 12288), 1), num_sort_partitions_);
+    const int max_sub_blocks = clamp(256 / max_shaders, 2, 8);
+    int sub_blocks = max(target_phys_blocks / logical_partitions, 1);
+    sub_blocks = min(sub_blocks, max(num_sort_partitions_ / logical_partitions, 1));
+    sub_blocks = min(sub_blocks, max_sub_blocks);
+
+    const int active_phys_blocks = logical_partitions * sub_blocks;
+    int partition_size = max((int)divide_up(work_size, active_phys_blocks), 1);
+
+    const DeviceKernelArguments bucket_args(
         &work_size, &partition_size, &num_paths_limit, &d_queued_paths, &d_queued_kernel);
+    const DeviceKernelArguments write_args(&work_size,
+                                           &partition_size,
+                                           &num_paths_limit,
+                                           &d_queued_paths,
+                                           &d_queued_kernel,
+                                           &sub_blocks);
 
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SORT_BUCKET_PASS,
-                    GPU_PARALLEL_SORT_BLOCK_SIZE * num_sort_partitions_,
-                    args);
+                    GPU_PARALLEL_SORT_BLOCK_SIZE * active_phys_blocks,
+                    bucket_args);
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SORT_WRITE_PASS,
-                    GPU_PARALLEL_SORT_BLOCK_SIZE * num_sort_partitions_,
-                    args);
+                    GPU_PARALLEL_SORT_BLOCK_SIZE * active_phys_blocks,
+                    write_args);
     return;
   }
 

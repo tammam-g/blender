@@ -15,4 +15,8 @@
 #endif
 
 #define GPU_PARALLEL_SORTED_INDEX_INACTIVE_KEY (~0)
-#define GPU_PARALLEL_SORT_BLOCK_SIZE 1024
+#if defined(__APPLE__) || defined(__KERNEL_METAL__)
+#  define GPU_PARALLEL_SORT_BLOCK_SIZE 1024
+#else
+#  define GPU_PARALLEL_SORT_BLOCK_SIZE 512
+#endif

@@ -64,8 +64,20 @@ ccl_device_inline void gpu_parallel_sort_bucket_pass_impl(const uint num_states,
   {
     ushort kernel_index = d_queued_kernel[state_index];
     if (kernel_index == queued_kernel) {
-      uint key = d_shader_sort_key[state_index] % max_shaders;
+      uint key = d_shader_sort_key[state_index];
+      if (key >= max_shaders) {
+        key %= max_shaders;
+      }
+#if defined(__KERNEL_CUDA__) && __CUDA_ARCH__ >= 700
+      const uint active_mask = __activemask();
+      const uint match_mask = __match_any_sync(active_mask, key);
+      const uint leader = __ffs(match_mask) - 1;
+      if ((threadIdx.x & 31) == leader) {
+        atomic_fetch_and_add_uint32_shared(&buckets[key], __popc(match_mask));
+      }
+#else
       atomic_fetch_and_add_uint32_shared(&buckets[key], 1);
+#endif
     }
   }
 
@@ -77,8 +89,42 @@ ccl_device_inline void gpu_parallel_sort_bucket_pass_impl(const uint num_states,
   ccl_gpu_syncthreads();
 #endif
 
-  /* Calculate the partition's local offsets from the prefix sum of bucket sizes. */
+  /* Store raw per-shader counts and block total in parallel so Pass 2 can combine sub_blocks
+   * belonging to the same logical partition without serial bottleneck. */
+#if defined(__KERNEL_CUDA__) && __CUDA_ARCH__ >= 700
+  {
+    __shared__ int warp_sums[32];
+    const uint lane_id = local_id & 31;
+    const uint warp_id = local_id >> 5;
+    const uint num_warps = local_size >> 5;
+    ccl_global int *my_counts = partition_key_offsets + uint(grid_id) * (max_shaders + 1);
 
+    int local_sum = 0;
+    for (uint s = local_id; s < max_shaders; s += local_size) {
+      const int c = atomic_load_local(&buckets[s]);
+      my_counts[s] = c;
+      local_sum += c;
+    }
+
+    for (int d = 16; d > 0; d >>= 1) {
+      local_sum += __shfl_down_sync(0xFFFFFFFFu, local_sum, d);
+    }
+    if (lane_id == 0) {
+      warp_sums[warp_id] = local_sum;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+      int total = (lane_id < num_warps) ? warp_sums[lane_id] : 0;
+      for (int d = 16; d > 0; d >>= 1) {
+        total += __shfl_down_sync(0xFFFFFFFFu, total, d);
+      }
+      if (lane_id == 0) {
+        my_counts[max_shaders] = total;
+      }
+    }
+  }
+#else
   if (local_id == 0) {
     int offset = 0;
     for (int i = 0; i < max_shaders; i++) {
@@ -89,6 +135,7 @@ ccl_device_inline void gpu_parallel_sort_bucket_pass_impl(const uint num_states,
     /* Store the number of active states in this partition. */
     partition_key_offsets[max_shaders + uint(grid_id) * (max_shaders + 1)] = offset;
   }
+#endif
 }
 
 #ifdef __KERNEL_METAL__
@@ -152,7 +199,8 @@ ccl_device_inline void gpu_parallel_sort_write_pass_impl(const uint num_states,
 #endif
                                                          ccl_global ushort *d_queued_kernel,
                                                          ccl_global uint *d_shader_sort_key,
-                                                         ccl_global int *partition_key_offsets)
+                                                         ccl_global int *partition_key_offsets,
+                                                         const int sub_blocks = 1)
 {
 #ifndef __KERNEL_METAL__
 #  ifndef __KERNEL_ONEAPI__
@@ -167,6 +215,99 @@ ccl_device_inline void gpu_parallel_sort_write_pass_impl(const uint num_states,
   /* Calculate each partition's global offset from the prefix sum of the active state counts per
    * partition. */
 
+#if defined(__KERNEL_CUDA__) && __CUDA_ARCH__ >= 700
+  {
+    __shared__ int warp_sums[33];
+    __shared__ int shared_part_offset;
+    const uint lane_id = local_id & 31;
+    const uint warp_id = local_id >> 5;
+    const uint num_warps = local_size >> 5;
+    const uint sb = (sub_blocks > 1) ? uint(sub_blocks) : 1u;
+    const uint logical_p = grid_id / sb;
+    const uint p_start_block = logical_p * sb;
+    const uint p_end_block = p_start_block + sb;
+    const uint stride = max_shaders + 1;
+
+    /* Sum total active states in all preceding logical partitions in parallel on warp 0. */
+    if (warp_id == 0) {
+      int sum = 0;
+      for (uint b = lane_id; b < p_start_block; b += 32) {
+        sum += partition_key_offsets[b * stride + max_shaders];
+      }
+      for (int d = 16; d > 0; d >>= 1) {
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, d);
+      }
+      if (lane_id == 0) {
+        shared_part_offset = sum;
+      }
+    }
+    __syncthreads();
+
+    const int partition_offset = shared_part_offset;
+    int chunk_base = 0;
+
+    for (uint base = 0; base < max_shaders; base += local_size) {
+      const uint s = base + local_id;
+      int before_me = 0;
+      int part_total_s = 0;
+      if (s < max_shaders) {
+        if (sb == 1u) {
+          part_total_s = partition_key_offsets[grid_id * stride + s];
+        }
+        else {
+          for (uint b = p_start_block; b < grid_id; ++b) {
+            before_me += partition_key_offsets[b * stride + s];
+          }
+          part_total_s = before_me;
+          for (uint b = grid_id; b < p_end_block; ++b) {
+            part_total_s += partition_key_offsets[b * stride + s];
+          }
+        }
+      }
+
+      int scan = part_total_s;
+      for (int d = 1; d < 32; d <<= 1) {
+        const int n = __shfl_up_sync(0xFFFFFFFFu, scan, d);
+        if (lane_id >= d) {
+          scan += n;
+        }
+      }
+      const int excl = scan - part_total_s;
+      if (lane_id == 31) {
+        warp_sums[warp_id] = scan;
+      }
+      __syncthreads();
+
+      if (warp_id == 0) {
+        const int wval = (lane_id < num_warps) ? warp_sums[lane_id] : 0;
+        int wsum = wval;
+        for (int d = 1; d < 32; d <<= 1) {
+          const int n = __shfl_up_sync(0xFFFFFFFFu, wsum, d);
+          if (lane_id >= d) {
+            wsum += n;
+          }
+        }
+        if (lane_id < num_warps) {
+          warp_sums[lane_id] = wsum - wval;
+        }
+        if (lane_id == num_warps - 1) {
+          warp_sums[num_warps] = wsum;
+        }
+      }
+      __syncthreads();
+
+      if (s < max_shaders) {
+        atomic_store_local(&local_offset[s],
+                           partition_offset + chunk_base + warp_sums[warp_id] + excl + before_me);
+      }
+      chunk_base += warp_sums[num_warps];
+      if (base + local_size < max_shaders) {
+        __syncthreads();
+      }
+    }
+  }
+#else
+  (void)sub_blocks;
   int partition_offset = 0;
   for (uint i = 0; i < grid_id; i++) {
     partition_offset += partition_key_offsets[max_shaders + i * (max_shaders + 1)];
@@ -176,6 +317,7 @@ ccl_device_inline void gpu_parallel_sort_write_pass_impl(const uint num_states,
   for (uint i = local_id; i < max_shaders; i += local_size) {
     atomic_store_local(&local_offset[i], key_offsets[i] + partition_offset);
   }
+#endif
 
 #ifdef __KERNEL_ONEAPI__
   /* NOTE(@nsirgien): For us here only local memory writing (local_offset) is important,
@@ -195,8 +337,24 @@ ccl_device_inline void gpu_parallel_sort_write_pass_impl(const uint num_states,
   {
     ushort kernel_index = d_queued_kernel[state_index];
     if (kernel_index == queued_kernel) {
-      uint key = d_shader_sort_key[state_index] % max_shaders;
-      int index = atomic_fetch_and_add_uint32_shared(&local_offset[key], 1);
+      uint key = d_shader_sort_key[state_index];
+      if (key >= max_shaders) {
+        key %= max_shaders;
+      }
+#if defined(__KERNEL_CUDA__) && __CUDA_ARCH__ >= 700
+      const uint active_mask = __activemask();
+      const uint match_mask = __match_any_sync(active_mask, key);
+      const uint lane_id = threadIdx.x & 31;
+      const uint leader = __ffs(match_mask) - 1;
+      int base_index = 0;
+      if (lane_id == leader) {
+        base_index = atomic_fetch_and_add_uint32_shared(&local_offset[key], __popc(match_mask));
+      }
+      const uint rank = __popc(match_mask & ((1u << lane_id) - 1u));
+      const int index = __shfl_sync(match_mask, base_index, leader) + rank;
+#else
+      const int index = atomic_fetch_and_add_uint32_shared(&local_offset[key], 1);
+#endif
       if (index < num_states_limit) {
         indices[index] = state_index;
       }

@@ -77,7 +77,12 @@ int CUDADeviceQueue::num_sort_partitions(int max_num_paths, uint max_scene_shade
   /* Sort partitioning becomes less effective when more shaders are in the wavefront. Also need to
    * ensure the amount of shared memory required is within the limit. */
   if (max_scene_shaders < min(300, cuda_device_->max_shared_mem_bytes / (int)sizeof(int))) {
-    return max(max_num_paths / 65536, 1);
+    const int num_sms = cuda_device_->get_num_multiprocessors();
+    /* Allocate enough physical sort blocks to saturate all SMs (2 blocks/SM at 512 threads/block);
+     * logical partition granularity is chosen dynamically by active path and shader counts. */
+    const int sm_target_blocks = max(num_sms * 2, 1);
+    const int max_useful_blocks = max(max_num_paths / 4096, 1);
+    return min(max(max_num_paths / 12288, sm_target_blocks), max_useful_blocks);
   }
   else {
     return 1;
@@ -143,8 +148,9 @@ bool CUDADeviceQueue::enqueue(DeviceKernel kernel,
     case DEVICE_KERNEL_INTEGRATOR_COMPACT_PATHS_ARRAY:
     case DEVICE_KERNEL_INTEGRATOR_TERMINATED_SHADOW_PATHS_ARRAY:
     case DEVICE_KERNEL_INTEGRATOR_COMPACT_SHADOW_PATHS_ARRAY:
-      /* See parall_active_index.h for why this amount of shared memory is needed. */
-      shared_mem_bytes = (num_threads_per_block + 1) * sizeof(int);
+      /* See parallel_active_index.h for why this amount of shared memory is needed:
+       * `sizeof(int) * (num_warps + 1)`. */
+      shared_mem_bytes = (divide_up(num_threads_per_block, 32) + 1) * sizeof(int);
       break;
 
     case DEVICE_KERNEL_INTEGRATOR_SORT_BUCKET_PASS:
