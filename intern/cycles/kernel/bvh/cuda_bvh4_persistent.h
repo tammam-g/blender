@@ -5,7 +5,11 @@
 #pragma once
 
 #if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && __CUDA_ARCH__ >= 700 && \
-    defined(__BVH2__)
+    defined(__BVH2__) && (!defined(__KERNEL_SPEC_MODULE__) || defined(__KERNEL_SPEC_BVH_INTERSECT__))
+
+#  ifndef __KERNEL_SPEC_BVH_HAVE_INSTANCING__
+#    define __KERNEL_SPEC_BVH_HAVE_INSTANCING__ 1
+#  endif
 
 CCL_NAMESPACE_BEGIN
 
@@ -59,7 +63,16 @@ ccl_device_noinline void cuda_bvh4_closest_post(KernelGlobals kg,
   }
 #  endif /* __MNEE__ */
 
-  if (kernel_data.integrator.use_light_mis && !integrator_intersect_skip_lights(kg, state)) {
+#  ifdef __KERNEL_SPEC_LIGHT_MASK__
+  const uint32_t active_light_mask = (path_visibility & PATH_RAY_VISIBILITY_CAMERA) ?
+                                         __KERNEL_SPEC_LIGHT_CAMERA_MASK__ :
+                                         __KERNEL_SPEC_LIGHT_MIS_MASK__;
+  if (active_light_mask != 0u && kernel_data.integrator.use_light_mis &&
+      !integrator_intersect_skip_lights(kg, state))
+#  else
+  if (kernel_data.integrator.use_light_mis && !integrator_intersect_skip_lights(kg, state))
+#  endif
+  {
     Ray ray ccl_optional_struct_init;
     ray.P = INTEGRATOR_STATE(state, ray, P);
     ray.D = INTEGRATOR_STATE(state, ray, D);
@@ -93,6 +106,7 @@ ccl_device_noinline void cuda_bvh4_closest_post(KernelGlobals kg,
       kg, state, &isect, render_buffer, hit);
 }
 
+#  ifndef __KERNEL_SPEC_BVH_INTERSECT__
 ccl_device_noinline void cuda_bvh4_closest_fallback(
     const ccl_global int *ccl_restrict path_index_array,
     ccl_global float *ccl_restrict render_buffer,
@@ -104,6 +118,7 @@ ccl_device_noinline void cuda_bvh4_closest_fallback(
     integrator_intersect_closest(nullptr, state, render_buffer);
   }
 }
+#  endif
 
 ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
     const ccl_global int *ccl_restrict path_index_array,
@@ -120,6 +135,7 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
   if (work_size <= 0) {
     return;
   }
+#  ifndef __KERNEL_SPEC_BVH_INTERSECT__
   /* Static aligned triangle fast path; fall back out-of-line for motion/hair/points or non-1D/
    * unexpected launch geometry. */
   if (blockDim.x > (unsigned int)kBlockThreads || (blockDim.x & 31u) != 0u || gridDim.y != 1u ||
@@ -129,6 +145,7 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
     cuda_bvh4_closest_fallback(path_index_array, render_buffer, work_size);
     return;
   }
+#  endif
 
   __shared__ int smem_addr[kSmemDepth][kBlockThreads];
   __shared__ float smem_dist[kSmemDepth][kBlockThreads];
@@ -169,7 +186,9 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
   float3 dir = zero_float3();
   float3 idir = zero_float3();
   float3 neg_ood = zero_float3();
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
   int object = OBJECT_NONE;
+#  endif
   int stack_ptr = 0;
   int node_addr = ENTRYPOINT_SENTINEL;
   Intersection isect ccl_optional_struct_init;
@@ -257,7 +276,9 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
                   dir = bvh_clamp_direction(ray_D);
                   idir = bvh_inverse_direction(dir);
                   neg_ood = -P * idir;
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
                   object = OBJECT_NONE;
+#  endif
                   stack_ptr = 0;
                   stack_store(0, ENTRYPOINT_SENTINEL, -FLT_MAX);
                   node_addr = bvh_root;
@@ -299,7 +320,10 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
         const float4 leaf = BVH_FETCH_LEAF(-node_addr - 1);
         int prim_addr = __float_as_int(leaf.x);
 
-        if (prim_addr >= 0) {
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
+        if (prim_addr >= 0)
+#  endif
+        {
           const int prim_addr2 = __float_as_int(leaf.y);
           for (; prim_addr < prim_addr2; prim_addr++) {
             const int base = prim_addr * 3;
@@ -307,7 +331,11 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
             const int4 t1 = BVH_FETCH_TRI(base + 1);
             const int4 t2 = BVH_FETCH_TRI(base + 2);
             const int prim = t0.w;
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
             const int prim_object = (object == OBJECT_NONE) ? t1.w : object;
+#  else
+            const int prim_object = t1.w;
+#  endif
             if (prim == last_isect_prim && prim_object == last_isect_object) {
               continue;
             }
@@ -342,6 +370,7 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
           } while (popped.dist > isect.t);
           node_addr = popped.addr;
         }
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
         else {
           /* Instance push: fetch world ray from state to save 6 hot loop registers. */
           const int inst_object = __ldg(&kernel_data_fetch(prim_object, -prim_addr - 1));
@@ -369,8 +398,10 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
             node_addr = popped.addr;
           }
         }
+#  endif
       }
 
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
       if (node_addr == ENTRYPOINT_SENTINEL && object != OBJECT_NONE) {
         /* Instance pop. */
         P = INTEGRATOR_STATE(state, ray, P);
@@ -385,6 +416,7 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
         } while (popped.dist > isect.t);
         node_addr = popped.addr;
       }
+#  endif
 
       if (node_addr == ENTRYPOINT_SENTINEL) {
         ray_done = true;
@@ -450,6 +482,7 @@ ccl_device_noinline void cuda_bvh4_shadow_finish(KernelGlobals kg,
       state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW, DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
 }
 
+#  ifndef __KERNEL_SPEC_BVH_INTERSECT__
 ccl_device_noinline void cuda_bvh4_shadow_fallback(
     const ccl_global int *ccl_restrict path_index_array,
     ccl_global float *ccl_restrict render_buffer,
@@ -461,6 +494,7 @@ ccl_device_noinline void cuda_bvh4_shadow_fallback(
     integrator_intersect_shadow(nullptr, state, render_buffer);
   }
 }
+#  endif
 
 ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
     const ccl_global int *ccl_restrict path_index_array,
@@ -477,6 +511,7 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
   if (work_size <= 0) {
     return;
   }
+#  ifndef __KERNEL_SPEC_BVH_INTERSECT__
   if (blockDim.x > (unsigned int)kBlockThreads || (blockDim.x & 31u) != 0u || gridDim.y != 1u ||
       gridDim.z != 1u || kernel_data.bvh.have_motion || kernel_data.bvh.have_curves ||
       kernel_data.bvh.have_points || !kernel_data.bvh.use_bvh_tris)
@@ -484,6 +519,7 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
     cuda_bvh4_shadow_fallback(path_index_array, render_buffer, work_size);
     return;
   }
+#  endif
 
   __shared__ int smem_addr[kSmemDepth][kBlockThreads];
   int spill_stack[BVH_STACK_SIZE - kSmemDepth];
@@ -505,7 +541,8 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
     return (sp < kSmemDepth) ? smem_addr[sp][tid] : spill_stack[sp - kSmemDepth];
   };
 
-#  ifdef __TRANSPARENT_SHADOWS__
+#  if defined(__TRANSPARENT_SHADOWS__) && \
+      (!defined(__KERNEL_SPEC_TRANSPARENT_SHADOWS__) || __KERNEL_SPEC_TRANSPARENT_SHADOWS__)
   const bool use_transparent = (kernel_data.integrator.transparent_shadows != 0);
 #  else
   const bool use_transparent = false;
@@ -528,12 +565,15 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
   float3 dir = zero_float3();
   float3 idir = zero_float3();
   float3 neg_ood = zero_float3();
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
   int object = OBJECT_NONE;
+#  endif
   int stack_ptr = 0;
   int node_addr = ENTRYPOINT_SENTINEL;
   bool opaque_hit = false;
 
-#  ifdef __TRANSPARENT_SHADOWS__
+#  if defined(__TRANSPARENT_SHADOWS__) && \
+      (!defined(__KERNEL_SPEC_TRANSPARENT_SHADOWS__) || __KERNEL_SPEC_TRANSPARENT_SHADOWS__)
   BVHShadowAllPayload payload;
 #  endif
 
@@ -543,7 +583,8 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
 
     if (num_idle == 32 || (!warp_exhausted && num_idle >= kRefillThreshold)) {
       if (ray_done) {
-#  ifdef __TRANSPARENT_SHADOWS__
+#  if defined(__TRANSPARENT_SHADOWS__) && \
+      (!defined(__KERNEL_SPEC_TRANSPARENT_SHADOWS__) || __KERNEL_SPEC_TRANSPARENT_SHADOWS__)
         if (use_transparent) {
           const bool is_opaque = is_zero(payload.throughput);
           cuda_bvh4_shadow_finish(nullptr,
@@ -600,7 +641,8 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
                 visibility = use_transparent ? raw_vis : (raw_vis & opaque_mask);
 
                 opaque_hit = false;
-#  ifdef __TRANSPARENT_SHADOWS__
+#  if defined(__TRANSPARENT_SHADOWS__) && \
+      (!defined(__KERNEL_SPEC_TRANSPARENT_SHADOWS__) || __KERNEL_SPEC_TRANSPARENT_SHADOWS__)
                 if (use_transparent) {
                   payload = BVHShadowAllPayload();
                   BVH_PAYLOAD_BASE(payload).ray_self = ray_self;
@@ -623,7 +665,9 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
                   dir = bvh_clamp_direction(ray_D);
                   idir = bvh_inverse_direction(dir);
                   neg_ood = -P * idir;
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
                   object = OBJECT_NONE;
+#  endif
                   stack_ptr = 0;
                   stack_store(0, ENTRYPOINT_SENTINEL);
                   node_addr = bvh_root;
@@ -656,7 +700,10 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
         const float4 leaf = BVH_FETCH_LEAF(-node_addr - 1);
         int prim_addr = __float_as_int(leaf.x);
 
-        if (prim_addr >= 0) {
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
+        if (prim_addr >= 0)
+#  endif
+        {
           const int prim_addr2 = __float_as_int(leaf.y);
           node_addr = stack_load(stack_ptr--);
 
@@ -666,7 +713,11 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
             const int4 t1 = BVH_FETCH_TRI(base + 1);
             const int4 t2 = BVH_FETCH_TRI(base + 2);
             const int prim = t0.w;
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
             const int prim_object = (object == OBJECT_NONE) ? t1.w : object;
+#  else
+            const int prim_object = t1.w;
+#  endif
             if (intersection_skip_self_shadow(ray_self, prim_object, prim)) {
               continue;
             }
@@ -700,7 +751,8 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
                                           tri_b,
                                           tri_c))
             {
-#  ifdef __TRANSPARENT_SHADOWS__
+#  if defined(__TRANSPARENT_SHADOWS__) && \
+      (!defined(__KERNEL_SPEC_TRANSPARENT_SHADOWS__) || __KERNEL_SPEC_TRANSPARENT_SHADOWS__)
               if (use_transparent) {
                 if (!bvh_shadow_all_anyhit_filter<ISECT_TEST_NONE, PRIMITIVE_TRIANGLE>(
                         nullptr, state, payload, ray_self, visibility, isect))
@@ -719,6 +771,7 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
             }
           }
         }
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
         else {
           /* Instance push: fetch world shadow ray from state to save 6 hot loop registers. */
           const int inst_object = __ldg(&kernel_data_fetch(prim_object, -prim_addr - 1));
@@ -741,9 +794,11 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
             node_addr = stack_load(stack_ptr--);
           }
         }
+#  endif
       }
 
       if (!ray_done) {
+#  if __KERNEL_SPEC_BVH_HAVE_INSTANCING__
         if (node_addr == ENTRYPOINT_SENTINEL && object != OBJECT_NONE) {
           P = INTEGRATOR_STATE(state, shadow_ray, P);
           dir = bvh_clamp_direction(INTEGRATOR_STATE(state, shadow_ray, D));
@@ -752,6 +807,7 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
           object = OBJECT_NONE;
           node_addr = stack_load(stack_ptr--);
         }
+#  endif
 
         if (node_addr == ENTRYPOINT_SENTINEL) {
           ray_done = true;

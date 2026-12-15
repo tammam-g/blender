@@ -6,6 +6,8 @@
 
 #ifdef __CUDA_ARCH__
 
+#  define __KERNEL_SPEC_MODULE__ 1
+
 #  include "kernel/device/cuda/compat.h"
 #  include "kernel/device/cuda/config.h"
 #  include "kernel/device/cuda/globals.h"
@@ -49,6 +51,11 @@
 #  include "kernel/integrator/shade_light.h"
 #  include "kernel/integrator/shade_shadow.h"
 #  include "kernel/integrator/shade_surface.h"
+#  ifdef __KERNEL_SPEC_BVH_INTERSECT__
+#    include "kernel/integrator/intersect_closest.h"
+#    include "kernel/integrator/intersect_shadow.h"
+#    include "kernel/bvh/cuda_bvh4_persistent.h"
+#  endif
 
 #  ifndef GPU_SPEC_SURFACE_BLOCK_THREADS
 #    define GPU_SPEC_SURFACE_BLOCK_THREADS 384
@@ -180,5 +187,27 @@ ccl_gpu_spec_kernel(GPU_SPEC_OTHER_BLOCK_THREADS, GPU_SPEC_OTHER_MIN_BLOCKS)
   }
 }
 ccl_gpu_kernel_postfix
+
+#  ifdef __KERNEL_SPEC_BVH_INTERSECT__
+ccl_gpu_spec_kernel(256, 2)
+    ccl_gpu_kernel_signature(integrator_intersect_closest,
+                             const ccl_global int *path_index_array,
+                             ccl_global float *render_buffer,
+                             const int work_size)
+{
+  cuda_bvh4_intersect_closest_persistent(path_index_array, render_buffer, work_size);
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_spec_kernel(256, 2)
+    ccl_gpu_kernel_signature(integrator_intersect_shadow,
+                             const ccl_global int *path_index_array,
+                             ccl_global float *render_buffer,
+                             const int work_size)
+{
+  cuda_bvh4_intersect_shadow_persistent(path_index_array, render_buffer, work_size);
+}
+ccl_gpu_kernel_postfix
+#  endif
 
 #endif

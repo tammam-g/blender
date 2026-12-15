@@ -1444,8 +1444,61 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   if (use_svm_jit) {
     global_defines += "#define __KERNEL_CUDA_SVM_JIT__\n";
   }
+  const bool spec_bvh_intersect = (kdata.bvh.bvh_layout == BVH_LAYOUT_BVH2) &&
+                                  !kdata.bvh.have_motion && !kdata.bvh.have_curves &&
+                                  !kdata.bvh.have_points && (kdata.bvh.use_bvh_tris != 0);
+  bool spec_bvh_have_instancing = true;
+  if (spec_bvh_intersect && scene->dscene.bvh_leaf_nodes.data() != nullptr) {
+    spec_bvh_have_instancing = false;
+    const int4 *leaves = scene->dscene.bvh_leaf_nodes.data();
+    const size_t num_leaves = scene->dscene.bvh_leaf_nodes.size();
+    for (size_t i = 0; i < num_leaves; i++) {
+      if (leaves[i].x < 0) {
+        spec_bvh_have_instancing = true;
+        break;
+      }
+    }
+  }
+  bool use_spec_light_mask = false;
+  uint32_t spec_light_camera_mask = 0u;
+  uint32_t spec_light_mis_mask = 0u;
+  if (spec_bvh_intersect && kdata.integrator.num_lights >= 0 &&
+      kdata.integrator.num_lights <= 32 &&
+      (kdata.integrator.num_lights == 0 || scene->dscene.lights.data() != nullptr))
+  {
+    use_spec_light_mask = true;
+    const KernelLight *klights = scene->dscene.lights.data();
+    const int num_lights = min(kdata.integrator.num_lights, (int)scene->dscene.lights.size());
+    for (int lamp = 0; lamp < num_lights; lamp++) {
+      const LightType ltype = (LightType)klights[lamp].type;
+      const bool traceable = ((ltype == LIGHT_SPOT || ltype == LIGHT_POINT) &&
+                              klights[lamp].spot.radius != 0.0f) ||
+                             (ltype == LIGHT_AREA && klights[lamp].area.invarea != 0.0f);
+      if (traceable) {
+        if ((klights[lamp].shader_id & SHADER_EXCLUDE_CAMERA) == 0) {
+          spec_light_camera_mask |= (1u << lamp);
+        }
+        if ((klights[lamp].shader_id & SHADER_USE_MIS) != 0) {
+          spec_light_mis_mask |= (1u << lamp);
+        }
+      }
+    }
+  }
+
   global_defines += string_printf("#define __KERNEL_SPEC_OUTLINED_NOINLINE__ %d\n",
                                   outlined_noinline ? 1 : 0);
+  if (spec_bvh_intersect) {
+    global_defines += "#define __KERNEL_SPEC_BVH_INTERSECT__ 1\n";
+    global_defines += string_printf("#define __KERNEL_SPEC_BVH_HAVE_INSTANCING__ %d\n",
+                                    spec_bvh_have_instancing ? 1 : 0);
+  }
+  if (use_spec_light_mask) {
+    global_defines += "#define __KERNEL_SPEC_LIGHT_MASK__ 1\n";
+    global_defines += string_printf("#define __KERNEL_SPEC_LIGHT_CAMERA_MASK__ %uu\n",
+                                    spec_light_camera_mask);
+    global_defines += string_printf("#define __KERNEL_SPEC_LIGHT_MIS_MASK__ %uu\n",
+                                    spec_light_mis_mask);
+  }
 #  ifdef WITH_NANOVDB
   if ((spec_features & KERNEL_FEATURE_VOLUME) && has_volume_attributes) {
     global_defines += "#define WITH_NANOVDB\n";
@@ -1731,6 +1784,10 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   for (DeviceKernel k : spec_kernels) {
     kernels.override_kernel(this, cuModuleSpecialized, k);
   }
+  if (spec_bvh_intersect) {
+    kernels.override_kernel(this, cuModuleSpecialized, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+    kernels.override_kernel(this, cuModuleSpecialized, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
+  }
 
   LOG_INFO << "CUDA specialized shading kernels active (" << (from_cache ? "cached" : "compiled")
            << ", total=" << std::fixed << std::setprecision(3) << (time_dt() - start_time)
@@ -1764,6 +1821,10 @@ void CUDADevice::optimize_for_scene(Scene *scene)
            << ", cnorm=" << (has_custom_normal ? 1 : 0)
            << ", tshad=" << (has_transparent_shadows ? 1 : 0)
            << ", split_ggx=" << (split_reflect_ggx ? 1 : 0)
+           << ", bvh_spec=" << (spec_bvh_intersect ? 1 : 0)
+           << "/" << (spec_bvh_have_instancing ? 1 : 0)
+           << ", lcmask=0x" << std::hex << spec_light_camera_mask
+           << "/0x" << spec_light_mis_mask << std::dec
            << ", inline_svm=" << (inline_svm ? 1 : 0) << ", svm_jit=(surf="
            << svm_jit.surface_compiled << "/" << svm_jit.surface_total
            << " uniq=" << svm_jit.surface_unique << " inl=" << svm_jit.surface_inlined

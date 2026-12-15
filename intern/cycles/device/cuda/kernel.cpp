@@ -9,6 +9,47 @@
 
 CCL_NAMESPACE_BEGIN
 
+static void cuda_set_smem_carveout(CUDADevice *device, CUfunction fn, const int default_carveout)
+{
+  /* Kernels with large static shared memory (e.g. CUDA BVH4 ~15 KB SMEM top-of-stack)
+   * get throttled to 1 block/SM under CU_FUNC_CACHE_PREFER_L1 because the driver picks
+   * the minimum carveout that fits one block (16 KB on sm_89). Request enough carveout
+   * (including sm_80+ 1 KB per-block reserved SMEM) to fit 2 concurrent blocks/SM while
+   * preserving the rest of the unified cache as L1 (32 KB SMEM / 96 KB L1 on sm_89 ->
+   * doubles active warps/SM from 8 to 16). */
+  int static_smem = 0;
+  if (cuFuncGetAttribute(&static_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) == CUDA_SUCCESS &&
+      static_smem >= 8192)
+  {
+    int max_smem_per_sm = 0;
+    if (cuDeviceGetAttribute(&max_smem_per_sm,
+                             CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+                             device->cuDevice) == CUDA_SUCCESS &&
+        max_smem_per_sm > 0)
+    {
+      /* CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK = 111 (CUDA 11+, sm_80+). */
+      int reserved_smem = 0;
+      if (cuDeviceGetAttribute(
+              &reserved_smem, static_cast<CUdevice_attribute>(111), device->cuDevice) !=
+          CUDA_SUCCESS)
+      {
+        reserved_smem = (device->cuDevArchitecture >= 800) ? 1024 : 0;
+      }
+      const int needed_for_2 = 2 * (static_smem + reserved_smem);
+      if (needed_for_2 <= max_smem_per_sm) {
+        const int carveout = min(
+            100, (int)(((int64_t)needed_for_2 * 100 + max_smem_per_sm - 1) / max_smem_per_sm));
+        cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carveout);
+        return;
+      }
+    }
+  }
+
+  if (default_carveout >= 0) {
+    cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, default_carveout);
+  }
+}
+
 void CUDADeviceKernels::load(CUDADevice *device)
 {
   CUmodule cuModule = device->cuModule;
@@ -27,44 +68,7 @@ void CUDADeviceKernels::load(CUDADevice *device)
 
     if (kernel.function) {
       cuda_device_assert(device, cuFuncSetCacheConfig(kernel.function, CU_FUNC_CACHE_PREFER_L1));
-
-      /* Kernels with large static shared memory (e.g. CUDA BVH4 ~15 KB SMEM top-of-stack)
-       * get throttled to 1 block/SM under CU_FUNC_CACHE_PREFER_L1 because the driver picks
-       * the minimum carveout that fits one block (16 KB on sm_89). Request enough carveout
-       * (including sm_80+ 1 KB per-block reserved SMEM) to fit 2 concurrent blocks/SM while
-       * preserving the rest of the unified cache as L1 (32 KB SMEM / 96 KB L1 on sm_89 ->
-       * doubles active warps/SM from 8 to 16). */
-      int static_smem = 0;
-      if (cuFuncGetAttribute(
-              &static_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, kernel.function) ==
-              CUDA_SUCCESS &&
-          static_smem >= 8192)
-      {
-        int max_smem_per_sm = 0;
-        if (cuDeviceGetAttribute(&max_smem_per_sm,
-                                 CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
-                                 device->cuDevice) == CUDA_SUCCESS &&
-            max_smem_per_sm > 0)
-        {
-          /* CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK = 111 (CUDA 11+, sm_80+). */
-          int reserved_smem = 0;
-          if (cuDeviceGetAttribute(&reserved_smem,
-                                   static_cast<CUdevice_attribute>(111),
-                                   device->cuDevice) != CUDA_SUCCESS)
-          {
-            reserved_smem = (device->cuDevArchitecture >= 800) ? 1024 : 0;
-          }
-          const int needed_for_2 = 2 * (static_smem + reserved_smem);
-          if (needed_for_2 <= max_smem_per_sm) {
-            const int carveout = min(
-                100,
-                (int)(((int64_t)needed_for_2 * 100 + max_smem_per_sm - 1) / max_smem_per_sm));
-            cuFuncSetAttribute(kernel.function,
-                               CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
-                               carveout);
-          }
-        }
-      }
+      cuda_set_smem_carveout(device, kernel.function, -1);
 
       cuda_device_assert(
           device,
@@ -96,18 +100,43 @@ bool CUDADeviceKernels::override_kernel(CUDADevice *device,
   CUDADeviceKernel spec_kernel;
   spec_kernel.function = fn;
   cuda_device_assert(device, cuFuncSetCacheConfig(fn, CU_FUNC_CACHE_PREFER_L1));
-  cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 0);
-  cuda_device_assert(
-      device,
-      cuOccupancyMaxPotentialBlockSize(
-          &spec_kernel.min_blocks, &spec_kernel.num_threads_per_block, fn, nullptr, 0, 0));
+  cuda_set_smem_carveout(device, fn, 0);
+
+  int static_smem = 0;
+  cuFuncGetAttribute(&static_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn);
+
+  if ((kernel_id == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST ||
+       kernel_id == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW) &&
+      static_smem >= 8192)
+  {
+    /* Persistent BVH4 uses a fixed [kSmemDepth][256] SMEM stack and 32 KB carveout (2 blocks/SM).
+     * Never let cuOccupancyMaxPotentialBlockSize pick a sub-256 block size (e.g. 160) that wastes
+     * SMEM lanes and collapses runtime occupancy under the 2-block SMEM carveout. */
+    spec_kernel.num_threads_per_block = 256;
+    int blocks_per_sm = 0;
+    if (cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, fn, 256, 0) != CUDA_SUCCESS ||
+        blocks_per_sm <= 0)
+    {
+      blocks_per_sm = 2;
+    }
+    int num_sms = 1;
+    cuDeviceGetAttribute(&num_sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device->cuDevice);
+    spec_kernel.min_blocks = blocks_per_sm * max(num_sms, 1);
+  }
+  else {
+    cuda_device_assert(
+        device,
+        cuOccupancyMaxPotentialBlockSize(
+            &spec_kernel.min_blocks, &spec_kernel.num_threads_per_block, fn, nullptr, 0, 0));
+  }
 
   int num_regs = 0;
   int local_bytes = 0;
   cuFuncGetAttribute(&num_regs, CU_FUNC_ATTRIBUTE_NUM_REGS, fn);
   cuFuncGetAttribute(&local_bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn);
   LOG_INFO << "CUDA specialized kernel " << function_name << ": regs=" << num_regs
-           << ", local=" << local_bytes << " B, blk=" << spec_kernel.num_threads_per_block
+           << ", local=" << local_bytes << " B, smem=" << static_smem
+           << " B, blk=" << spec_kernel.num_threads_per_block
            << ", min_blocks=" << spec_kernel.min_blocks;
 
   kernels_[(int)kernel_id] = spec_kernel;

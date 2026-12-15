@@ -300,6 +300,107 @@ ccl_device_forceinline int lights_intersect_impl(KernelGlobals kg,
   const bool is_indirect_ray = !(path_visibility & PATH_RAY_VISIBILITY_CAMERA);
 #endif
 
+#ifdef __KERNEL_SPEC_LIGHT_MASK__
+  if constexpr (is_main_path) {
+    uint32_t light_mask = (path_visibility & PATH_RAY_VISIBILITY_CAMERA) ?
+                              __KERNEL_SPEC_LIGHT_CAMERA_MASK__ :
+                              __KERNEL_SPEC_LIGHT_MIS_MASK__;
+    while (light_mask != 0u) {
+      const int lamp = __ffs(light_mask) - 1;
+      light_mask &= light_mask - 1u;
+      const ccl_global KernelLight *klight = &kernel_data_fetch(lights, lamp);
+      const int object = klight->object_id;
+
+#  ifdef __MNEE__
+      if (!(path_visibility & PATH_RAY_VISIBILITY_CAMERA) &&
+          (path_mnee & PATH_MNEE_CULL_LIGHT_CONNECTION) && klight->use_caustics)
+      {
+        continue;
+      }
+#  endif
+
+      if (path_flag & PATH_RAY_SHADOW_CATCHER_PASS) {
+        if (klight->shader_id & SHADER_EXCLUDE_SHADOW_CATCHER) {
+          continue;
+        }
+      }
+
+#  ifdef __SHADOW_LINKING__
+      if (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_LINKING) {
+        if (is_indirect_ray &&
+            kernel_data_fetch(objects, object).shadow_set_membership != LIGHT_LINK_MASK_ALL)
+        {
+          continue;
+        }
+      }
+#  endif
+
+#  ifdef __LIGHT_LINKING__
+      if (!(path_visibility & PATH_RAY_VISIBILITY_CAMERA) &&
+          !light_link_object_match(kg, receiver_forward, object))
+      {
+        continue;
+      }
+#  endif
+
+      const LightType type = (LightType)klight->type;
+      float t = 0.0f;
+
+      if (type == LIGHT_SPOT) {
+        if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SPOT)) {
+          if (!spot_light_intersect(klight, ray, &t)) {
+            continue;
+          }
+        }
+        else {
+          continue;
+        }
+      }
+      else if (type == LIGHT_POINT) {
+        if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_POINT)) {
+          if (!point_light_intersect(klight, ray, &t)) {
+            continue;
+          }
+        }
+        else {
+          continue;
+        }
+      }
+      else if (type == LIGHT_AREA) {
+        if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_AREA)) {
+          if (!area_light_intersect(klight, ray, &t)) {
+            continue;
+          }
+        }
+        else {
+          continue;
+        }
+      }
+      else {
+        continue;
+      }
+
+      if (last_prim == lamp && last_object == object && last_type == PRIMITIVE_LAMP) {
+        continue;
+      }
+
+      ++num_hits;
+
+      if (t >= isect->t) {
+        continue;
+      }
+
+      isect->t = t;
+      isect->u = 0.0f;
+      isect->v = 0.0f;
+      isect->type = PRIMITIVE_LAMP;
+      isect->prim = lamp;
+      isect->object = object;
+    }
+    return num_hits;
+  }
+#endif
+
   for (int lamp = 0; lamp < kernel_data.integrator.num_lights; lamp++) {
     const ccl_global KernelLight *klight = &kernel_data_fetch(lights, lamp);
     const int object = klight->object_id;
@@ -434,7 +535,9 @@ ccl_device bool lights_intersect(KernelGlobals kg,
                                  const PathRayVisibility path_visibility,
                                  const uint32_t path_flag)
 {
-  const uint8_t path_mnee = INTEGRATOR_STATE(state, path, mnee);
+  const uint8_t path_mnee = kernel_data.integrator.use_caustics ?
+                                INTEGRATOR_STATE(state, path, mnee) :
+                                0;
   const int receiver_forward = light_link_receiver_forward(kg, state);
 
   lights_intersect_impl<true>(kg,
