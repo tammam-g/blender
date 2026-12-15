@@ -105,11 +105,19 @@ bool OIIOImageLoader::load_metadata(ImageMetaData &metadata,
 
 bool OIIOImageLoader::load_pixels(const ImageMetaData &metadata, void *pixels)
 {
-  if (!metadata.oiio_load_pixels(get_filepath(), pixels)) {
+  const bool use_strided_rgba = metadata.is_rgba() &&
+                                (metadata.channels >= 1 && metadata.channels <= 3);
+  if (!metadata.oiio_load_pixels(get_filepath(), pixels, true, use_strided_rgba)) {
     return false;
   }
 
-  metadata.conform_pixels(pixels);
+  if (use_strided_rgba) {
+    const int64_t row_stride = int64_t(metadata.width) * 4;
+    metadata.conform_pixels(pixels, metadata.width, metadata.height, 4, row_stride, row_stride);
+  }
+  else {
+    metadata.conform_pixels(pixels);
+  }
   return true;
 }
 

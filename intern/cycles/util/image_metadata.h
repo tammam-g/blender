@@ -73,7 +73,10 @@ class ImageMetaData {
 
   /* OpenImageIO metadata and pixel loading. */
   bool oiio_load_metadata(OIIO::string_view filepath, OIIO::ImageSpec *r_spec = nullptr);
-  bool oiio_load_pixels(OIIO::string_view filepath, void *pixels, const bool flip_y = true) const;
+  bool oiio_load_pixels(OIIO::string_view filepath,
+                        void *pixels,
+                        const bool flip_y = true,
+                        const bool strided_rgba = false) const;
 
   /* Change data type to float. */
   void make_float();

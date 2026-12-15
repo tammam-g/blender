@@ -291,6 +291,34 @@ void Scene::device_update(Device *device_, Progress &progress)
     return;
   }
 
+  /* Overlap CPU external image decoding with object/geometry/BVH updates when geometry
+   * update will not load displacement, hair-transparency, or volume images concurrently. */
+  bool preloading_images = false;
+  if (image_manager->need_update()) {
+    bool safe_preload = true;
+    for (Geometry *geom : geometry) {
+      if (geom->is_hair() || geom->is_volume() ||
+          (geom->is_mesh() && static_cast<Mesh *>(geom)->has_true_displacement()))
+      {
+        safe_preload = false;
+        break;
+      }
+    }
+    if (safe_preload) {
+      image_manager->device_preload_start(device, this, progress);
+      preloading_images = true;
+    }
+  }
+  struct ImagePreloadGuard {
+    ImageManager *mgr;
+    ~ImagePreloadGuard()
+    {
+      if (mgr) {
+        mgr->device_preload_wait();
+      }
+    }
+  } image_preload_guard{preloading_images ? image_manager.get() : nullptr};
+
   /* Update objects after geometry preprocessing. */
   progress.set_status("Updating Objects");
   object_manager->device_update(device, &dscene, this, progress);

@@ -224,6 +224,7 @@ ImageManager::ImageManager(const DeviceInfo & /*info*/, const SceneParams &param
 
 ImageManager::~ImageManager()
 {
+  device_preload_wait();
   for (ImageSingle *img : images) {
     assert(!img);
     (void)img;
@@ -642,8 +643,61 @@ void ImageManager::device_update_udims(Device * /*device*/, Scene *scene)
   }
 }
 
+void ImageManager::device_preload_start(Device *device, Scene *scene, Progress &progress)
+{
+  if (!need_update()) {
+    return;
+  }
+
+  device_preload_wait();
+
+  /* Check whether any images actually still need CPU loading before touching state. */
+  bool any_to_load = false;
+  for (ImageSingle *img : images) {
+    if (img && img->users > 0 && img->need_load) {
+      any_to_load = true;
+      break;
+    }
+  }
+  if (!any_to_load) {
+    return;
+  }
+
+  /* Set mip bias for tiled images based on texture resolution. */
+  KernelImage *kimage = &scene->dscene.data.image;
+  kimage->mip_bias = (scene->params.texture_resolution < 1.0f) ?
+                         -log2f(scene->params.texture_resolution) :
+                         0.0f;
+
+  /* Prepare UDIM and image_textures arrays on the calling thread before launching workers. */
+  device_update_udims(device, scene);
+  device_resize_image_textures(scene);
+
+  preload_pool_ = make_unique<TaskPool>();
+  for (auto [image_texture_id, img] : images.enumerate()) {
+    if (img && img->users == 0) {
+      device_free_image(scene, image_texture_id);
+    }
+    else if (img && img->need_load) {
+      preload_pool_->push([this, device, scene, image_texture_id, &progress] {
+        device_load_image(device, scene, image_texture_id, progress);
+      });
+    }
+  }
+}
+
+void ImageManager::device_preload_wait()
+{
+  if (preload_pool_) {
+    preload_pool_->wait_work();
+    preload_pool_.reset();
+  }
+}
+
 void ImageManager::device_update(Device *device, Scene *scene, Progress &progress)
 {
+  device_preload_wait();
+
   if (!need_update()) {
     return;
   }
@@ -697,6 +751,8 @@ void ImageManager::device_load_images(Device *device,
                                       Progress &progress,
                                       const set<const ImageSingle *> &images)
 {
+  device_preload_wait();
+
   /* Set mip bias for tiled images based on texture resolution. */
   KernelImage *kimage = &scene->dscene.data.image;
   kimage->mip_bias = (scene->params.texture_resolution < 1.0f) ?
@@ -766,6 +822,7 @@ void ImageManager::device_free_builtin(Scene *scene)
 
 void ImageManager::device_free(Scene *scene)
 {
+  device_preload_wait();
   image_udims.clear();
   for (auto [image_texture_id, img] : images.enumerate()) {
     device_free_image(scene, image_texture_id);

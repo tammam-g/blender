@@ -31,6 +31,7 @@ class Progress;
 class RenderStats;
 class Scene;
 class SceneParams;
+class TaskPool;
 class ColorSpaceProcessor;
 class VDBImageLoader;
 
@@ -160,6 +161,9 @@ class ImageManager {
                         const bool builtin = true);
   ImageHandle add_image(vector<unique_ptr<ImageLoader>> &&loaders, const ImageParams &params);
 
+  void device_preload_start(Device *device, Scene *scene, Progress &progress);
+  void device_preload_wait();
+
   void device_update(Device *device, Scene *scene, Progress &progress);
   void device_free(Scene *scene);
 
@@ -203,6 +207,8 @@ class ImageManager {
 
   std::atomic<int> load_failure_num = 0;
   std::atomic<int> tx_failure_num = 0;
+
+  unique_ptr<TaskPool> preload_pool_;
 
   ImageSingle *add_image_texture(unique_ptr<ImageLoader> &&loader,
                                  const ImageParams &params,

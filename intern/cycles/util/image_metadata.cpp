@@ -498,51 +498,115 @@ static void conform_pixels_to_metadata_type(const ImageMetaData &metadata,
 
   if (is_rgba) {
     const StorageType one = util_image_cast_from_float<StorageType>(1.0f);
+    const bool use_parallel = (width * height >= 65536 && height >= 64);
+    const bool already_strided_4 = (x_stride == 4 && in_y_stride == out_y_stride);
 
     if (channels == 2) {
       /* Grayscale + alpha to RGBA. */
-      for (int64_t j = height - 1; j >= 0; j--) {
-        StorageType *out_pixels = pixels + j * out_y_stride;
-        StorageType *in_pixels = pixels + j * in_y_stride;
-        for (int64_t i = width - 1; i >= 0; i--) {
-          out_pixels[i * 4 + 3] = in_pixels[i * x_stride + 1];
-          out_pixels[i * 4 + 2] = in_pixels[i * x_stride + 0];
-          out_pixels[i * 4 + 1] = in_pixels[i * x_stride + 0];
-          out_pixels[i * 4 + 0] = in_pixels[i * x_stride + 0];
+      if (already_strided_4) {
+        auto run_rows = [&](const int64_t j_begin, const int64_t j_end) {
+          for (int64_t j = j_begin; j < j_end; j++) {
+            StorageType *p = pixels + j * out_y_stride;
+            for (int64_t i = 0; i < width; i++, p += 4) {
+              const StorageType g = p[0];
+              p[3] = p[1];
+              p[2] = g;
+              p[1] = g;
+            }
+          }
+        };
+        if (use_parallel) {
+          parallel_for(blocked_range<int64_t>(0, height, 64),
+                       [&](const blocked_range<int64_t> &r) { run_rows(r.begin(), r.end()); });
+        }
+        else {
+          run_rows(0, height);
+        }
+      }
+      else {
+        for (int64_t j = height - 1; j >= 0; j--) {
+          StorageType *out_pixels = pixels + j * out_y_stride;
+          StorageType *in_pixels = pixels + j * in_y_stride;
+          for (int64_t i = width - 1; i >= 0; i--) {
+            out_pixels[i * 4 + 3] = in_pixels[i * x_stride + 1];
+            out_pixels[i * 4 + 2] = in_pixels[i * x_stride + 0];
+            out_pixels[i * 4 + 1] = in_pixels[i * x_stride + 0];
+            out_pixels[i * 4 + 0] = in_pixels[i * x_stride + 0];
+          }
         }
       }
     }
     else if (channels == 3) {
       /* RGB to RGBA. */
-      for (int64_t j = height - 1; j >= 0; j--) {
-        StorageType *out_pixels = pixels + j * out_y_stride;
-        StorageType *in_pixels = pixels + j * in_y_stride;
-        for (int64_t i = width - 1; i >= 0; i--) {
-          out_pixels[i * 4 + 3] = one;
-          out_pixels[i * 4 + 2] = in_pixels[i * x_stride + 2];
-          out_pixels[i * 4 + 1] = in_pixels[i * x_stride + 1];
-          out_pixels[i * 4 + 0] = in_pixels[i * x_stride + 0];
+      if (already_strided_4) {
+        auto run_rows = [&](const int64_t j_begin, const int64_t j_end) {
+          for (int64_t j = j_begin; j < j_end; j++) {
+            StorageType *p = pixels + j * out_y_stride;
+            for (int64_t i = 0; i < width; i++, p += 4) {
+              p[3] = one;
+            }
+          }
+        };
+        if (use_parallel) {
+          parallel_for(blocked_range<int64_t>(0, height, 64),
+                       [&](const blocked_range<int64_t> &r) { run_rows(r.begin(), r.end()); });
+        }
+        else {
+          run_rows(0, height);
+        }
+      }
+      else {
+        for (int64_t j = height - 1; j >= 0; j--) {
+          StorageType *out_pixels = pixels + j * out_y_stride;
+          StorageType *in_pixels = pixels + j * in_y_stride;
+          for (int64_t i = width - 1; i >= 0; i--) {
+            out_pixels[i * 4 + 3] = one;
+            out_pixels[i * 4 + 2] = in_pixels[i * x_stride + 2];
+            out_pixels[i * 4 + 1] = in_pixels[i * x_stride + 1];
+            out_pixels[i * 4 + 0] = in_pixels[i * x_stride + 0];
+          }
         }
       }
     }
     else if (channels == 1) {
       /* Grayscale to RGBA. */
-      for (int64_t j = height - 1; j >= 0; j--) {
-        StorageType *out_pixels = pixels + j * out_y_stride;
-        StorageType *in_pixels = pixels + j * in_y_stride;
-        for (int64_t i = width - 1; i >= 0; i--) {
-          out_pixels[i * 4 + 3] = one;
-          out_pixels[i * 4 + 2] = in_pixels[i * x_stride];
-          out_pixels[i * 4 + 1] = in_pixels[i * x_stride];
-          out_pixels[i * 4 + 0] = in_pixels[i * x_stride];
+      if (already_strided_4) {
+        auto run_rows = [&](const int64_t j_begin, const int64_t j_end) {
+          for (int64_t j = j_begin; j < j_end; j++) {
+            StorageType *p = pixels + j * out_y_stride;
+            for (int64_t i = 0; i < width; i++, p += 4) {
+              const StorageType g = p[0];
+              p[3] = one;
+              p[2] = g;
+              p[1] = g;
+            }
+          }
+        };
+        if (use_parallel) {
+          parallel_for(blocked_range<int64_t>(0, height, 64),
+                       [&](const blocked_range<int64_t> &r) { run_rows(r.begin(), r.end()); });
+        }
+        else {
+          run_rows(0, height);
+        }
+      }
+      else {
+        for (int64_t j = height - 1; j >= 0; j--) {
+          StorageType *out_pixels = pixels + j * out_y_stride;
+          StorageType *in_pixels = pixels + j * in_y_stride;
+          for (int64_t i = width - 1; i >= 0; i--) {
+            out_pixels[i * 4 + 3] = one;
+            out_pixels[i * 4 + 2] = in_pixels[i * x_stride];
+            out_pixels[i * 4 + 1] = in_pixels[i * x_stride];
+            out_pixels[i * 4 + 0] = in_pixels[i * x_stride];
+          }
         }
       }
     }
 
     /* Associate alpha and/or ignore alpha (parallelized for large images, fused when both apply). */
     const bool do_assoc = metadata.is_unassociated_alpha && channels != 3;
-    const bool do_ignore = metadata.ignore_alpha;
-    const bool use_parallel = (width * height >= 65536 && height >= 64);
+    const bool do_ignore = metadata.ignore_alpha && !(already_strided_4 && (channels == 3 || channels == 1));
 
     if (do_assoc && do_ignore) {
       auto run_rows = [&](const int64_t j_begin, const int64_t j_end) {
@@ -729,13 +793,17 @@ template<TypeDesc::BASETYPE FileFormat, typename StorageType>
 static bool load_pixels_oiio(const ImageMetaData &metadata,
                              const std::unique_ptr<ImageInput> &in,
                              StorageType *pixels,
-                             const bool flip_y)
+                             const bool flip_y,
+                             const bool strided_rgba)
 {
   const int64_t width = metadata.width;
   const int64_t height = metadata.height;
   const int channels = metadata.channels;
   const int64_t num_pixels = width * height;
-  int64_t read_y_stride = width * channels * sizeof(StorageType);
+  const bool use_strided_rgba = strided_rgba && metadata.is_rgba() &&
+                                (channels >= 1 && channels <= 3);
+  const int64_t read_x_stride = use_strided_rgba ? int64_t(4 * sizeof(StorageType)) : AutoStride;
+  const int64_t read_y_stride = width * (use_strided_rgba ? 4 : channels) * sizeof(StorageType);
 
   /* Read pixels through OpenImageIO. */
   StorageType *readpixels = pixels;
@@ -752,7 +820,7 @@ static bool load_pixels_oiio(const ImageMetaData &metadata,
                       FileFormat,
                       (flip_y) ? (uchar *)readpixels + (height - 1) * read_y_stride :
                                  (uchar *)readpixels,
-                      AutoStride,
+                      read_x_stride,
                       (flip_y) ? -read_y_stride : read_y_stride,
                       AutoStride))
   {
@@ -778,7 +846,8 @@ static bool load_pixels_oiio(const ImageMetaData &metadata,
 
 bool ImageMetaData::oiio_load_pixels(OIIO::string_view filepath,
                                      void *pixels,
-                                     const bool flip_y) const
+                                     const bool flip_y,
+                                     const bool strided_rgba) const
 {
   /* load image from file through OIIO */
   std::unique_ptr<ImageInput> in = ImageInput::create(filepath);
@@ -806,16 +875,20 @@ bool ImageMetaData::oiio_load_pixels(OIIO::string_view filepath,
   switch (type) {
     case IMAGE_DATA_TYPE_BYTE:
     case IMAGE_DATA_TYPE_BYTE4:
-      return load_pixels_oiio<TypeDesc::UINT8, uchar>(*this, in, (uchar *)pixels, flip_y);
+      return load_pixels_oiio<TypeDesc::UINT8, uchar>(
+          *this, in, (uchar *)pixels, flip_y, strided_rgba);
     case IMAGE_DATA_TYPE_USHORT:
     case IMAGE_DATA_TYPE_USHORT4:
-      return load_pixels_oiio<TypeDesc::USHORT, uint16_t>(*this, in, (uint16_t *)pixels, flip_y);
+      return load_pixels_oiio<TypeDesc::USHORT, uint16_t>(
+          *this, in, (uint16_t *)pixels, flip_y, strided_rgba);
     case IMAGE_DATA_TYPE_HALF:
     case IMAGE_DATA_TYPE_HALF4:
-      return load_pixels_oiio<TypeDesc::HALF, half>(*this, in, (half *)pixels, flip_y);
+      return load_pixels_oiio<TypeDesc::HALF, half>(
+          *this, in, (half *)pixels, flip_y, strided_rgba);
     case IMAGE_DATA_TYPE_FLOAT:
     case IMAGE_DATA_TYPE_FLOAT4:
-      return load_pixels_oiio<TypeDesc::FLOAT, float>(*this, in, (float *)pixels, flip_y);
+      return load_pixels_oiio<TypeDesc::FLOAT, float>(
+          *this, in, (float *)pixels, flip_y, strided_rgba);
     case IMAGE_DATA_TYPE_NANOVDB_FLOAT:
     case IMAGE_DATA_TYPE_NANOVDB_FLOAT3:
     case IMAGE_DATA_TYPE_NANOVDB_FLOAT4:
