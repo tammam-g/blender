@@ -1132,7 +1132,7 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
 /* Fresnel term setup functions. These get called after the distribution-specific setup functions
  * like bsdf_microfacet_ggx_setup. */
 
-ccl_device void bsdf_microfacet_setup_fresnel_conductor(KernelGlobals kg,
+ccl_device_spec_noinline void bsdf_microfacet_setup_fresnel_conductor(KernelGlobals kg,
                                                         ccl_private MicrofacetBsdf *bsdf,
                                                         const float3 wi,
                                                         ccl_private FresnelConductor *fresnel,
@@ -1147,7 +1147,7 @@ ccl_device void bsdf_microfacet_setup_fresnel_conductor(KernelGlobals kg,
   }
 }
 
-ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
+ccl_device_spec_noinline void bsdf_microfacet_setup_fresnel_generalized_schlick(
     KernelGlobals kg,
     ccl_private MicrofacetBsdf *bsdf,
     const float3 wi,
@@ -1190,7 +1190,7 @@ ccl_device void bsdf_microfacet_setup_fresnel_generalized_schlick(
   }
 }
 
-ccl_device void bsdf_microfacet_setup_fresnel_f82_tint(KernelGlobals kg,
+ccl_device_spec_noinline void bsdf_microfacet_setup_fresnel_f82_tint(KernelGlobals kg,
                                                        ccl_private MicrofacetBsdf *bsdf,
                                                        const float3 wi,
                                                        ccl_private FresnelF82Tint *fresnel,
@@ -1604,7 +1604,7 @@ ccl_device int bsdf_thin_glass_transmission_sample(KernelGlobals kg,
   return LABEL_TRANSMIT | LABEL_GLOSSY;
 }
 
-ccl_device FresnelCoeff bsdf_thin_glass_setup(KernelGlobals kg,
+ccl_device_spec_noinline FresnelCoeff bsdf_thin_glass_setup(KernelGlobals kg,
                                               ccl_private ShaderData *sd,
                                               const bool reflective,
                                               const bool refractive,
@@ -1642,7 +1642,7 @@ ccl_device_inline Spectrum slab_color_at_angle(const float3 color,
 }
 
 /* Set up coat BSDF, and return the coat albedo for layering. */
-ccl_device Spectrum bsdf_coat_setup(KernelGlobals kg,
+ccl_device_spec_noinline Spectrum bsdf_coat_setup(KernelGlobals kg,
                                     ccl_private ShaderData *sd,
                                     const PathRayVisibility ray_visibility,
                                     ccl_private Coat &coat)

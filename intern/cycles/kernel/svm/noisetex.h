@@ -402,29 +402,19 @@ ccl_device_noinline void svm_node_tex_noise(ccl_private float *ccl_restrict stac
   }
 }
 
-template<int dimensions, int noise_type, bool normalize, bool value_needed, bool color_needed>
-ccl_device_forceinline void svm_node_tex_noise_spec(
-    ccl_private float *ccl_restrict stack, const ccl_global SVMNodeTexNoise &ccl_restrict node)
+#ifdef __KERNEL_CUDA__
+template<int dimensions, int noise_type, bool normalize, bool color_needed>
+ccl_device_noinline_always float4 tex_noise_eval_spec(float3 vector,
+                                                      float w,
+                                                      float detail,
+                                                      float roughness,
+                                                      const float lacunarity,
+                                                      const float offset,
+                                                      const float gain,
+                                                      const float distortion)
 {
-  if constexpr (!value_needed && !color_needed) {
-    return;
-  }
-
-  float3 vector = stack_load_float3(stack, node.vector);
-  float w = stack_load(stack, node.w);
-  const float scale = stack_load(stack, node.scale);
-  float detail = stack_load(stack, node.detail);
-  float roughness = stack_load(stack, node.roughness);
-  const float lacunarity = stack_load(stack, node.lacunarity);
-  const float offset = stack_load(stack, node.offset);
-  const float gain = stack_load(stack, node.gain);
-  const float distortion = stack_load(stack, node.distortion);
-
   detail = clamp(detail, 0.0f, 15.0f);
   roughness = fmaxf(roughness, 0.0f);
-
-  vector *= scale;
-  w *= scale;
 
   float value = 0.0f;
   ccl_attr_maybe_unused float3 color = zero_float3();
@@ -535,12 +525,37 @@ ccl_device_forceinline void svm_node_tex_noise_spec(
     }
   }
 
+  return make_float4(color.x, color.y, color.z, value);
+}
+
+template<int dimensions, int noise_type, bool normalize, bool value_needed, bool color_needed>
+ccl_device_forceinline void svm_node_tex_noise_spec(
+    ccl_private float *ccl_restrict stack, const ccl_global SVMNodeTexNoise &ccl_restrict node)
+{
+  if constexpr (!value_needed && !color_needed) {
+    return;
+  }
+
+  const float3 vector = stack_load_float3(stack, node.vector);
+  const float w = stack_load(stack, node.w);
+  const float scale = stack_load(stack, node.scale);
+  const float detail = stack_load(stack, node.detail);
+  const float roughness = stack_load(stack, node.roughness);
+  const float lacunarity = stack_load(stack, node.lacunarity);
+  const float offset = stack_load(stack, node.offset);
+  const float gain = stack_load(stack, node.gain);
+  const float distortion = stack_load(stack, node.distortion);
+
+  const float4 out = tex_noise_eval_spec<dimensions, noise_type, normalize, color_needed>(
+      vector * scale, w * scale, detail, roughness, lacunarity, offset, gain, distortion);
+
   if constexpr (value_needed) {
-    stack_store_float(stack, node.value_offset, value);
+    stack_store_float(stack, node.value_offset, out.w);
   }
   if constexpr (color_needed) {
-    stack_store_float3(stack, node.color_offset, color);
+    stack_store_float3(stack, node.color_offset, make_float3(out.x, out.y, out.z));
   }
 }
+#endif /* __KERNEL_CUDA__ */
 
 CCL_NAMESPACE_END

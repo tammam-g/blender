@@ -1127,6 +1127,10 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   if (use_svm_jit) {
     global_defines += "#define __KERNEL_CUDA_SVM_JIT__\n";
   }
+  const bool outlined_noinline = use_svm_jit &&
+                                 (svm_jit.surface_unique > svm_jit.surface_inlined);
+  global_defines += string_printf("#define __KERNEL_SPEC_OUTLINED_NOINLINE__ %d\n",
+                                  outlined_noinline ? 1 : 0);
 #  ifdef WITH_NANOVDB
   if (spec_features & KERNEL_FEATURE_VOLUME) {
     global_defines += "#define WITH_NANOVDB\n";

@@ -63,6 +63,8 @@ template<typename T>
  * when the minimum toolkit version is increased. */
 #if defined(__KERNEL_CUDA__) && (__CUDA_ARCH__ >= 1000)
 ccl_device_inline
+#elif defined(__KERNEL_SPEC_OUTLINED_NOINLINE__) && __KERNEL_SPEC_OUTLINED_NOINLINE__
+ccl_device_noinline_always
 #else
 ccl_device_noinline
 #endif

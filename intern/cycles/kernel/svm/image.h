@@ -19,7 +19,7 @@
 
 CCL_NAMESPACE_BEGIN
 
-ccl_device float4 svm_image_texture(KernelGlobals kg,
+ccl_device_spec_noinline float4 svm_image_texture(KernelGlobals kg,
                                     ccl_private ShaderData *sd,
                                     const int id,
                                     const dual2 uv,

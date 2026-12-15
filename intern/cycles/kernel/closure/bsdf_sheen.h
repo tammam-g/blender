@@ -27,7 +27,7 @@ struct SheenBsdf {
 static_assert(sizeof(ShaderClosure) >= sizeof(SheenBsdf), "SheenBsdf is too large!");
 
 /* Set up sheen BSDF, and return the closure albedo for layering. */
-ccl_device Spectrum bsdf_sheen_setup(KernelGlobals kg,
+ccl_device_spec_noinline Spectrum bsdf_sheen_setup(KernelGlobals kg,
                                      ccl_private ShaderData *sd,
                                      const Spectrum weight,
                                      const float3 N,

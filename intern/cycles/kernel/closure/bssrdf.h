@@ -285,7 +285,7 @@ ccl_device_inline ccl_private Bssrdf *bssrdf_alloc(ccl_private ShaderData *sd, S
   return bssrdf;
 }
 
-ccl_device int bssrdf_setup(ccl_private ShaderData *sd,
+ccl_device_spec_noinline int bssrdf_setup(ccl_private ShaderData *sd,
                             ccl_private Bssrdf *bssrdf,
                             const uint32_t path_flag,
                             ClosureType type)

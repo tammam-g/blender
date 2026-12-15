@@ -889,7 +889,7 @@ ccl_device_inline Spectrum closure_albedo(KernelGlobals kg,
 
 /* Compute albedo used for layering this BSDF on top of another. The albedo is usually the
  * reflection albedo. */
-ccl_device_inline Spectrum closure_layer_albedo(KernelGlobals kg,
+ccl_device_spec_noinline Spectrum closure_layer_albedo(KernelGlobals kg,
                                                 const ccl_private ShaderData *sd,
                                                 const ccl_private ShaderClosure *sc)
 {

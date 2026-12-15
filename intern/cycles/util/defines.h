@@ -118,6 +118,13 @@
 #  define util_assert(statement)
 #endif
 
+#ifndef ccl_device_noinline_always
+#  define ccl_device_noinline_always ccl_device_noinline
+#endif
+#ifndef ccl_device_spec_noinline
+#  define ccl_device_spec_noinline ccl_device
+#endif
+
 #if (defined __KERNEL_METAL__) && (__METAL_VERSION__ >= 320)
 #  define __METAL_PRINTF__
 #endif
