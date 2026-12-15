@@ -14,6 +14,7 @@
 #include "blender/session.h"
 
 #include "util/half.h"
+#include "util/tbb.h"
 #include "util/types_float4.h"
 
 CCL_NAMESPACE_BEGIN
@@ -93,6 +94,24 @@ bool BlenderImageLoader::load_metadata(ImageMetaData &metadata,
   return true;
 }
 
+static void parallel_copy_bytes(void *dst_void, const void *src_void, const size_t total_bytes)
+{
+  constexpr size_t kParallelThreshold = 2 * 1024 * 1024;
+  constexpr size_t kSliceBytes = 512 * 1024;
+  if (total_bytes < kParallelThreshold) {
+    memcpy(dst_void, src_void, total_bytes);
+    return;
+  }
+  char *dst = static_cast<char *>(dst_void);
+  const char *src = static_cast<const char *>(src_void);
+  const size_t num_slices = (total_bytes + kSliceBytes - 1) / kSliceBytes;
+  parallel_for(static_cast<size_t>(0), num_slices, [&](const size_t s) {
+    const size_t off = s * kSliceBytes;
+    const size_t len = std::min(kSliceBytes, total_bytes - off);
+    memcpy(dst + off, src + off, len);
+  });
+}
+
 static void load_float_pixels(const blender::ImBuf *ibuf,
                               const ImageMetaData &metadata,
                               float *out_pixels)
@@ -104,19 +123,28 @@ static void load_float_pixels(const blender::ImBuf *ibuf,
 
   if (in_pixels && out_channels == in_channels) {
     /* Straight copy pixel data. */
-    memcpy(out_pixels, in_pixels, num_pixels * out_channels * sizeof(float));
+    parallel_copy_bytes(out_pixels, in_pixels, num_pixels * out_channels * sizeof(float));
   }
   else if (in_pixels && out_channels == 4) {
     /* Fill channels to 4. */
-    float *out_pixel = out_pixels;
-    const float *in_pixel = in_pixels;
-    for (size_t i = 0; i < num_pixels; i++) {
-      out_pixel[0] = in_pixel[0];
-      out_pixel[1] = (in_channels >= 2) ? in_pixel[1] : 0.0f;
-      out_pixel[2] = (in_channels >= 3) ? in_pixel[2] : 0.0f;
-      out_pixel[3] = (in_channels >= 4) ? in_pixel[3] : 1.0f;
-      out_pixel += out_channels;
-      in_pixel += in_channels;
+    auto run_range = [&](const size_t begin, const size_t end) {
+      float *out_pixel = out_pixels + begin * 4;
+      const float *in_pixel = in_pixels + begin * in_channels;
+      for (size_t i = begin; i < end; i++) {
+        out_pixel[0] = in_pixel[0];
+        out_pixel[1] = (in_channels >= 2) ? in_pixel[1] : 0.0f;
+        out_pixel[2] = (in_channels >= 3) ? in_pixel[2] : 0.0f;
+        out_pixel[3] = (in_channels >= 4) ? in_pixel[3] : 1.0f;
+        out_pixel += 4;
+        in_pixel += in_channels;
+      }
+    };
+    if (num_pixels >= 65536) {
+      parallel_for(blocked_range<size_t>(0, num_pixels, 65536),
+                   [&](const blocked_range<size_t> &r) { run_range(r.begin(), r.end()); });
+    }
+    else {
+      run_range(0, num_pixels);
     }
   }
   else {
@@ -145,12 +173,18 @@ static void load_half_pixels(const blender::ImBuf *ibuf,
 
   if (in_pixels) {
     /* Convert uchar to half. */
-    const uchar *in_pixel = in_pixels;
-    half *out_pixel = out_pixels;
-    for (size_t i = 0; i < num_pixels; i++) {
-      for (int c = 0; c < out_channels; c++, in_pixel++, out_pixel++) {
-        *out_pixel = float_to_half_image(util_image_cast_to_float(*in_pixel));
+    const size_t total_elems = num_pixels * out_channels;
+    auto run_range = [&](const size_t begin, const size_t end) {
+      for (size_t i = begin; i < end; i++) {
+        out_pixels[i] = float_to_half_image(util_image_cast_to_float(in_pixels[i]));
       }
+    };
+    if (total_elems >= 262144) {
+      parallel_for(blocked_range<size_t>(0, total_elems, 65536),
+                   [&](const blocked_range<size_t> &r) { run_range(r.begin(), r.end()); });
+    }
+    else {
+      run_range(0, total_elems);
     }
   }
   else {
@@ -177,7 +211,7 @@ static void load_byte_pixels(const blender::ImBuf *ibuf,
 
   if (in_pixels) {
     /* Straight copy pixel data. */
-    memcpy(out_pixels, in_pixels, num_pixels * in_channels * sizeof(unsigned char));
+    parallel_copy_bytes(out_pixels, in_pixels, num_pixels * in_channels * sizeof(unsigned char));
   }
   else {
     /* Missing or invalid pixel data. */

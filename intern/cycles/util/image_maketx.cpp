@@ -405,8 +405,12 @@ bool resolve_tx(const string &filepath,
                 const ImageAlphaType alpha_type,
                 const ImageFormatType format_type,
                 string &out_filepath,
-                ImageMetaData &out_metadata)
+                ImageMetaData &out_metadata,
+                bool *r_metadata_loaded)
 {
+  if (r_metadata_loaded) {
+    *r_metadata_loaded = false;
+  }
 
   /* Nothing to do if file doesn't even exist. */
   if (!path_is_file(filepath)) {
@@ -454,9 +458,14 @@ bool resolve_tx(const string &filepath,
 
   /* If it's already a tx, tiff or exr file, we can use it directly as well. But it's
    * preferable to use a Cycles native tx file for performance. */
-  if (out_metadata.oiio_load_metadata(filepath) && out_metadata.is_tx_file) {
-    out_filepath = filepath;
-    return true;
+  if (out_metadata.oiio_load_metadata(filepath)) {
+    if (r_metadata_loaded) {
+      *r_metadata_loaded = true;
+    }
+    if (out_metadata.is_tx_file) {
+      out_filepath = filepath;
+      return true;
+    }
   }
 
   return false;

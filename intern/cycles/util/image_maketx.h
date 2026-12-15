@@ -27,7 +27,8 @@ bool resolve_tx(const string &filepath,
                 const ImageAlphaType alpha_type,
                 const ImageFormatType format_type,
                 std::string &out_filepath,
-                ImageMetaData &out_metadata);
+                ImageMetaData &out_metadata,
+                bool *r_metadata_loaded = nullptr);
 
 bool make_tx(const string &filepath,
              const string &out_filepath,

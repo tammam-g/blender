@@ -1355,6 +1355,12 @@ void *CUDADevice::shared_to_device_pointer(const void *shared_pointer)
 void CUDADevice::copy_host_to_device(void *device_pointer, void *host_pointer, const size_t size)
 {
   wait_preload_kernels();
+  if (size >= 2 * 1024 * 1024) {
+    if (copy_host_to_device_fast((CUdeviceptr)device_pointer, host_pointer, size)) {
+      return;
+    }
+  }
+
   const CUDAContextScope scope(this);
 
   cuda_assert(cuMemcpyHtoD((CUdeviceptr)device_pointer, host_pointer, size));
@@ -1444,22 +1450,12 @@ void CUDADevice::mem_copy_from(
       (char *)mem.host_pointer + offset, (CUdeviceptr)mem.device_pointer + offset, size));
 }
 
-bool CUDADevice::copy_device_ptr_to_host_fast(void *host_dst,
-                                              device_ptr device_src,
-                                              size_t num_bytes)
+bool CUDADevice::ensure_pinned_staging_locked()
 {
-  if (num_bytes == 0) {
-    return true;
-  }
-  if (!host_dst || !device_src) {
-    return false;
-  }
-
-  const CUDAContextScope scope(this);
-
   constexpr size_t kChunkBytes = 4 * 1024 * 1024;
   if (!pinned_d2h_stream_) {
-    if (cuStreamCreate(&pinned_d2h_stream_, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) {
+    /* Use CU_STREAM_DEFAULT so transfers are properly ordered with default-stream callers. */
+    if (cuStreamCreate(&pinned_d2h_stream_, CU_STREAM_DEFAULT) != CUDA_SUCCESS) {
       return false;
     }
   }
@@ -1475,6 +1471,154 @@ bool CUDADevice::copy_device_ptr_to_host_fast(void *host_dst,
       }
       pinned_d2h_chunk_bytes_ = kChunkBytes;
     }
+  }
+  return true;
+}
+
+static void parallel_memcpy(void *dst_void, const void *src_void, const size_t bytes)
+{
+  constexpr size_t kSliceBytes = 256 * 1024;
+  if (bytes <= kSliceBytes) {
+    memcpy(dst_void, src_void, bytes);
+    return;
+  }
+  char *dst = static_cast<char *>(dst_void);
+  const char *src = static_cast<const char *>(src_void);
+  const size_t num_slices = (bytes + kSliceBytes - 1) / kSliceBytes;
+  parallel_for(static_cast<size_t>(0), num_slices, [&](const size_t s) {
+    const size_t s_off = s * kSliceBytes;
+    const size_t s_len = min(kSliceBytes, bytes - s_off);
+    memcpy(dst + s_off, src + s_off, s_len);
+  });
+}
+
+bool CUDADevice::copy_host_to_device_fast(CUdeviceptr device_dst,
+                                          const void *host_src,
+                                          size_t num_bytes)
+{
+  if (num_bytes == 0) {
+    return true;
+  }
+  if (!host_src || !device_dst) {
+    return false;
+  }
+
+  const thread_scoped_lock staging_lock(pinned_staging_mutex_);
+  const CUDAContextScope scope(this);
+
+  if (!ensure_pinned_staging_locked()) {
+    return false;
+  }
+
+  const size_t chunk_bytes = pinned_d2h_chunk_bytes_;
+  const size_t num_chunks = (num_bytes + chunk_bytes - 1) / chunk_bytes;
+  const char *src_bytes = static_cast<const char *>(host_src);
+
+  for (size_t c = 0; c < num_chunks; ++c) {
+    const size_t offset = c * chunk_bytes;
+    const size_t bytes = min(chunk_bytes, num_bytes - offset);
+    const int slot = static_cast<int>(c & 1);
+    if (c >= 2) {
+      if (cuEventSynchronize(pinned_d2h_events_[slot]) != CUDA_SUCCESS) {
+        return false;
+      }
+    }
+    parallel_memcpy(pinned_d2h_buf_[slot], src_bytes + offset, bytes);
+    if (cuMemcpyHtoDAsync(device_dst + offset, pinned_d2h_buf_[slot], bytes, pinned_d2h_stream_) !=
+        CUDA_SUCCESS)
+    {
+      return false;
+    }
+    if (cuEventRecord(pinned_d2h_events_[slot], pinned_d2h_stream_) != CUDA_SUCCESS) {
+      return false;
+    }
+  }
+
+  const int last_slot = static_cast<int>((num_chunks - 1) & 1);
+  return cuEventSynchronize(pinned_d2h_events_[last_slot]) == CUDA_SUCCESS;
+}
+
+bool CUDADevice::copy_host_to_device_2d_fast(CUdeviceptr device_dst,
+                                             size_t dst_pitch,
+                                             const void *host_src,
+                                             size_t src_pitch,
+                                             size_t height)
+{
+  if (height == 0 || src_pitch == 0) {
+    return true;
+  }
+  if (src_pitch == dst_pitch) {
+    return copy_host_to_device_fast(device_dst, host_src, src_pitch * height);
+  }
+  if (!host_src || !device_dst) {
+    return false;
+  }
+
+  const thread_scoped_lock staging_lock(pinned_staging_mutex_);
+  const CUDAContextScope scope(this);
+
+  if (!ensure_pinned_staging_locked()) {
+    return false;
+  }
+
+  const size_t chunk_bytes = pinned_d2h_chunk_bytes_;
+  if (src_pitch > chunk_bytes) {
+    return false;
+  }
+
+  const size_t rows_per_chunk = max<size_t>(1, chunk_bytes / src_pitch);
+  const char *src_bytes = static_cast<const char *>(host_src);
+  size_t chunk_idx = 0;
+
+  for (size_t y = 0; y < height; y += rows_per_chunk, ++chunk_idx) {
+    const size_t rows = min(rows_per_chunk, height - y);
+    const size_t bytes = rows * src_pitch;
+    const int slot = static_cast<int>(chunk_idx & 1);
+    if (chunk_idx >= 2) {
+      if (cuEventSynchronize(pinned_d2h_events_[slot]) != CUDA_SUCCESS) {
+        return false;
+      }
+    }
+    parallel_memcpy(pinned_d2h_buf_[slot], src_bytes + y * src_pitch, bytes);
+
+    CUDA_MEMCPY2D param;
+    memset(&param, 0, sizeof(param));
+    param.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    param.dstDevice = device_dst + y * dst_pitch;
+    param.dstPitch = dst_pitch;
+    param.srcMemoryType = CU_MEMORYTYPE_HOST;
+    param.srcHost = pinned_d2h_buf_[slot];
+    param.srcPitch = src_pitch;
+    param.WidthInBytes = src_pitch;
+    param.Height = rows;
+    if (cuMemcpy2DAsync(&param, pinned_d2h_stream_) != CUDA_SUCCESS) {
+      return false;
+    }
+    if (cuEventRecord(pinned_d2h_events_[slot], pinned_d2h_stream_) != CUDA_SUCCESS) {
+      return false;
+    }
+  }
+
+  const int last_slot = static_cast<int>((chunk_idx - 1) & 1);
+  return cuEventSynchronize(pinned_d2h_events_[last_slot]) == CUDA_SUCCESS;
+}
+
+bool CUDADevice::copy_device_ptr_to_host_fast(void *host_dst,
+                                              device_ptr device_src,
+                                              size_t num_bytes)
+{
+  if (num_bytes == 0) {
+    return true;
+  }
+  if (!host_dst || !device_src) {
+    return false;
+  }
+
+  const thread_scoped_lock staging_lock(pinned_staging_mutex_);
+  const CUDAContextScope scope(this);
+
+  if (!ensure_pinned_staging_locked()) {
+    return false;
   }
 
   const size_t chunk_bytes = pinned_d2h_chunk_bytes_;
@@ -1499,20 +1643,7 @@ bool CUDADevice::copy_device_ptr_to_host_fast(void *host_dst,
     const size_t offset = c * chunk_bytes;
     const size_t bytes = min(chunk_bytes, num_bytes - offset);
     const int slot = static_cast<int>(c & 1);
-    const char *src = static_cast<const char *>(pinned_d2h_buf_[slot]);
-    char *dst = dst_bytes + offset;
-    constexpr size_t kSliceBytes = 256 * 1024;
-    if (bytes <= kSliceBytes) {
-      memcpy(dst, src, bytes);
-    }
-    else {
-      const size_t num_slices = (bytes + kSliceBytes - 1) / kSliceBytes;
-      parallel_for(static_cast<size_t>(0), num_slices, [&](const size_t s) {
-        const size_t s_off = s * kSliceBytes;
-        const size_t s_len = min(kSliceBytes, bytes - s_off);
-        memcpy(dst + s_off, src + s_off, s_len);
-      });
-    }
+    parallel_memcpy(dst_bytes + offset, pinned_d2h_buf_[slot], bytes);
   };
 
   if (!enqueue_chunk(0)) {
@@ -1760,8 +1891,14 @@ void CUDADevice::image_alloc(device_image &mem)
     }
 
     if (!(mem.is_shared(this) && mem.host_pointer == mem.shared_pointer)) {
-      const CUDA_MEMCPY2D param = tex_2d_copy_param(mem, pitch_alignment);
-      cuda_assert(cuMemcpy2DUnaligned(&param));
+      const size_t src_pitch = tex_src_pitch(mem);
+      if (src_pitch * mem.data_height < 2 * 1024 * 1024 ||
+          !copy_host_to_device_2d_fast(
+              mem.device_pointer, dst_pitch, mem.host_pointer, src_pitch, mem.data_height))
+      {
+        const CUDA_MEMCPY2D param = tex_2d_copy_param(mem, pitch_alignment);
+        cuda_assert(cuMemcpy2DUnaligned(&param));
+      }
     }
   }
   else {
@@ -1772,7 +1909,11 @@ void CUDADevice::image_alloc(device_image &mem)
     }
 
     if (!(mem.is_shared(this) && mem.host_pointer == mem.shared_pointer)) {
-      cuda_assert(cuMemcpyHtoD(mem.device_pointer, mem.host_pointer, mem.memory_size()));
+      if (mem.memory_size() < 2 * 1024 * 1024 ||
+          !copy_host_to_device_fast(mem.device_pointer, mem.host_pointer, mem.memory_size()))
+      {
+        cuda_assert(cuMemcpyHtoD(mem.device_pointer, mem.host_pointer, mem.memory_size()));
+      }
     }
   }
 
@@ -1848,9 +1989,16 @@ void CUDADevice::image_copy_to(device_image &mem)
   else if (!(mem.is_shared(this) && mem.host_pointer == mem.shared_pointer)) {
     /* Resident and fully allocated, only copy. */
     if (mem.data_height > 0) {
-      CUDAContextScope scope(this);
-      const CUDA_MEMCPY2D param = tex_2d_copy_param(mem, pitch_alignment);
-      cuda_assert(cuMemcpy2DUnaligned(&param));
+      const size_t src_pitch = tex_src_pitch(mem);
+      const size_t dst_pitch = align_up(src_pitch, pitch_alignment);
+      if (src_pitch * mem.data_height < 2 * 1024 * 1024 ||
+          !copy_host_to_device_2d_fast(
+              mem.device_pointer, dst_pitch, mem.host_pointer, src_pitch, mem.data_height))
+      {
+        CUDAContextScope scope(this);
+        const CUDA_MEMCPY2D param = tex_2d_copy_param(mem, pitch_alignment);
+        cuda_assert(cuMemcpy2DUnaligned(&param));
+      }
     }
     else {
       generic_copy_to(mem);

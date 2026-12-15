@@ -39,6 +39,8 @@ bool OIIOImageLoader::load_metadata(ImageMetaData &metadata,
   /* Metadata may be loaded again after cancelling, start from the original file. */
   texture_cache_filepath_.clear();
 
+  bool metadata_loaded = false;
+
   if (params.use_texture_cache) {
     const std::string &filepath = get_filepath();
     const bool found = resolve_tx(filepath,
@@ -47,7 +49,8 @@ bool OIIOImageLoader::load_metadata(ImageMetaData &metadata,
                                   params.alpha_type,
                                   IMAGE_FORMAT_PLAIN,
                                   texture_cache_filepath_,
-                                  metadata);
+                                  metadata,
+                                  &metadata_loaded);
 
     if (found) {
       return true;
@@ -63,13 +66,17 @@ bool OIIOImageLoader::load_metadata(ImageMetaData &metadata,
         return cancelled;
       };
 
-      if (!make_tx(filepath,
-                   texture_cache_filepath_,
-                   params.colorspace,
-                   params.alpha_type,
-                   IMAGE_FORMAT_PLAIN,
-                   cancel))
+      if (make_tx(filepath,
+                  texture_cache_filepath_,
+                  params.colorspace,
+                  params.alpha_type,
+                  IMAGE_FORMAT_PLAIN,
+                  cancel))
       {
+        /* Generated tx file has different metadata than the source file. */
+        metadata_loaded = false;
+      }
+      else {
         texture_cache_filepath_.clear();
         if (cancelled) {
           params.metadata_incomplete = true;
@@ -82,6 +89,10 @@ bool OIIOImageLoader::load_metadata(ImageMetaData &metadata,
     else {
       texture_cache_filepath_.clear();
     }
+  }
+
+  if (metadata_loaded) {
+    return true;
   }
 
   if (!metadata.oiio_load_metadata(get_filepath())) {

@@ -18,6 +18,7 @@
 #include "util/log.h"
 #include "util/param.h"
 #include "util/path.h"
+#include "util/tbb.h"
 #include "util/types_image.h"
 
 CCL_NAMESPACE_BEGIN
@@ -538,27 +539,70 @@ static void conform_pixels_to_metadata_type(const ImageMetaData &metadata,
       }
     }
 
-    /* Associate alpha, after conversion to RGBA so it works for
-     * grayscale + alpha too. */
-    if (metadata.is_unassociated_alpha && channels != 3) {
-      for (int64_t j = 0; j < height; j++) {
-        StorageType *pixel = pixels + j * out_y_stride;
-        for (int64_t i = 0; i < width; i++, pixel += 4) {
-          const StorageType alpha = pixel[3];
-          pixel[0] = util_image_multiply_native(pixel[0], alpha);
-          pixel[1] = util_image_multiply_native(pixel[1], alpha);
-          pixel[2] = util_image_multiply_native(pixel[2], alpha);
+    /* Associate alpha and/or ignore alpha (parallelized for large images, fused when both apply). */
+    const bool do_assoc = metadata.is_unassociated_alpha && channels != 3;
+    const bool do_ignore = metadata.ignore_alpha;
+    const bool use_parallel = (width * height >= 65536 && height >= 64);
+
+    if (do_assoc && do_ignore) {
+      auto run_rows = [&](const int64_t j_begin, const int64_t j_end) {
+        for (int64_t j = j_begin; j < j_end; j++) {
+          StorageType *pixel = pixels + j * out_y_stride;
+          for (int64_t i = 0; i < width; i++, pixel += 4) {
+            const StorageType alpha = pixel[3];
+            pixel[0] = util_image_multiply_native(pixel[0], alpha);
+            pixel[1] = util_image_multiply_native(pixel[1], alpha);
+            pixel[2] = util_image_multiply_native(pixel[2], alpha);
+            pixel[3] = one;
+          }
         }
+      };
+      if (use_parallel) {
+        parallel_for(blocked_range<int64_t>(0, height, 64), [&](const blocked_range<int64_t> &r) {
+          run_rows(r.begin(), r.end());
+        });
+      }
+      else {
+        run_rows(0, height);
       }
     }
-
-    /* Disable alpha if requested by the user. */
-    if (metadata.ignore_alpha) {
-      for (int64_t j = 0; j < height; j++) {
-        StorageType *out_pixels = pixels + j * out_y_stride;
-        for (int64_t i = 0; i < width; i++) {
-          out_pixels[i * 4 + 3] = one;
+    else if (do_assoc) {
+      auto run_rows = [&](const int64_t j_begin, const int64_t j_end) {
+        for (int64_t j = j_begin; j < j_end; j++) {
+          StorageType *pixel = pixels + j * out_y_stride;
+          for (int64_t i = 0; i < width; i++, pixel += 4) {
+            const StorageType alpha = pixel[3];
+            pixel[0] = util_image_multiply_native(pixel[0], alpha);
+            pixel[1] = util_image_multiply_native(pixel[1], alpha);
+            pixel[2] = util_image_multiply_native(pixel[2], alpha);
+          }
         }
+      };
+      if (use_parallel) {
+        parallel_for(blocked_range<int64_t>(0, height, 64), [&](const blocked_range<int64_t> &r) {
+          run_rows(r.begin(), r.end());
+        });
+      }
+      else {
+        run_rows(0, height);
+      }
+    }
+    else if (do_ignore) {
+      auto run_rows = [&](const int64_t j_begin, const int64_t j_end) {
+        for (int64_t j = j_begin; j < j_end; j++) {
+          StorageType *out_pixels = pixels + j * out_y_stride;
+          for (int64_t i = 0; i < width; i++) {
+            out_pixels[i * 4 + 3] = one;
+          }
+        }
+      };
+      if (use_parallel) {
+        parallel_for(blocked_range<int64_t>(0, height, 64), [&](const blocked_range<int64_t> &r) {
+          run_rows(r.begin(), r.end());
+        });
+      }
+      else {
+        run_rows(0, height);
       }
     }
   }
@@ -583,29 +627,50 @@ static void conform_pixels_to_metadata_type(const ImageMetaData &metadata,
     /* For RGBA buffers we put all channels to 0 if either of them is not
      * finite. This way we avoid possible artifacts caused by fully changed
      * hue. */
+    const bool use_parallel = (width * height >= 65536 && height >= 64);
     if (is_rgba) {
-      for (int64_t j = 0; j < height; j++) {
-        StorageType *pixel = pixels + j * out_y_stride;
-        for (int64_t i = 0; i < width; i++, pixel += 4) {
-          if (!util_image_is_finite(pixel[0]) || !util_image_is_finite(pixel[1]) ||
-              !util_image_is_finite(pixel[2]) || !util_image_is_finite(pixel[3]))
-          {
-            pixel[0] = 0;
-            pixel[1] = 0;
-            pixel[2] = 0;
-            pixel[3] = 0;
+      auto run_rows = [&](const int64_t j_begin, const int64_t j_end) {
+        for (int64_t j = j_begin; j < j_end; j++) {
+          StorageType *pixel = pixels + j * out_y_stride;
+          for (int64_t i = 0; i < width; i++, pixel += 4) {
+            if (!util_image_is_finite(pixel[0]) || !util_image_is_finite(pixel[1]) ||
+                !util_image_is_finite(pixel[2]) || !util_image_is_finite(pixel[3]))
+            {
+              pixel[0] = 0;
+              pixel[1] = 0;
+              pixel[2] = 0;
+              pixel[3] = 0;
+            }
           }
         }
+      };
+      if (use_parallel) {
+        parallel_for(blocked_range<int64_t>(0, height, 64), [&](const blocked_range<int64_t> &r) {
+          run_rows(r.begin(), r.end());
+        });
+      }
+      else {
+        run_rows(0, height);
       }
     }
     else {
-      for (int64_t j = 0; j < height; j++) {
-        StorageType *pixel = pixels + j * out_y_stride;
-        for (int64_t i = 0; i < width; i++, pixel++) {
-          if (!util_image_is_finite(pixel[0])) {
-            pixel[0] = 0;
+      auto run_rows = [&](const int64_t j_begin, const int64_t j_end) {
+        for (int64_t j = j_begin; j < j_end; j++) {
+          StorageType *pixel = pixels + j * out_y_stride;
+          for (int64_t i = 0; i < width; i++, pixel++) {
+            if (!util_image_is_finite(pixel[0])) {
+              pixel[0] = 0;
+            }
           }
         }
+      };
+      if (use_parallel) {
+        parallel_for(blocked_range<int64_t>(0, height, 64), [&](const blocked_range<int64_t> &r) {
+          run_rows(r.begin(), r.end());
+        });
+      }
+      else {
+        run_rows(0, height);
       }
     }
   }

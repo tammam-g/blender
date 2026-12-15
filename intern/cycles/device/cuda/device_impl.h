@@ -125,6 +125,15 @@ class CUDADevice : public GPUDevice {
   int get_max_num_threads_per_multiprocessor();
 
  protected:
+  bool ensure_pinned_staging_locked();
+  bool copy_host_to_device_fast(CUdeviceptr device_dst, const void *host_src, size_t num_bytes);
+  bool copy_host_to_device_2d_fast(CUdeviceptr device_dst,
+                                   size_t dst_pitch,
+                                   const void *host_src,
+                                   size_t src_pitch,
+                                   size_t height);
+
+  thread_mutex pinned_staging_mutex_;
   CUstream pinned_d2h_stream_ = nullptr;
   CUevent pinned_d2h_events_[2] = {nullptr, nullptr};
   void *pinned_d2h_buf_[2] = {nullptr, nullptr};

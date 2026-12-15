@@ -131,15 +131,16 @@ device_image &ImageCache::alloc_full(Device &device,
                                      const int64_t height,
                                      uint &image_info_id)
 {
+  /* Allocate host buffer outside device_mutex so parallel image loaders do not serialize. */
+  unique_ptr<DeviceImage> img = make_unique<DeviceImage>(
+      &device, "full_image", 0, type, interpolation, extension);
+  img->occupancy = ~uint64_t(0);
+  img->alloc(width, height);
+
   thread_scoped_lock device_lock(device_mutex);
 
   image_info_id = images.size();
-
-  unique_ptr<DeviceImage> img = make_unique<DeviceImage>(
-      &device, "full_image", image_info_id, type, interpolation, extension);
-
-  img->occupancy = ~uint64_t(0);
-  img->alloc(width, height);
+  img->image_info_id = image_info_id;
 
   images.push_back(std::move(img));
 
