@@ -17,6 +17,7 @@
 #  include "kernel/sample/lcg.h"
 #  include "kernel/tables.h"
 
+#  define __KERNEL_SPEC_COMPACT_STATES__
 #  include "kernel/integrator/state.h"
 #  include "kernel/integrator/state_flow.h"
 #  include "kernel/integrator/state_util.h"
@@ -136,6 +137,44 @@ ccl_gpu_spec_kernel(GPU_SPEC_SURFACE_BLOCK_THREADS, GPU_SPEC_SURFACE_MIN_BLOCKS)
   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
     ccl_gpu_kernel_call(integrator_shade_surface(nullptr, state, render_buffer));
+  }
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_spec_kernel(GPU_SPEC_OTHER_BLOCK_THREADS, GPU_SPEC_OTHER_MIN_BLOCKS)
+    ccl_gpu_kernel_signature(integrator_compact_states,
+                             const ccl_global int *active_terminated_states,
+                             const int active_states_offset,
+                             const int terminated_states_offset,
+                             const ccl_global int *num_compact_states)
+{
+  const int global_index = ccl_gpu_global_id_x();
+  const int work_size = *num_compact_states;
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int from_state = active_terminated_states[active_states_offset + global_index];
+    const int to_state = active_terminated_states[terminated_states_offset + global_index];
+
+    ccl_gpu_kernel_call(integrator_state_move(nullptr, to_state, from_state));
+  }
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_spec_kernel(GPU_SPEC_OTHER_BLOCK_THREADS, GPU_SPEC_OTHER_MIN_BLOCKS)
+    ccl_gpu_kernel_signature(integrator_compact_shadow_states,
+                             const ccl_global int *active_terminated_states,
+                             const int active_states_offset,
+                             const int terminated_states_offset,
+                             const ccl_global int *num_compact_states)
+{
+  const int global_index = ccl_gpu_global_id_x();
+  const int work_size = *num_compact_states;
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int from_state = active_terminated_states[active_states_offset + global_index];
+    const int to_state = active_terminated_states[terminated_states_offset + global_index];
+
+    ccl_gpu_kernel_call(integrator_shadow_state_move(nullptr, to_state, from_state));
   }
 }
 ccl_gpu_kernel_postfix

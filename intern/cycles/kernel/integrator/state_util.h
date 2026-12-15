@@ -479,10 +479,74 @@ ccl_device_forceinline Spectrum integrator_state_read_mnee_throughput(ConstInteg
 #endif /* __MNEE__ */
 
 #if defined(__KERNEL_GPU__)
+#  define KERNEL_STRUCT_BEGIN(name)
+#  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
+    struct StateFieldTag_##parent_struct##_packed {};
+#  define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
+    struct StateFieldTag_##parent_struct##_##name {};
+#  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
+#  define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
+#  define KERNEL_STRUCT_END(name)
+#  define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size)
+#  define KERNEL_STRUCT_VOLUME_STACK_SIZE 1
+#  include "kernel/integrator/state_template.h"
+#  include "kernel/integrator/shadow_state_template.h"
+#  undef KERNEL_STRUCT_BEGIN
+#  undef KERNEL_STRUCT_BEGIN_PACKED
+#  undef KERNEL_STRUCT_MEMBER
+#  undef KERNEL_STRUCT_MEMBER_PACKED
+#  undef KERNEL_STRUCT_ARRAY_MEMBER
+#  undef KERNEL_STRUCT_END
+#  undef KERNEL_STRUCT_END_ARRAY
+#  undef KERNEL_STRUCT_VOLUME_STACK_SIZE
+
+template<typename Tag>
+ccl_device_forceinline bool state_field_uniform_active(Tag /*tag*/,
+                                                       const bool /*has_volume*/,
+                                                       const bool /*has_mnee*/)
+{
+  return true;
+}
+
+ccl_device_forceinline bool state_field_uniform_active(StateFieldTag_path_volume_bounce /*tag*/,
+                                                       const bool has_volume,
+                                                       const bool /*has_mnee*/)
+{
+  return has_volume;
+}
+ccl_device_forceinline bool state_field_uniform_active(
+    StateFieldTag_path_volume_bounds_bounce /*tag*/,
+    const bool has_volume,
+    const bool /*has_mnee*/)
+{
+  return has_volume;
+}
+ccl_device_forceinline bool state_field_uniform_active(StateFieldTag_path_optical_depth /*tag*/,
+                                                       const bool has_volume,
+                                                       const bool /*has_mnee*/)
+{
+  return has_volume;
+}
+ccl_device_forceinline bool state_field_uniform_active(StateFieldTag_path_mnee /*tag*/,
+                                                       const bool /*has_volume*/,
+                                                       const bool has_mnee)
+{
+  return has_mnee;
+}
+ccl_device_forceinline bool state_field_uniform_active(
+    StateFieldTag_shadow_path_volume_bounds_bounce /*tag*/,
+    const bool has_volume,
+    const bool /*has_mnee*/)
+{
+  return has_volume;
+}
+
 ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
                                                   ConstIntegratorState to_state,
                                                   ConstIntegratorState state)
 {
+  const bool has_volume = (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0;
+  const bool has_mnee = (kernel_data.kernel_features & KERNEL_FEATURE_MNEE) != 0;
   int index;
 
   /* Rely on the compiler to optimize out unused assignments and `while(false)`'s. */
@@ -491,11 +555,25 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
     index = 0; \
     do {
 
-#  define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
-    if (kernel_integrator_state.parent_struct.name != nullptr) { \
-      kernel_integrator_state.parent_struct.name[to_state] = \
-          kernel_integrator_state.parent_struct.name[state]; \
-    }
+#  ifdef __KERNEL_SPEC_COMPACT_STATES__
+#    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
+      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features) && \
+          state_field_uniform_active( \
+              StateFieldTag_##parent_struct##_##name{}, has_volume, has_mnee)) \
+      { \
+        kernel_integrator_state.parent_struct.name[to_state] = \
+            kernel_integrator_state.parent_struct.name[state]; \
+      }
+#  else
+#    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
+      if (state_field_uniform_active( \
+              StateFieldTag_##parent_struct##_##name{}, has_volume, has_mnee) && \
+          kernel_integrator_state.parent_struct.name != nullptr) \
+      { \
+        kernel_integrator_state.parent_struct.name[to_state] = \
+            kernel_integrator_state.parent_struct.name[state]; \
+      }
+#  endif
 
 #  ifdef __INTEGRATOR_GPU_PACKED_STATE__
 #    define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
@@ -507,11 +585,19 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
 #    define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #  endif
 
-#  define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
-    if (kernel_integrator_state.parent_struct[index].name != nullptr) { \
-      kernel_integrator_state.parent_struct[index].name[to_state] = \
-          kernel_integrator_state.parent_struct[index].name[state]; \
-    }
+#  ifdef __KERNEL_SPEC_COMPACT_STATES__
+#    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
+      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features)) { \
+        kernel_integrator_state.parent_struct[index].name[to_state] = \
+            kernel_integrator_state.parent_struct[index].name[state]; \
+      }
+#  else
+#    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
+      if (kernel_integrator_state.parent_struct[index].name != nullptr) { \
+        kernel_integrator_state.parent_struct[index].name[to_state] = \
+            kernel_integrator_state.parent_struct[index].name[state]; \
+      }
+#  endif
 
 #  define KERNEL_STRUCT_END(name) \
     } \
@@ -547,7 +633,9 @@ ccl_device_inline void integrator_state_move(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
 
 #  ifdef __MNEE__
-  if (INTEGRATOR_STATE(to_state, path, mnee) & PATH_MNEE_SAMPLED) {
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MNEE) &&
+      (INTEGRATOR_STATE(to_state, path, mnee) & PATH_MNEE_SAMPLED))
+  {
     const IntegratorShadowState slot = INTEGRATOR_STATE(to_state, path, mnee_shadow_state);
     integrator_state_write_mnee_shadow_owner(slot, to_state);
   }
@@ -558,6 +646,8 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
                                                          ConstIntegratorShadowState to_state,
                                                          ConstIntegratorShadowState state)
 {
+  const bool has_volume = (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0;
+  const bool has_mnee = (kernel_data.kernel_features & KERNEL_FEATURE_MNEE) != 0;
   int index;
 
   /* Rely on the compiler to optimize out unused assignments and `while(false)`'s. */
@@ -566,11 +656,25 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
     index = 0; \
     do {
 
-#  define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
-    if (kernel_integrator_state.parent_struct.name != nullptr) { \
-      kernel_integrator_state.parent_struct.name[to_state] = \
-          kernel_integrator_state.parent_struct.name[state]; \
-    }
+#  ifdef __KERNEL_SPEC_COMPACT_STATES__
+#    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
+      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features) && \
+          state_field_uniform_active( \
+              StateFieldTag_##parent_struct##_##name{}, has_volume, has_mnee)) \
+      { \
+        kernel_integrator_state.parent_struct.name[to_state] = \
+            kernel_integrator_state.parent_struct.name[state]; \
+      }
+#  else
+#    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
+      if (state_field_uniform_active( \
+              StateFieldTag_##parent_struct##_##name{}, has_volume, has_mnee) && \
+          kernel_integrator_state.parent_struct.name != nullptr) \
+      { \
+        kernel_integrator_state.parent_struct.name[to_state] = \
+            kernel_integrator_state.parent_struct.name[state]; \
+      }
+#  endif
 
 #  ifdef __INTEGRATOR_GPU_PACKED_STATE__
 #    define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
@@ -582,11 +686,19 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
 #    define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #  endif
 
-#  define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
-    if (kernel_integrator_state.parent_struct[index].name != nullptr) { \
-      kernel_integrator_state.parent_struct[index].name[to_state] = \
-          kernel_integrator_state.parent_struct[index].name[state]; \
-    }
+#  ifdef __KERNEL_SPEC_COMPACT_STATES__
+#    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
+      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features)) { \
+        kernel_integrator_state.parent_struct[index].name[to_state] = \
+            kernel_integrator_state.parent_struct[index].name[state]; \
+      }
+#  else
+#    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
+      if (kernel_integrator_state.parent_struct[index].name != nullptr) { \
+        kernel_integrator_state.parent_struct[index].name[to_state] = \
+            kernel_integrator_state.parent_struct[index].name[state]; \
+      }
+#  endif
 
 #  define KERNEL_STRUCT_END(name) \
     } \
@@ -622,8 +734,9 @@ ccl_device_inline void integrator_shadow_state_move(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, shadow_path, queued_kernel) = 0;
 
 #  ifdef __MNEE__
-  if (INTEGRATOR_STATE(to_state, shadow_path, queued_kernel) ==
-      DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING)
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MNEE) &&
+      INTEGRATOR_STATE(to_state, shadow_path, queued_kernel) ==
+          DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING)
   {
     const IntegratorState main_state = integrator_state_read_mnee_shadow_owner(to_state);
     INTEGRATOR_STATE_WRITE(main_state, path, mnee_shadow_state) = (int)to_state;

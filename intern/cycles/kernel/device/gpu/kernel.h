@@ -646,23 +646,22 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_ACTIVE_INDEX_DEFAULT_BLOCK_SIZE)
                              ccl_global int *num_indices,
                              const int num_active_paths)
 {
-  ccl_gpu_kernel_lambda((state >= num_active_paths) &&
-                            (INTEGRATOR_STATE(state, path, queued_kernel) != 0),
-                        int num_active_paths);
-  ccl_gpu_kernel_lambda_pass.num_active_paths = num_active_paths;
+  ccl_gpu_kernel_lambda(INTEGRATOR_STATE(state, path, queued_kernel) != 0);
 
-  gpu_parallel_active_index_array(num_states, indices, num_indices, ccl_gpu_kernel_lambda_pass);
+  gpu_parallel_active_index_array(
+      num_states, indices, num_indices, ccl_gpu_kernel_lambda_pass, num_active_paths);
 }
 ccl_gpu_kernel_postfix
 
-ccl_gpu_kernel_threads(GPU_PARALLEL_SORTED_INDEX_DEFAULT_BLOCK_SIZE)
+ccl_gpu_kernel_threads(GPU_PARALLEL_ACTIVE_INDEX_DEFAULT_BLOCK_SIZE)
     ccl_gpu_kernel_signature(integrator_compact_states,
                              const ccl_global int *active_terminated_states,
                              const int active_states_offset,
                              const int terminated_states_offset,
-                             const int work_size)
+                             const ccl_global int *num_compact_states)
 {
   const int global_index = ccl_gpu_global_id_x();
+  const int work_size = *num_compact_states;
 
   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
     const int from_state = active_terminated_states[active_states_offset + global_index];
@@ -680,23 +679,22 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_ACTIVE_INDEX_DEFAULT_BLOCK_SIZE)
                              ccl_global int *num_indices,
                              const int num_active_paths)
 {
-  ccl_gpu_kernel_lambda((state >= num_active_paths) &&
-                            (INTEGRATOR_STATE(state, shadow_path, queued_kernel) != 0),
-                        int num_active_paths);
-  ccl_gpu_kernel_lambda_pass.num_active_paths = num_active_paths;
+  ccl_gpu_kernel_lambda(INTEGRATOR_STATE(state, shadow_path, queued_kernel) != 0);
 
-  gpu_parallel_active_index_array(num_states, indices, num_indices, ccl_gpu_kernel_lambda_pass);
+  gpu_parallel_active_index_array(
+      num_states, indices, num_indices, ccl_gpu_kernel_lambda_pass, num_active_paths);
 }
 ccl_gpu_kernel_postfix
 
-ccl_gpu_kernel_threads(GPU_PARALLEL_SORTED_INDEX_DEFAULT_BLOCK_SIZE)
+ccl_gpu_kernel_threads(GPU_PARALLEL_ACTIVE_INDEX_DEFAULT_BLOCK_SIZE)
     ccl_gpu_kernel_signature(integrator_compact_shadow_states,
                              const ccl_global int *active_terminated_states,
                              const int active_states_offset,
                              const int terminated_states_offset,
-                             const int work_size)
+                             const ccl_global int *num_compact_states)
 {
   const int global_index = ccl_gpu_global_id_x();
+  const int work_size = *num_compact_states;
 
   if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
     const int from_state = active_terminated_states[active_states_offset + global_index];

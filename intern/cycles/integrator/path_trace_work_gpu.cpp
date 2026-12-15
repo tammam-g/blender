@@ -155,6 +155,10 @@ void PathTraceWorkGPU::alloc_integrator_soa()
    * write the pointers into a struct that resides in constant memory.
    *
    * TODO: store float3 in separate XYZ arrays. */
+  /* Zero unused conditional fields once at allocation so compaction can safely skip them
+   * even for slots that were never fully initialized (e.g., converged adaptive pixels). */
+  const bool has_volume = (kernel_features & KERNEL_FEATURE_VOLUME) != 0;
+  const bool has_mnee = (kernel_features & KERNEL_FEATURE_MNEE) != 0;
 #define KERNEL_STRUCT_BEGIN(name) for (int array_index = 0;; array_index++) {
 #define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
   if (KernelFeatureRequest(feature).test(kernel_features)) { \
@@ -163,6 +167,13 @@ void PathTraceWorkGPU::alloc_integrator_soa()
     auto array = make_unique<device_only_memory<gpu_state_storage<type>::gpu_type>>( \
         device_, name_str.c_str()); \
     array->alloc_to_device(max_num_paths_); \
+    if ((!has_volume && (strcmp(#name, "volume_bounce") == 0 || \
+                         strcmp(#name, "volume_bounds_bounce") == 0 || \
+                         strcmp(#name, "optical_depth") == 0)) || \
+        (!has_mnee && strcmp(#name, "mnee") == 0)) \
+    { \
+      queue_->zero_to_device(*array); \
+    } \
     memcpy(&integrator_state_gpu_.parent_struct.name, \
            &array->device_pointer, \
            sizeof(array->device_pointer)); \
@@ -242,9 +253,11 @@ void PathTraceWorkGPU::alloc_integrator_queue()
   integrator_state_gpu_.queue_counter = (IntegratorQueueCounter *)
                                             integrator_queue_counter_.device_pointer;
 
-  /* Allocate data for active path index arrays. */
+  /* Allocate data for active path index arrays.
+   * Slot 0 is the primary counter (active / compact paths), slot 1 is the secondary counter
+   * (terminated paths during zero-sync compaction). */
   if (num_queued_paths_.size() == 0) {
-    num_queued_paths_.alloc(1);
+    num_queued_paths_.alloc(2);
     num_queued_paths_.zero_to_device();
   }
 
@@ -850,50 +863,52 @@ void PathTraceWorkGPU::compact_paths(const int num_active_paths,
                                      DeviceKernel compact_paths_kernel,
                                      DeviceKernel compact_kernel)
 {
-  /* Compact fragmented path states into the start of the array, moving any paths
-   * with index higher than the number of active paths into the gaps. */
-  device_ptr d_compact_paths = queued_paths_.device_pointer;
-  device_ptr d_num_queued_paths = num_queued_paths_.device_pointer;
+  if (max_active_path_index <= num_active_paths) {
+    return;
+  }
 
-  /* Create array with terminated paths that we can write to. */
+  /* Compact fragmented path states into the start of the array, moving any paths
+   * with index higher than the number of active paths into the gaps.
+   * Zero-sync path: use two counters in num_queued_paths_ ([0] = num_compact,
+   * [1] = num_terminated) and pass d_num_compact directly to compact_kernel with a tight
+   * host upper bound so no D2H readback or stream sync is needed. */
+  device_ptr d_compact_paths = queued_paths_.device_pointer;
+  device_ptr d_num_compact_paths = num_queued_paths_.device_pointer;
+  device_ptr d_num_terminated_paths = num_queued_paths_.device_pointer + sizeof(int);
+
+  queue_->zero_to_device(num_queued_paths_);
+
+  /* Create array with terminated paths in [0, num_active_paths) that we can write to. */
   {
-    /* TODO: can the work size be reduced here? */
     int offset = num_active_paths;
     const int work_size = num_active_paths;
 
-    const DeviceKernelArguments args(&work_size, &d_compact_paths, &d_num_queued_paths, &offset);
+    const DeviceKernelArguments args(
+        &work_size, &d_compact_paths, &d_num_terminated_paths, &offset);
 
-    queue_->zero_to_device(num_queued_paths_);
     queue_->enqueue(terminated_paths_kernel, work_size, args);
   }
 
-  /* Create array of paths that we need to compact, where the path index is bigger
-   * than the number of active paths. */
+  /* Create array of active paths in [num_active_paths, max_active_path_index) to compact. */
+  const int num_tail_states = max_active_path_index - num_active_paths;
   {
-    const int work_size = max_active_path_index;
-
     const DeviceKernelArguments args(
-        &work_size, &d_compact_paths, &d_num_queued_paths, &num_active_paths);
+        &num_tail_states, &d_compact_paths, &d_num_compact_paths, &num_active_paths);
 
-    queue_->zero_to_device(num_queued_paths_);
-    queue_->enqueue(compact_paths_kernel, work_size, args);
+    queue_->enqueue(compact_paths_kernel, num_tail_states, args);
   }
 
-  queue_->copy_from_device(num_queued_paths_);
-  queue_->synchronize();
-
-  const int num_compact_paths = num_queued_paths_.data()[0];
-
-  /* Move paths into gaps. */
-  if (num_compact_paths > 0) {
-    int work_size = num_compact_paths;
+  /* Move paths into gaps without synchronizing back to host. The number of moved paths
+   * cannot exceed either the gap count (<= num_active_paths) or tail size. */
+  const int max_compact_paths = min(num_active_paths, num_tail_states);
+  if (max_compact_paths > 0) {
     int active_states_offset = 0;
     int terminated_states_offset = num_active_paths;
 
     const DeviceKernelArguments args(
-        &d_compact_paths, &active_states_offset, &terminated_states_offset, &work_size);
+        &d_compact_paths, &active_states_offset, &terminated_states_offset, &d_num_compact_paths);
 
-    queue_->enqueue(compact_kernel, work_size, args);
+    queue_->enqueue(compact_kernel, max_compact_paths, args);
   }
 }
 

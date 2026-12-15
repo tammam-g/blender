@@ -246,6 +246,21 @@ struct KernelFeatureRequest {
   uint64_t on;
   uint64_t off;
 
+#ifdef __KERNEL_CUDA__
+  ccl_device_inline_method constexpr explicit KernelFeatureRequest(const uint64_t on)
+      : on(on), off(0)
+  {
+  }
+  ccl_device_inline_method constexpr KernelFeatureRequest(const uint64_t on, const uint64_t off)
+      : on(on), off(off)
+  {
+  }
+
+  ccl_device_inline_method constexpr bool test(const uint64_t features) const
+  {
+    return (features & on) && !(features & off);
+  }
+#else
   explicit KernelFeatureRequest(const uint64_t on) : on(on), off(0) {}
   KernelFeatureRequest(const uint64_t on, const uint64_t off) : on(on), off(off) {}
 
@@ -253,6 +268,7 @@ struct KernelFeatureRequest {
   {
     return (features & on) && !(features & off);
   }
+#endif
 };
 
 CCL_NAMESPACE_END

@@ -1653,6 +1653,8 @@ void CUDADevice::optimize_for_scene(Scene *scene)
       DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD,
       DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW,
       DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND,
+      DEVICE_KERNEL_INTEGRATOR_COMPACT_STATES,
+      DEVICE_KERNEL_INTEGRATOR_COMPACT_SHADOW_STATES,
   };
   for (DeviceKernel k : spec_kernels) {
     kernels.override_kernel(this, cuModuleSpecialized, k);

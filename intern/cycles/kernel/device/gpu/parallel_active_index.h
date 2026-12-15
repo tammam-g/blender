@@ -24,7 +24,8 @@ template<typename IsActiveOp>
 void gpu_parallel_active_index_array_impl(const uint num_states,
                                           ccl_global int *ccl_restrict indices,
                                           ccl_global int *ccl_restrict num_indices,
-                                          IsActiveOp is_active_op)
+                                          IsActiveOp is_active_op,
+                                          const uint state_offset = 0)
 {
   const sycl::nd_item<1> &item_id = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
   const uint blocksize = item_id.get_local_range(0);
@@ -46,10 +47,11 @@ void gpu_parallel_active_index_array_impl(const uint num_states,
   const uint warp_index = item_id.get_sub_group().get_group_id();
   const uint num_warps = item_id.get_sub_group().get_group_range()[0];
 
-  const uint state_index = item_id.get_global_id(0);
+  const uint local_state_index = item_id.get_global_id(0);
+  const uint state_index = local_state_index + state_offset;
 
   /* Test if state corresponding to this thread is active. */
-  const uint is_active = (state_index < num_states) ? is_active_op(state_index) : 0;
+  const uint is_active = (local_state_index < num_states) ? is_active_op(state_index) : 0;
 #else /* !__KERNEL__ONEAPI__ */
 #  ifndef __KERNEL_METAL__
 template<typename IsActiveOp>
@@ -70,7 +72,8 @@ __device__
                                               threadgroup int *warp_offset)
 {
 #  else
-                                          IsActiveOp is_active_op)
+                                          IsActiveOp is_active_op,
+                                          const uint state_offset = 0)
 {
   extern ccl_gpu_shared int warp_offset[];
 
@@ -84,10 +87,11 @@ __device__
   const uint warp_index = thread_index / ccl_gpu_warp_size;
   const uint num_warps = blocksize / ccl_gpu_warp_size;
 
-  const uint state_index = ccl_gpu_block_idx_x * blocksize + thread_index;
+  const uint local_state_index = ccl_gpu_block_idx_x * blocksize + thread_index;
+  const uint state_index = local_state_index + state_offset;
 
   /* Test if state corresponding to this thread is active. */
-  const uint is_active = (state_index < num_states) ? is_active_op(state_index) : 0;
+  const uint is_active = (local_state_index < num_states) ? is_active_op(state_index) : 0;
 #  endif
 #endif /* !__KERNEL_ONEAPI__ */
   /* For each thread within a warp compute how many other active states precede it. */
@@ -137,7 +141,6 @@ __device__
   }
 #else
   if (thread_index == blocksize - 1) {
-    /* TODO: parallelize this. */
     int offset = 0;
     for (int i = 0; i < num_warps; i++) {
       int num_active = warp_offset[i];
