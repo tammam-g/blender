@@ -39,7 +39,9 @@ struct ChiangHairBSDF {
   float h;
 };
 
+#if !defined(__KERNEL_SPEC_CLOSURE_PAD_BYTES__) || defined(__PRINCIPLED_HAIR__)
 static_assert(sizeof(ShaderClosure) >= sizeof(ChiangHairBSDF), "ChiangHairBSDF is too large!");
+#endif
 
 /* Gives the change in direction in the normal plane for the given angles and p-th-order
  * scattering. */

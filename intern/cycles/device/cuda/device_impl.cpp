@@ -851,7 +851,9 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   uint voronoi_feature_mask = 0u;
   uint voronoi_metric_mask = 0u;
   bool has_dispersion = false;
-  int max_surface_closures = CAUSTICS_MAX_CLOSURE;
+  const int min_surface_closures = (spec_features & KERNEL_FEATURE_MNEE) ? CAUSTICS_MAX_CLOSURE :
+                                                                           1;
+  int max_surface_closures = min_surface_closures;
 
   for (Shader *shader : scene->shaders) {
     if (!shader) {
@@ -949,7 +951,7 @@ void CUDADevice::optimize_for_scene(Scene *scene)
         fresnel_mask |= FRESNEL_BIT_GENERALIZED_SCHLICK;
         surface_slots += 3; /* specular (2) + diffuse (1) */
 
-        if (cuda_spec_float_socket_gt(node, "Diffuse Roughness", 1e-4f)) {
+        if (cuda_spec_float_socket_gt(node, "Diffuse Roughness", 0.0f)) {
           closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_OREN_NAYAR_ID);
         }
         if (cuda_spec_float_socket_lt(node, "Alpha", 1.0f)) {
@@ -1030,7 +1032,9 @@ void CUDADevice::optimize_for_scene(Scene *scene)
       }
       else if (ct == CLOSURE_BSDF_DIFFUSE_ID) {
         surface_slots += 1;
-        closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_OREN_NAYAR_ID);
+        if (cuda_spec_float_socket_gt(node, "Roughness", 0.0f)) {
+          closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_OREN_NAYAR_ID);
+        }
       }
       else {
         surface_slots += 1;
@@ -1052,9 +1056,7 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   }
 
   const int spec_max_closures = clamp(
-      (int)align_up((size_t)max(max_surface_closures, CAUSTICS_MAX_CLOSURE), 4),
-      CAUSTICS_MAX_CLOSURE,
-      MAX_CLOSURE);
+      max(max_surface_closures, min_surface_closures), min_surface_closures, MAX_CLOSURE);
 
   const int raw_svm_stack = scene->shader_manager ?
                                 scene->shader_manager->get_max_svm_stack_usage() :
@@ -1098,6 +1100,14 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   const char *sep_closures_env = getenv("CYCLES_CUDA_SPEC_SEPARATE_CLOSURES");
   const bool separate_closures = !(sep_closures_env != nullptr &&
                                    strcmp(sep_closures_env, "0") == 0);
+  const bool has_large_closure =
+      has_anisotropic ||
+      ((closure_mask & cuda_spec_closure_bit(CLOSURE_BSDF_SHEEN_ID)) != 0ULL) ||
+      ((spec_features & (KERNEL_FEATURE_SUBSURFACE | KERNEL_FEATURE_NODE_PRINCIPLED_HAIR)) !=
+       0ULL);
+  const char *compact_cl_env = getenv("CYCLES_CUDA_SPEC_COMPACT_CLOSURE");
+  const bool compact_closure = !has_large_closure &&
+                               !(compact_cl_env != nullptr && strcmp(compact_cl_env, "0") == 0);
 
   string global_defines;
   global_defines += string_printf("#define __KERNEL_FEATURES__ %lluULL\n",
@@ -1105,6 +1115,9 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   global_defines += string_printf("#define __MAX_CLOSURE__ %d\n", spec_max_closures);
   global_defines += string_printf("#define __KERNEL_SPEC_SEPARATE_CLOSURES__ %d\n",
                                   separate_closures ? 1 : 0);
+  if (compact_closure) {
+    global_defines += "#define __KERNEL_SPEC_CLOSURE_PAD_BYTES__ 32\n";
+  }
   global_defines += string_printf("#define __SVM_EVAL_STACK_SIZE__ %d\n", spec_svm_stack);
   global_defines += string_printf("#define __KERNEL_CLOSURE_MASK__ %lluULL\n",
                                   (unsigned long long)closure_mask);
@@ -1432,6 +1445,8 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   LOG_INFO << "CUDA specialized shading kernels active (" << (from_cache ? "cached" : "compiled")
            << ", total=" << std::fixed << std::setprecision(3) << (time_dt() - start_time)
            << "s, hash=" << hash_time << "s, max_closures=" << spec_max_closures
+           << ", cl_bytes=" << (compact_closure ? 64 : 80)
+           << ", sep_cl=" << (separate_closures ? 1 : 0)
            << ", svm_stack=" << spec_svm_stack << ", closure_mask=0x" << std::hex << closure_mask
            << ", fresnel_mask=0x" << fresnel_mask << std::dec
            << ", thin_film=" << (has_thin_film ? 1 : 0)

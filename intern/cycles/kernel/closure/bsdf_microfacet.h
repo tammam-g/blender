@@ -46,8 +46,10 @@ enum MicrofacetFresnel {
 
 #ifdef __KERNEL_SPEC_ANISOTROPIC__
 #  define CUDA_SPEC_ANISOTROPIC ((__KERNEL_SPEC_ANISOTROPIC__) != 0)
+#  define MICROFACET_HAS_TANGENT ((__KERNEL_SPEC_ANISOTROPIC__) != 0)
 #else
 #  define CUDA_SPEC_ANISOTROPIC (true)
+#  define MICROFACET_HAS_TANGENT 1
 #endif
 
 struct FresnelCoeff {
@@ -138,10 +140,21 @@ struct MicrofacetBsdf {
   int fresnel_type;
   ccl_private void *fresnel;
 
+#if MICROFACET_HAS_TANGENT
   float3 T;
+#endif
 };
 
 static_assert(sizeof(ShaderClosure) >= sizeof(MicrofacetBsdf), "MicrofacetBsdf is too large!");
+#ifdef __KERNEL_SPEC_CLOSURE_PAD_BYTES__
+static_assert(sizeof(ShaderClosure) >= sizeof(FresnelGeneralizedSchlick),
+              "FresnelGeneralizedSchlick is too large!");
+static_assert(sizeof(ShaderClosure) >= sizeof(FresnelConductor),
+              "FresnelConductor is too large!");
+static_assert(sizeof(ShaderClosure) >= sizeof(FresnelF82Tint), "FresnelF82Tint is too large!");
+static_assert(sizeof(ShaderClosure) >= sizeof(FresnelDielectricTint),
+              "FresnelDielectricTint is too large!");
+#endif
 
 struct Coat {
   PackedSpectrum tint;
@@ -949,6 +962,7 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
     lambdaI = bsdf_lambda<m_type>(alpha2, cos_NI);
     lambdaO = bsdf_lambda<m_type>(alpha2, cos_NO);
   }
+#if MICROFACET_HAS_TANGENT
   else {
     /* Anisotropic. */
     float3 X;
@@ -964,6 +978,7 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
     lambdaI = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_I);
     lambdaO = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_O);
   }
+#endif
 
   const float common = D / cos_NI *
                        ((allow_transmission && is_transmission) ?
@@ -1022,9 +1037,11 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
     if (!CUDA_SPEC_ANISOTROPIC || alpha_x == alpha_y) {
       make_orthonormals(N, &X, &Y);
     }
+#if MICROFACET_HAS_TANGENT
     else {
       make_orthonormals_tangent(N, bsdf->T, &X, &Y);
     }
+#endif
 
     /* Importance sampling with distribution of visible normals. Vectors are transformed to local
      * space before and after sampling. */
@@ -1508,7 +1525,9 @@ ccl_device_inline void bsdf_thin_glass_reflection_setup(KernelGlobals kg,
       sd, sizeof(MicrofacetBsdf), weight);
   if (bsdf) {
     bsdf->N = N;
+#if MICROFACET_HAS_TANGENT
     bsdf->T = zero_float3();
+#endif
     bsdf->alpha_x = bsdf->alpha_y = alpha;
     bsdf->ior = 1.0f;
     sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
@@ -1553,7 +1572,9 @@ ccl_device_inline void bsdf_thin_glass_transmission_setup(KernelGlobals kg,
       sd, sizeof(MicrofacetBsdf), weight);
   if (bsdf) {
     bsdf->N = -N;
+#if MICROFACET_HAS_TANGENT
     bsdf->T = zero_float3();
+#endif
     bsdf->alpha_x = bsdf->alpha_y = transmission_alpha;
     bsdf->ior = 1.0f;
     bsdf->fresnel_type = MicrofacetFresnel::NONE;
@@ -1678,7 +1699,9 @@ ccl_device_spec_noinline Spectrum bsdf_coat_setup(KernelGlobals kg,
     ccl_private MicrofacetBsdf *bsdf = bsdf_alloc_maybe_emission(sd, &coat_bsdf, coat.weight);
     if (bsdf) {
       bsdf->N = coat.N;
+#if MICROFACET_HAS_TANGENT
       bsdf->T = zero_float3();
+#endif
       bsdf->ior = coat.ior;
       bsdf->alpha_x = bsdf->alpha_y = sqr(coat.roughness);
 

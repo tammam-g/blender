@@ -927,7 +927,11 @@ struct ccl_align(16) ShaderClosure {
 
   /* Extra space for closures to store data, somewhat arbitrary but closures
    * assert that their size fits. */
+#ifdef __KERNEL_SPEC_CLOSURE_PAD_BYTES__
+  char pad[__KERNEL_SPEC_CLOSURE_PAD_BYTES__];
+#else
   char pad[sizeof(Spectrum) * 2 + sizeof(float) * 4];
+#endif
 };
 
 /* Shader Data

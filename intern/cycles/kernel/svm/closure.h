@@ -277,7 +277,6 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
       const float ior = fmaxf(stack_load(stack, data.ior), 1e-5f);
       const float roughness = saturatef(stack_load(stack, data.roughness));
       const float3 valid_reflection_N = maybe_ensure_valid_specular_reflection(sd, N);
-      const float anisotropic = saturatef(stack_load(stack, data.anisotropic));
 
       const ClosureType distribution = data.distribution;
       const Spectrum specular_tint = rgb_to_spectrum(
@@ -289,6 +288,8 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
 
       float alpha_x = sqr(roughness);
       float alpha_y = sqr(roughness);
+#if MICROFACET_HAS_TANGENT
+      const float anisotropic = saturatef(stack_load(stack, data.anisotropic));
       float3 T = zero_float3();
       if (anisotropic > 0.0f && stack_valid(data.tangent_offset)) {
         T = stack_load_float3(stack, data.tangent_offset);
@@ -300,6 +301,7 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
           T = rotate_around_axis(T, N, anisotropic_rotation * M_2PI_F);
         }
       }
+#endif
 
 #ifdef __CAUSTICS_TRICKS__
       const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
@@ -325,7 +327,9 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
           if (bsdf && fresnel) {
             bsdf->N = valid_reflection_N;
             bsdf->ior = 1.0f;
+#if MICROFACET_HAS_TANGENT
             bsdf->T = T;
+#endif
             bsdf->alpha_x = alpha_x;
             bsdf->alpha_y = alpha_y;
 
@@ -377,7 +381,9 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
             if (bsdf && fresnel) {
               const bool backfacing = (sd->runtime_flag & SR_BACKFACING);
               bsdf->N = valid_reflection_N;
+#if MICROFACET_HAS_TANGENT
               bsdf->T = T;
+#endif
               bsdf->alpha_x = alpha_x;
               bsdf->alpha_y = alpha_y;
 
@@ -437,7 +443,9 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
         if (bsdf && fresnel) {
           bsdf->N = valid_reflection_N;
           bsdf->ior = eta;
+#if MICROFACET_HAS_TANGENT
           bsdf->T = T;
+#endif
           bsdf->alpha_x = alpha_x;
           bsdf->alpha_y = alpha_y;
 
@@ -502,7 +510,10 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
 
       const float diffuse_roughness = saturatef(stack_load(stack, data.diffuse_roughness));
       const Spectrum diffuse_weight = base_color * (1.0f - subsurface_weight) * weight;
-      if (diffuse_roughness_is_almost_zero(diffuse_roughness)) {
+      if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_OREN_NAYAR_ID)) {
+        bsdf_diffuse_setup(sd, N, diffuse_weight);
+      }
+      else if (diffuse_roughness_is_almost_zero(diffuse_roughness)) {
         bsdf_diffuse_setup(sd, N, diffuse_weight);
       }
       else {
@@ -517,13 +528,18 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
       N = safe_normalize_fallback(N, sd->N);
 
       const Spectrum weight = closure_weight * mix_weight;
-      const float roughness = stack_load(stack, bsdf_data.roughness);
-      if (diffuse_roughness_is_almost_zero(roughness)) {
+      if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_OREN_NAYAR_ID)) {
         bsdf_diffuse_setup(sd, N, weight);
       }
       else {
-        const Spectrum color = saturate(rgb_to_spectrum(stack_load(stack, bsdf_data.color)));
-        bsdf_oren_nayar_setup(sd, N, weight, roughness, color);
+        const float roughness = stack_load(stack, bsdf_data.roughness);
+        if (diffuse_roughness_is_almost_zero(roughness)) {
+          bsdf_diffuse_setup(sd, N, weight);
+        }
+        else {
+          const Spectrum color = saturate(rgb_to_spectrum(stack_load(stack, bsdf_data.color)));
+          bsdf_oren_nayar_setup(sd, N, weight, roughness, color);
+        }
       }
       break;
     }
@@ -568,10 +584,11 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
         float3 N = stack_load_float3_default(stack, cdata.normal_offset, sd->N);
         N = safe_normalize_fallback(N, sd->N);
         const float3 valid_reflection_N = maybe_ensure_valid_specular_reflection(sd, N);
-        const float anisotropy = saturatef(stack_load(stack, cdata.anisotropy));
         const float roughness = saturatef(stack_load(stack, cdata.roughness));
         bsdf->alpha_x = sqr(roughness);
         bsdf->alpha_y = sqr(roughness);
+#if MICROFACET_HAS_TANGENT
+        const float anisotropy = saturatef(stack_load(stack, cdata.anisotropy));
         if (anisotropy > 0.0f && stack_valid(cdata.tangent_offset)) {
           bsdf->T = stack_load_float3(stack, cdata.tangent_offset);
           const float aspect = sqrtf(1.0f - anisotropy * 0.9f);
@@ -585,6 +602,7 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
         else {
           bsdf->T = zero_float3();
         }
+#endif
 
         bsdf->N = valid_reflection_N;
         bsdf->ior = 1.0f;
@@ -684,6 +702,7 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
       bsdf->ior = 1.0f;
 
       /* compute roughness */
+#if MICROFACET_HAS_TANGENT
       const float anisotropy = clamp(stack_load(stack, bsdf_data.anisotropy), -0.99f, 0.99f);
       if (!stack_valid(bsdf_data.tangent_offset) || fabsf(anisotropy) <= 1e-4f) {
         /* Isotropic case. */
@@ -709,6 +728,10 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
           bsdf->alpha_y = roughness / (1.0f - anisotropy);
         }
       }
+#else
+      bsdf->alpha_x = roughness;
+      bsdf->alpha_y = roughness;
+#endif
 
       /* setup bsdf */
       if (type == CLOSURE_BSDF_MICROFACET_BECKMANN_ID) {
@@ -747,7 +770,9 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
 
       if (bsdf) {
         bsdf->N = maybe_ensure_valid_specular_reflection(sd, N);
+#if MICROFACET_HAS_TANGENT
         bsdf->T = zero_float3();
+#endif
 
         float eta = fmaxf(stack_load(stack, bsdf_data.ior), 1e-5f);
         eta = (sd->runtime_flag & SR_BACKFACING) ? 1.0f / eta : eta;
@@ -801,8 +826,9 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
 
       if (bsdf && fresnel) {
         bsdf->N = maybe_ensure_valid_specular_reflection(sd, N);
-        const float anisotropy = clamp(stack_load(stack, bsdf_data.anisotropy), -0.99f, 0.99f);
         const float roughness = sqr(saturatef(stack_load(stack, bsdf_data.roughness)));
+#if MICROFACET_HAS_TANGENT
+        const float anisotropy = clamp(stack_load(stack, bsdf_data.anisotropy), -0.99f, 0.99f);
         if (!stack_valid(bsdf_data.tangent_offset) || fabsf(anisotropy) <= 1e-4f) {
           /* Isotropic case. */
           bsdf->T = zero_float3();
@@ -826,6 +852,9 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
             bsdf->alpha_y = roughness / (1.0f - anisotropy);
           }
         }
+#else
+        bsdf->alpha_x = bsdf->alpha_y = roughness;
+#endif
 
         const float ior = fmaxf(stack_load(stack, bsdf_data.ior), 1e-5f);
         bsdf->ior = (sd->runtime_flag & SR_BACKFACING) ? 1.0f / ior : ior;

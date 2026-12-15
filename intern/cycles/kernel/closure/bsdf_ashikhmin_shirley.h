@@ -78,7 +78,7 @@ ccl_device_forceinline Spectrum bsdf_ashikhmin_shirley_eval(const ccl_private Sh
   const float n_x = bsdf_ashikhmin_shirley_roughness_to_exponent(bsdf->alpha_x);
   const float n_y = bsdf_ashikhmin_shirley_roughness_to_exponent(bsdf->alpha_y);
 
-  if (n_x == n_y) {
+  if (!CUDA_SPEC_ANISOTROPIC || n_x == n_y) {
     /* isotropic */
     const float e = n_x;
     const float lobe = powf(HdotN, e);
@@ -88,6 +88,7 @@ ccl_device_forceinline Spectrum bsdf_ashikhmin_shirley_eval(const ccl_private Sh
     /* this is p_h / 4(H.I)  (conversion from `wh measure` to `wi measure`, eq. 8 in paper). */
     *pdf = norm * lobe / HdotI;
   }
+#if MICROFACET_HAS_TANGENT
   else {
     /* anisotropic */
     float3 X;
@@ -109,6 +110,7 @@ ccl_device_forceinline Spectrum bsdf_ashikhmin_shirley_eval(const ccl_private Sh
     out = NdotO * norm * lobe * pump;
     *pdf = norm * lobe / HdotI;
   }
+#endif
 
   return make_spectrum(out);
 }
@@ -153,12 +155,14 @@ ccl_device int bsdf_ashikhmin_shirley_sample(const ccl_private ShaderClosure *sc
   float3 X;
   float3 Y;
 
-  if (n_x == n_y) {
+  if (!CUDA_SPEC_ANISOTROPIC || n_x == n_y) {
     make_orthonormals(N, &X, &Y);
   }
+#if MICROFACET_HAS_TANGENT
   else {
     make_orthonormals_tangent(N, bsdf->T, &X, &Y);
   }
+#endif
 
   /* sample spherical coords for h in tangent space */
   float phi;

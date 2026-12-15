@@ -67,8 +67,10 @@ struct HuangHairBSDF {
   ccl_private HuangHairExtra *extra;
 };
 
+#if !defined(__KERNEL_SPEC_CLOSURE_PAD_BYTES__) || defined(__PRINCIPLED_HAIR__)
 static_assert(sizeof(ShaderClosure) >= sizeof(HuangHairBSDF), "HuangHairBSDF is too large!");
 static_assert(sizeof(ShaderClosure) >= sizeof(HuangHairExtra), "HuangHairExtra is too large!");
+#endif
 
 /* -------------------------------------------------------------------- */
 /** \name Hair coordinate system utils.

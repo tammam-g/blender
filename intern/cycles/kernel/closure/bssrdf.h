@@ -23,7 +23,9 @@ struct Bssrdf {
   float alpha;
 };
 
+#if !defined(__KERNEL_SPEC_CLOSURE_PAD_BYTES__) || defined(__SUBSURFACE__)
 static_assert(sizeof(ShaderClosure) >= sizeof(Bssrdf), "Bssrdf is too large!");
+#endif
 
 /* Random Walk BSSRDF */
 

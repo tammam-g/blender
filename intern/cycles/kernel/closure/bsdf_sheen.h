@@ -24,7 +24,10 @@ struct SheenBsdf {
   float3 T, B;
 };
 
+#if !defined(__KERNEL_SPEC_CLOSURE_PAD_BYTES__) || !defined(__KERNEL_CLOSURE_MASK__) || \
+    ((((__KERNEL_CLOSURE_MASK__) >> CLOSURE_BSDF_SHEEN_ID) & 1ULL) != 0ULL)
 static_assert(sizeof(ShaderClosure) >= sizeof(SheenBsdf), "SheenBsdf is too large!");
+#endif
 
 /* Set up sheen BSDF, and return the closure albedo for layering. */
 ccl_device_spec_noinline Spectrum bsdf_sheen_setup(KernelGlobals kg,
