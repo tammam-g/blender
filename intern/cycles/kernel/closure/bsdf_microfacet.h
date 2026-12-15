@@ -173,6 +173,10 @@ struct Coat {
 
 ccl_device_forceinline float alpha_to_roughness_index(const float alpha_x, const float alpha_y)
 {
+  if constexpr (!CUDA_SPEC_ANISOTROPIC) {
+    (void)alpha_y;
+    return sqrtf(alpha_x);
+  }
   return sqrtf(sqrtf(alpha_x * alpha_y));
 }
 
@@ -938,7 +942,8 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
   /* TODO: check if the refraction configuration is valid. See `btdf_ggx()` in
    * `eevee_bxdf_lib.glsl`. */
   float3 H = (allow_transmission && is_transmission) ? -(bsdf->ior * wo + wi) : (wi + wo);
-  const float inv_len_H = safe_divide(1.0f, len(H));
+  const float len_H_sq = len_squared(H);
+  const float inv_len_H = (len_H_sq > 0.0f) ? inversesqrtf(len_H_sq) : 0.0f;
   H *= inv_len_H;
 
   /* Compute Fresnel coefficients. */
@@ -951,6 +956,35 @@ ccl_device Spectrum bsdf_microfacet_eval(KernelGlobals kg,
   }
 
   const float cos_NH = dot(N, H);
+  if constexpr (m_type == MicrofacetType::GGX) {
+    if (!CUDA_SPEC_ANISOTROPIC || alpha_x == alpha_y) {
+      /* Isotropic GGX: cancel cos_NI and 1/cos^2 divisions from Smith G1/G2. */
+      const float alpha2 = alpha_x * alpha_y;
+      const float D = bsdf_D<MicrofacetType::GGX>(alpha2, cos_NH);
+      const float cos_NI2 = sqr(cos_NI);
+      const float cos_NO2 = sqr(cos_NO);
+      const float sI = sqrtf(cos_NI2 + alpha2 * fmaxf(1.0f - cos_NI2, 0.0f));
+      const float sO = sqrtf(cos_NO2 + alpha2 * fmaxf(1.0f - cos_NO2, 0.0f));
+      const float abs_cos_NO = (allow_transmission && is_transmission) ? -cos_NO : cos_NO;
+      const float num = D * ((allow_transmission && is_transmission) ?
+                                 (2.0f * sqr(bsdf->ior * inv_len_H) *
+                                  fabsf(cos_HI * dot(H, wo))) :
+                                 0.5f);
+      const float pdf_fac = num / (cos_NI + sI);
+      const float eval_fac = (num * abs_cos_NO) / (abs_cos_NO * sI + cos_NI * sO);
+      if constexpr (!allow_transmission) {
+        *pdf = pdf_fac;
+        return coeff.reflectance * eval_fac;
+      }
+      else {
+        const float pdf_reflect = average(coeff.reflectance) / average(coeff.sum());
+        const float lobe_pdf = is_transmission ? 1.0f - pdf_reflect : pdf_reflect;
+        *pdf = pdf_fac * lobe_pdf;
+        return (is_transmission ? coeff.transmittance : coeff.reflectance) * eval_fac;
+      }
+    }
+  }
+
   float D;
   float lambdaI;
   float lambdaO;
@@ -1107,36 +1141,74 @@ ccl_device int bsdf_microfacet_sample(KernelGlobals kg,
     *eval *= 1e6f;
   }
   else {
-    float D;
-    float lambdaI;
-    float lambdaO;
+    if constexpr (m_type == MicrofacetType::GGX) {
+      if (!CUDA_SPEC_ANISOTROPIC || alpha_x == alpha_y) {
+        /* Isotropic GGX: cancel cos_NI and 1/cos^2 divisions from Smith G1/G2. */
+        const float alpha2 = alpha_x * alpha_y;
+        const float cos_NH = local_H.z;
+        const float D = bsdf_D<MicrofacetType::GGX>(alpha2, cos_NH);
+        const float cos_NI2 = sqr(cos_NI);
+        const float cos_NO2 = sqr(cos_NO);
+        const float sI = sqrtf(cos_NI2 + alpha2 * fmaxf(1.0f - cos_NI2, 0.0f));
+        const float sO = sqrtf(cos_NO2 + alpha2 * fmaxf(1.0f - cos_NO2, 0.0f));
+        const float abs_cos_NO = (allow_transmission && do_refract) ? -cos_NO : cos_NO;
+        const float num = D * ((allow_transmission && do_refract) ?
+                                   (2.0f * fabsf(cos_HI * cos_HO) /
+                                    sqr(cos_HO + cos_HI * m_inv_eta)) :
+                                   0.5f);
+        *pdf *= num / (cos_NI + sI);
+        *eval *= (num * abs_cos_NO) / (abs_cos_NO * sI + cos_NI * sO);
+      }
+      else {
+        /* Anisotropic. */
+        const float3 local_O = make_float3(dot(X, *wo), dot(Y, *wo), cos_NO);
 
-    if (!CUDA_SPEC_ANISOTROPIC || alpha_x == alpha_y) {
-      /* Isotropic. */
-      const float alpha2 = alpha_x * alpha_y;
-      const float cos_NH = local_H.z;
+        const float D = bsdf_aniso_D<m_type>(alpha_x, alpha_y, local_H);
 
-      D = bsdf_D<m_type>(alpha2, cos_NH);
-      lambdaO = bsdf_lambda<m_type>(alpha2, cos_NO);
-      lambdaI = bsdf_lambda<m_type>(alpha2, cos_NI);
+        const float lambdaO = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_O);
+        const float lambdaI = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_I);
+
+        const float common = D / cos_NI *
+                             ((allow_transmission && do_refract) ?
+                                  fabsf(cos_HI * cos_HO) / sqr(cos_HO + cos_HI * m_inv_eta) :
+                                  0.25f);
+
+        *pdf *= common / (1.0f + lambdaI);
+        *eval *= common / (1.0f + lambdaI + lambdaO);
+      }
     }
     else {
-      /* Anisotropic. */
-      const float3 local_O = make_float3(dot(X, *wo), dot(Y, *wo), cos_NO);
+      float D;
+      float lambdaI;
+      float lambdaO;
 
-      D = bsdf_aniso_D<m_type>(alpha_x, alpha_y, local_H);
+      if (!CUDA_SPEC_ANISOTROPIC || alpha_x == alpha_y) {
+        /* Isotropic. */
+        const float alpha2 = alpha_x * alpha_y;
+        const float cos_NH = local_H.z;
 
-      lambdaO = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_O);
-      lambdaI = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_I);
+        D = bsdf_D<m_type>(alpha2, cos_NH);
+        lambdaO = bsdf_lambda<m_type>(alpha2, cos_NO);
+        lambdaI = bsdf_lambda<m_type>(alpha2, cos_NI);
+      }
+      else {
+        /* Anisotropic. */
+        const float3 local_O = make_float3(dot(X, *wo), dot(Y, *wo), cos_NO);
+
+        D = bsdf_aniso_D<m_type>(alpha_x, alpha_y, local_H);
+
+        lambdaO = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_O);
+        lambdaI = bsdf_aniso_lambda<m_type>(alpha_x, alpha_y, local_I);
+      }
+
+      const float common = D / cos_NI *
+                           ((allow_transmission && do_refract) ?
+                                fabsf(cos_HI * cos_HO) / sqr(cos_HO + cos_HI * m_inv_eta) :
+                                0.25f);
+
+      *pdf *= common / (1.0f + lambdaI);
+      *eval *= common / (1.0f + lambdaI + lambdaO);
     }
-
-    const float common = D / cos_NI *
-                         ((allow_transmission && do_refract) ?
-                              fabsf(cos_HI * cos_HO) / sqr(cos_HO + cos_HI * m_inv_eta) :
-                              0.25f);
-
-    *pdf *= common / (1.0f + lambdaI);
-    *eval *= common / (1.0f + lambdaI + lambdaO);
   }
 
   *sampled_roughness = make_float2(alpha_x, alpha_y);
