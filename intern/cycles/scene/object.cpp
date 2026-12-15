@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include <atomic>
+
 #include "scene/object.h"
 
 #include "device/device.h"
@@ -1042,34 +1044,58 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
     }
   }
 
-  for (Object *object : scene->objects) {
-    if (object->geometry->has_volume) {
-      object_flag[object->index] |= SD_OBJECT_HAS_VOLUME;
-      object_flag[object->index] &= ~SD_OBJECT_HAS_VOLUME_ATTRIBUTES;
-
-      for (const Attribute &attr : object->geometry->attributes.attributes) {
+  /* Precompute per-geometry flags once instead of scanning attributes for every object. */
+  unordered_map<const Geometry *, uint8_t> geom_flags;
+  geom_flags.reserve(scene->geometry.size());
+  constexpr uint8_t GEOM_HAS_VOL_ATTR = 1 << 0;
+  constexpr uint8_t GEOM_HAS_CORNER_NORMALS = 1 << 1;
+  for (const Geometry *geom : scene->geometry) {
+    uint8_t gf = 0;
+    if (geom->has_volume) {
+      for (const Attribute &attr : geom->attributes.attributes) {
         if (attr.element == ATTR_ELEMENT_VOXEL) {
-          object_flag[object->index] |= SD_OBJECT_HAS_VOLUME_ATTRIBUTES;
+          gf |= GEOM_HAS_VOL_ATTR;
+          break;
         }
       }
     }
+    if (geom->attributes.find(ATTR_STD_CORNER_NORMAL)) {
+      gf |= GEOM_HAS_CORNER_NORMALS;
+    }
+    geom_flags.emplace(geom, gf);
+  }
+
+  auto update_object_flag = [&](Object *object) {
+    uint flag = object_flag[object->index];
+    const auto gf_it = geom_flags.find(object->geometry);
+    const uint8_t gf = (gf_it != geom_flags.end()) ? gf_it->second : 0;
+
+    if (object->geometry->has_volume) {
+      flag |= SD_OBJECT_HAS_VOLUME;
+      if (gf & GEOM_HAS_VOL_ATTR) {
+        flag |= SD_OBJECT_HAS_VOLUME_ATTRIBUTES;
+      }
+      else {
+        flag &= ~SD_OBJECT_HAS_VOLUME_ATTRIBUTES;
+      }
+    }
     else {
-      object_flag[object->index] &= ~(SD_OBJECT_HAS_VOLUME | SD_OBJECT_HAS_VOLUME_ATTRIBUTES);
+      flag &= ~(SD_OBJECT_HAS_VOLUME | SD_OBJECT_HAS_VOLUME_ATTRIBUTES);
     }
 
     if (object->is_shadow_catcher) {
-      object_flag[object->index] |= SD_OBJECT_SHADOW_CATCHER;
+      flag |= SD_OBJECT_SHADOW_CATCHER;
     }
     else {
-      object_flag[object->index] &= ~SD_OBJECT_SHADOW_CATCHER;
+      flag &= ~SD_OBJECT_SHADOW_CATCHER;
     }
 
     /* Corner normals might get removed by subdivision and displacement. */
-    if (object->geometry->attributes.find(ATTR_STD_CORNER_NORMAL)) {
-      object_flag[object->index] |= SD_OBJECT_HAS_CORNER_NORMALS;
+    if (gf & GEOM_HAS_CORNER_NORMALS) {
+      flag |= SD_OBJECT_HAS_CORNER_NORMALS;
     }
     else {
-      object_flag[object->index] &= ~SD_OBJECT_HAS_CORNER_NORMALS;
+      flag &= ~SD_OBJECT_HAS_CORNER_NORMALS;
     }
 
     if (bounds_valid) {
@@ -1079,7 +1105,7 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
           continue;
         }
         if (object->bounds.intersects(volume_object->bounds)) {
-          object_flag[object->index] |= SD_OBJECT_INTERSECTS_VOLUME;
+          flag |= SD_OBJECT_INTERSECTS_VOLUME;
           object->intersects_volume = true;
           break;
         }
@@ -1089,7 +1115,23 @@ void ObjectManager::device_update_flags(Device * /*unused*/,
       /* Not really valid, but can't make more reliable in the case
        * of bounds not being up to date.
        */
-      object_flag[object->index] |= SD_OBJECT_INTERSECTS_VOLUME;
+      flag |= SD_OBJECT_INTERSECTS_VOLUME;
+    }
+
+    object_flag[object->index] = flag;
+  };
+
+  if (scene->objects.size() >= 1024) {
+    parallel_for(blocked_range<size_t>(0, scene->objects.size(), 512),
+                 [&](const blocked_range<size_t> &r) {
+                   for (size_t idx = r.begin(); idx != r.end(); ++idx) {
+                     update_object_flag(scene->objects[idx]);
+                   }
+                 });
+  }
+  else {
+    for (Object *object : scene->objects) {
+      update_object_flag(object);
     }
   }
 
@@ -1148,111 +1190,197 @@ void ObjectManager::device_update_geom_offsets(Device * /*unused*/,
 
   KernelObject *kobjects = dscene->objects.data();
 
-  bool update = false;
-
-  for (Object *object : scene->objects) {
-    Geometry *geom = object->geometry;
-
-    KernelObject &kobject = kobjects[object->index];
-
-    /* An object attribute map cannot have a zero offset because mesh maps come first. */
-    size_t attr_map_offset = object->attr_map_offset;
-    if (attr_map_offset == 0) {
-      attr_map_offset = geom->attr_map_offset;
-    }
-
-    if (kobject.attribute_map_offset != attr_map_offset) {
-      kobject.attribute_map_offset = attr_map_offset;
-      update = true;
-    }
-
-    /* Cached attribute offsets for quick lookup. */
+  /* Precompute default attribute offsets once per geometry for objects without per-object
+   * attribute maps, avoiding O(num_objects) linear attribute_map scans. */
+  struct GeomCachedOffsets {
     int position_offset = ATTR_STD_NOT_FOUND;
+    int normal_offset = ATTR_STD_NOT_FOUND;
+    int numverts = 0;
+  };
+  unordered_map<const Geometry *, GeomCachedOffsets> geom_cache;
+  geom_cache.reserve(scene->geometry.size());
+  const AttributeMap *attr_map_data = dscene->attributes_map.data();
+  for (Geometry *geom : scene->geometry) {
+    GeomCachedOffsets entry;
+    entry.numverts = object_num_motion_verts(geom);
+    const size_t g_off = geom->attr_map_offset;
     if (geom->is_mesh() || geom->is_volume()) {
-      int normal_offset = ATTR_STD_NOT_FOUND;
-      position_offset = find_attribute(dscene->attributes_map.data(),
-                                       attr_map_offset,
-                                       PRIMITIVE_TRIANGLE,
-                                       ATTR_STD_POSITION)
-                            .offset;
-
-      normal_offset = find_attribute(dscene->attributes_map.data(),
-                                     attr_map_offset,
-                                     PRIMITIVE_TRIANGLE,
-                                     ATTR_STD_CORNER_NORMAL)
-                          .offset;
-      if (normal_offset == ATTR_STD_NOT_FOUND) {
-        normal_offset = find_attribute(dscene->attributes_map.data(),
-                                       attr_map_offset,
-                                       PRIMITIVE_TRIANGLE,
-                                       ATTR_STD_VERTEX_NORMAL)
-                            .offset;
-      }
-      assert(position_offset != ATTR_STD_NOT_FOUND ||
-             static_cast<Mesh *>(geom)->num_triangles() == 0);
-      assert(normal_offset != ATTR_STD_NOT_FOUND ||
-             static_cast<Mesh *>(geom)->num_triangles() == 0);
-      if (kobject.mesh_volume.normal_offset != normal_offset) {
-        kobject.mesh_volume.normal_offset = normal_offset;
-        update = true;
+      entry.position_offset =
+          find_attribute(attr_map_data, g_off, PRIMITIVE_TRIANGLE, ATTR_STD_POSITION).offset;
+      entry.normal_offset =
+          find_attribute(attr_map_data, g_off, PRIMITIVE_TRIANGLE, ATTR_STD_CORNER_NORMAL).offset;
+      if (entry.normal_offset == ATTR_STD_NOT_FOUND) {
+        entry.normal_offset =
+            find_attribute(attr_map_data, g_off, PRIMITIVE_TRIANGLE, ATTR_STD_VERTEX_NORMAL)
+                .offset;
       }
     }
     else if (geom->is_hair()) {
-      position_offset = find_attribute(dscene->attributes_map.data(),
-                                       attr_map_offset,
-                                       PRIMITIVE_CURVE_THICK,
-                                       ATTR_STD_POSITION)
-                            .offset;
-      assert(position_offset != ATTR_STD_NOT_FOUND || static_cast<Hair *>(geom)->num_keys() == 0);
+      entry.position_offset =
+          find_attribute(attr_map_data, g_off, PRIMITIVE_CURVE_THICK, ATTR_STD_POSITION).offset;
     }
     else if (geom->is_pointcloud()) {
-      const PointCloud *pointcloud = static_cast<const PointCloud *>(geom);
-      position_offset = find_attribute(dscene->attributes_map.data(),
-                                       attr_map_offset,
-                                       PRIMITIVE_POINT,
-                                       ATTR_STD_POSITION)
-                            .offset;
-      assert(position_offset != ATTR_STD_NOT_FOUND || pointcloud->num_points() == 0);
-      if (pointcloud->primitive_type() & PRIMITIVE_GSPLAT) {
-        update |= update_gsplat_std_point_attribute_offset_and_flag(
-            *dscene,
-            *pointcloud,
-            attr_map_offset,
-            ATTR_STD_GSPLAT_RADIANCE_BASE,
-            kobject.gsplat.radiance_base_offset_and_flag);
-        update |= update_gsplat_std_point_attribute_offset_and_flag(
-            *dscene,
-            *pointcloud,
-            attr_map_offset,
-            ATTR_STD_GSPLAT_SCALE,
-            kobject.gsplat.scale_offset_and_flag);
-        update |= update_gsplat_std_point_attribute_offset_and_flag(
-            *dscene,
-            *pointcloud,
-            attr_map_offset,
-            ATTR_STD_GSPLAT_ROTATION,
-            kobject.gsplat.rotation_offset_and_flag);
-
-        update |= update_gsplat_std_point_attribute_offset(
-            *dscene,
-            attr_map_offset,
-            ATTR_STD_GSPLAT_RADIANCE_SPHERICAL_HARMONICS_REST,
-            kobject.gsplat.radiance_spherical_harmonics_rest_offset);
-      }
+      entry.position_offset =
+          find_attribute(attr_map_data, g_off, PRIMITIVE_POINT, ATTR_STD_POSITION).offset;
     }
-    if (kobject.position_offset != position_offset) {
-      kobject.position_offset = position_offset;
-      update = true;
-    }
-
-    const int numverts = object_num_motion_verts(geom);
-    if (kobject.numverts != numverts) {
-      kobject.numverts = numverts;
-      update = true;
-    }
+    geom_cache.emplace(geom, entry);
   }
 
-  if (update) {
+  std::atomic<bool> update_atomic(false);
+
+  auto process_object = [&](Object *object) -> bool {
+    bool local_update = false;
+    Geometry *geom = object->geometry;
+    KernelObject &kobject = kobjects[object->index];
+
+    /* An object attribute map cannot have a zero offset because mesh maps come first. */
+    const bool use_geom_cache = (object->attr_map_offset == 0);
+    const size_t attr_map_offset = use_geom_cache ? geom->attr_map_offset :
+                                                    object->attr_map_offset;
+
+    if (kobject.attribute_map_offset != attr_map_offset) {
+      kobject.attribute_map_offset = attr_map_offset;
+      local_update = true;
+    }
+
+    int position_offset = ATTR_STD_NOT_FOUND;
+    int numverts = 0;
+
+    if (use_geom_cache && !(geom->is_pointcloud() &&
+                            (static_cast<const PointCloud *>(geom)->primitive_type() &
+                             PRIMITIVE_GSPLAT)))
+    {
+      const auto it = geom_cache.find(geom);
+      if (it != geom_cache.end()) {
+        position_offset = it->second.position_offset;
+        numverts = it->second.numverts;
+        if (geom->is_mesh() || geom->is_volume()) {
+          const int normal_offset = it->second.normal_offset;
+          assert(position_offset != ATTR_STD_NOT_FOUND ||
+                 static_cast<Mesh *>(geom)->num_triangles() == 0);
+          assert(normal_offset != ATTR_STD_NOT_FOUND ||
+                 static_cast<Mesh *>(geom)->num_triangles() == 0);
+          if (kobject.mesh_volume.normal_offset != normal_offset) {
+            kobject.mesh_volume.normal_offset = normal_offset;
+            local_update = true;
+          }
+        }
+        else if (geom->is_hair()) {
+          assert(position_offset != ATTR_STD_NOT_FOUND ||
+                 static_cast<Hair *>(geom)->num_keys() == 0);
+        }
+        else if (geom->is_pointcloud()) {
+          assert(position_offset != ATTR_STD_NOT_FOUND ||
+                 static_cast<const PointCloud *>(geom)->num_points() == 0);
+        }
+      }
+      else {
+        numverts = object_num_motion_verts(geom);
+      }
+    }
+    else {
+      /* Fallback for objects with per-object attribute maps or Gaussian splats. */
+      if (geom->is_mesh() || geom->is_volume()) {
+        int normal_offset = ATTR_STD_NOT_FOUND;
+        position_offset =
+            find_attribute(attr_map_data, attr_map_offset, PRIMITIVE_TRIANGLE, ATTR_STD_POSITION)
+                .offset;
+
+        normal_offset = find_attribute(
+                            attr_map_data, attr_map_offset, PRIMITIVE_TRIANGLE, ATTR_STD_CORNER_NORMAL)
+                            .offset;
+        if (normal_offset == ATTR_STD_NOT_FOUND) {
+          normal_offset =
+              find_attribute(
+                  attr_map_data, attr_map_offset, PRIMITIVE_TRIANGLE, ATTR_STD_VERTEX_NORMAL)
+                  .offset;
+        }
+        assert(position_offset != ATTR_STD_NOT_FOUND ||
+               static_cast<Mesh *>(geom)->num_triangles() == 0);
+        assert(normal_offset != ATTR_STD_NOT_FOUND ||
+               static_cast<Mesh *>(geom)->num_triangles() == 0);
+        if (kobject.mesh_volume.normal_offset != normal_offset) {
+          kobject.mesh_volume.normal_offset = normal_offset;
+          local_update = true;
+        }
+      }
+      else if (geom->is_hair()) {
+        position_offset =
+            find_attribute(attr_map_data, attr_map_offset, PRIMITIVE_CURVE_THICK, ATTR_STD_POSITION)
+                .offset;
+        assert(position_offset != ATTR_STD_NOT_FOUND ||
+               static_cast<Hair *>(geom)->num_keys() == 0);
+      }
+      else if (geom->is_pointcloud()) {
+        const PointCloud *pointcloud = static_cast<const PointCloud *>(geom);
+        position_offset =
+            find_attribute(attr_map_data, attr_map_offset, PRIMITIVE_POINT, ATTR_STD_POSITION)
+                .offset;
+        assert(position_offset != ATTR_STD_NOT_FOUND || pointcloud->num_points() == 0);
+        if (pointcloud->primitive_type() & PRIMITIVE_GSPLAT) {
+          local_update |= update_gsplat_std_point_attribute_offset_and_flag(
+              *dscene,
+              *pointcloud,
+              attr_map_offset,
+              ATTR_STD_GSPLAT_RADIANCE_BASE,
+              kobject.gsplat.radiance_base_offset_and_flag);
+          local_update |= update_gsplat_std_point_attribute_offset_and_flag(
+              *dscene,
+              *pointcloud,
+              attr_map_offset,
+              ATTR_STD_GSPLAT_SCALE,
+              kobject.gsplat.scale_offset_and_flag);
+          local_update |= update_gsplat_std_point_attribute_offset_and_flag(
+              *dscene,
+              *pointcloud,
+              attr_map_offset,
+              ATTR_STD_GSPLAT_ROTATION,
+              kobject.gsplat.rotation_offset_and_flag);
+
+          local_update |= update_gsplat_std_point_attribute_offset(
+              *dscene,
+              attr_map_offset,
+              ATTR_STD_GSPLAT_RADIANCE_SPHERICAL_HARMONICS_REST,
+              kobject.gsplat.radiance_spherical_harmonics_rest_offset);
+        }
+      }
+      numverts = object_num_motion_verts(geom);
+    }
+
+    if (kobject.position_offset != position_offset) {
+      kobject.position_offset = position_offset;
+      local_update = true;
+    }
+
+    if (kobject.numverts != numverts) {
+      kobject.numverts = numverts;
+      local_update = true;
+    }
+
+    return local_update;
+  };
+
+  if (scene->objects.size() >= 1024) {
+    parallel_for(blocked_range<size_t>(0, scene->objects.size(), 512),
+                 [&](const blocked_range<size_t> &r) {
+                   bool chunk_update = false;
+                   for (size_t idx = r.begin(); idx != r.end(); ++idx) {
+                     chunk_update |= process_object(scene->objects[idx]);
+                   }
+                   if (chunk_update) {
+                     update_atomic.store(true, std::memory_order_relaxed);
+                   }
+                 });
+  }
+  else {
+    bool any_update = false;
+    for (Object *object : scene->objects) {
+      any_update |= process_object(object);
+    }
+    update_atomic.store(any_update, std::memory_order_relaxed);
+  }
+
+  if (update_atomic.load(std::memory_order_relaxed)) {
     dscene->objects.copy_to_device();
   }
 }
@@ -1271,23 +1399,16 @@ void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, P
   /* todo: normals and displacement should be done before applying transform! */
   /* todo: create objects/geometry in right order! */
 
-  /* counter geometry users */
-  map<Geometry *, int> geometry_users;
+  /* Count geometry users with O(1) hash map instead of red-black tree map. */
+  unordered_map<Geometry *, int> geometry_users;
+  geometry_users.reserve(scene->geometry.size());
   const Scene::MotionType need_motion = scene->need_motion();
   const bool motion_blur = need_motion == Scene::MOTION_BLUR;
   const bool apply_to_motion = need_motion != Scene::MOTION_PASS &&
                                need_motion != Scene::MOTION_PASS_INTERACTIVE;
-  int i = 0;
 
   for (Object *object : scene->objects) {
-    const map<Geometry *, int>::iterator it = geometry_users.find(object->geometry);
-
-    if (it == geometry_users.end()) {
-      geometry_users[object->geometry] = 1;
-    }
-    else {
-      it->second++;
-    }
+    geometry_users[object->geometry]++;
   }
 
   if (progress.get_cancel()) {
@@ -1296,13 +1417,12 @@ void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, P
 
   uint *object_flag = dscene->object_flag.data();
 
-  /* apply transforms for objects with single user geometry */
+  /* Collect single-user geometries whose transforms can be applied independently in parallel. */
+  vector<Object *> to_transform;
+  to_transform.reserve(scene->geometry.size());
+
+  int i = 0;
   for (Object *object : scene->objects) {
-    /* Annoying feedback loop here: we can't use is_instanced() because
-     * it'll use uninitialized transform_applied flag.
-     *
-     * Could be solved by moving reference counter to Geometry.
-     */
     Geometry *geom = object->geometry;
     bool apply = (geometry_users[geom] == 1) && !geom->has_surface_bssrdf &&
                  !geom->has_true_displacement();
@@ -1328,12 +1448,7 @@ void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, P
     if (apply) {
       if (!(motion_blur && object->use_motion())) {
         if (!geom->transform_applied) {
-          object->apply_transform(apply_to_motion);
-          geom->transform_applied = true;
-
-          if (progress.get_cancel()) {
-            return;
-          }
+          to_transform.push_back(object);
         }
 
         object_flag[i] |= SD_OBJECT_TRANSFORM_APPLIED;
@@ -1341,6 +1456,16 @@ void ObjectManager::apply_static_transforms(DeviceScene *dscene, Scene *scene, P
     }
 
     i++;
+  }
+
+  if (!to_transform.empty()) {
+    parallel_for_each(to_transform.begin(), to_transform.end(), [&](Object *object) {
+      if (progress.get_cancel()) {
+        return;
+      }
+      object->apply_transform(apply_to_motion);
+      object->geometry->transform_applied = true;
+    });
   }
 }
 

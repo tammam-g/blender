@@ -5,6 +5,8 @@
 
 #ifdef WITH_OPTIX
 
+#  include <atomic>
+
 #  include "device/optix/device_impl.h"
 #  include "device/optix/queue.h"
 
@@ -2336,161 +2338,238 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
     }
 
     int tlas_requires_anyhit_visibility = 0;
-    for (Object *ob : bvh->objects) {
-      /* Skip non-traceable objects. */
-      if (!ob->is_traceable()) {
-        continue;
+    if (!pipeline_options.usesMotionBlur && bvh->objects.size() >= 1024) {
+      struct TraceableEntry {
+        Object *ob;
+        OptixTraversableHandle handle;
+      };
+      vector<TraceableEntry> traceable;
+      traceable.reserve(bvh->objects.size());
+      for (Object *ob : bvh->objects) {
+        if (!ob->is_traceable()) {
+          continue;
+        }
+        BVHOptiX *const blas = static_cast<BVHOptiX *>(ob->get_geometry()->bvh.get());
+        const OptixTraversableHandle handle = blas->traversable_handle;
+        if (handle == 0) {
+          continue;
+        }
+        traceable.push_back({ob, handle});
       }
 
-      BVHOptiX *const blas = static_cast<BVHOptiX *>(ob->get_geometry()->bvh.get());
-      OptixTraversableHandle handle = blas->traversable_handle;
-      if (handle == 0) {
-        continue;
-      }
+      num_instances = static_cast<unsigned int>(traceable.size());
+      OptixInstance *instances_ptr = instances.data();
+      std::atomic<int> anyhit_vis_atomic(0);
 
-      OptixInstance &instance = instances[num_instances++];
-      memset(&instance, 0, sizeof(instance));
+      parallel_for(blocked_range<size_t>(0, traceable.size(), 512),
+                   [&](const blocked_range<size_t> &r) {
+                     int local_anyhit_vis = 0;
+                     for (size_t idx = r.begin(); idx < r.end(); ++idx) {
+                       Object *const ob = traceable[idx].ob;
+                       const OptixTraversableHandle handle = traceable[idx].handle;
+                       Geometry *const geom = ob->get_geometry();
 
-      /* Clear transform to identity matrix. */
-      instance.transform[0] = 1.0f;
-      instance.transform[5] = 1.0f;
-      instance.transform[10] = 1.0f;
+                       OptixInstance &instance = instances_ptr[idx];
+                       memset(&instance, 0, sizeof(instance));
+                       instance.transform[0] = 1.0f;
+                       instance.transform[5] = 1.0f;
+                       instance.transform[10] = 1.0f;
+                       instance.instanceId = ob->get_device_index();
+                       instance.visibilityMask = ob->visibility_for_tracing() & 0xFF;
 
-      /* Set user instance ID to object index. */
-      instance.instanceId = ob->get_device_index();
+                       const uint exact_low_vis = instance.visibilityMask;
+                       if (0 == instance.visibilityMask) {
+                         instance.visibilityMask = 0xFF;
+                       }
 
-      /* Add some of the object visibility bits to the mask.
-       * __prim_visibility contains the combined visibility bits of all instances, so is not
-       * reliable if they differ between instances. But the OptiX visibility mask can only contain
-       * 8 bits, so have to trade-off here and select just a few important ones.
-       */
-      instance.visibilityMask = ob->visibility_for_tracing() & 0xFF;
+                       if (geom->is_hair()) {
+                         const Hair *hair = static_cast<const Hair *>(geom);
+                         if (hair->curve_shape == CURVE_RIBBON) {
+                           instance.sbtOffset = PG_HITD_CURVE_RIBBON - PG_HITD;
+                           instance.visibilityMask |= 4;
+                         }
+                         else if (hair->curve_shape == CURVE_THICK_LINEAR) {
+                           instance.sbtOffset = PG_HITD_CURVE_LINEAR - PG_HITD;
+                         }
+                       }
+                       else if (geom->is_pointcloud()) {
+                         instance.sbtOffset = PG_HITD_POINTCLOUD - PG_HITD;
+                         instance.visibilityMask |= 4;
+                       }
 
-      /* Have to have at least one bit in the mask, or else instance would always be culled. */
-      const uint exact_low_vis = instance.visibilityMask;
-      if (0 == instance.visibilityMask) {
-        instance.visibilityMask = 0xFF;
-      }
+                       if (instance.visibilityMask != exact_low_vis) {
+                         local_anyhit_vis = 1;
+                       }
+                       instance.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
+                       instance.traversableHandle = handle;
 
-      if (ob->get_geometry()->is_hair()) {
-        const Hair *hair = static_cast<const Hair *>(ob->get_geometry());
-        if (hair->curve_shape == CURVE_RIBBON) {
-          instance.sbtOffset = PG_HITD_CURVE_RIBBON - PG_HITD;
+                       if (geom->is_instanced()) {
+                         memcpy(instance.transform, &ob->get_tfm(), sizeof(instance.transform));
+                       }
+                     }
+                     if (local_anyhit_vis) {
+                       anyhit_vis_atomic.store(1, std::memory_order_relaxed);
+                     }
+                   });
+      tlas_requires_anyhit_visibility = anyhit_vis_atomic.load(std::memory_order_relaxed);
+    }
+    else {
+      for (Object *ob : bvh->objects) {
+        /* Skip non-traceable objects. */
+        if (!ob->is_traceable()) {
+          continue;
+        }
 
-          /* Also skip curve ribbons in local trace calls. */
+        BVHOptiX *const blas = static_cast<BVHOptiX *>(ob->get_geometry()->bvh.get());
+        OptixTraversableHandle handle = blas->traversable_handle;
+        if (handle == 0) {
+          continue;
+        }
+
+        OptixInstance &instance = instances[num_instances++];
+        memset(&instance, 0, sizeof(instance));
+
+        /* Clear transform to identity matrix. */
+        instance.transform[0] = 1.0f;
+        instance.transform[5] = 1.0f;
+        instance.transform[10] = 1.0f;
+
+        /* Set user instance ID to object index. */
+        instance.instanceId = ob->get_device_index();
+
+        /* Add some of the object visibility bits to the mask.
+         * __prim_visibility contains the combined visibility bits of all instances, so is not
+         * reliable if they differ between instances. But the OptiX visibility mask can only
+         * contain 8 bits, so have to trade-off here and select just a few important ones.
+         */
+        instance.visibilityMask = ob->visibility_for_tracing() & 0xFF;
+
+        /* Have to have at least one bit in the mask, or else instance would always be culled. */
+        const uint exact_low_vis = instance.visibilityMask;
+        if (0 == instance.visibilityMask) {
+          instance.visibilityMask = 0xFF;
+        }
+
+        if (ob->get_geometry()->is_hair()) {
+          const Hair *hair = static_cast<const Hair *>(ob->get_geometry());
+          if (hair->curve_shape == CURVE_RIBBON) {
+            instance.sbtOffset = PG_HITD_CURVE_RIBBON - PG_HITD;
+
+            /* Also skip curve ribbons in local trace calls. */
+            instance.visibilityMask |= 4;
+          }
+          else if (hair->curve_shape == CURVE_THICK_LINEAR) {
+            instance.sbtOffset = PG_HITD_CURVE_LINEAR - PG_HITD;
+            if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
+              instance.sbtOffset = PG_HITD_CURVE_LINEAR_MOTION - PG_HITD;
+            }
+          }
+          else {
+            if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
+              /* Select between motion blur and non-motion blur built-in intersection module. */
+              instance.sbtOffset = PG_HITD_MOTION - PG_HITD;
+            }
+          }
+        }
+        else if (ob->get_geometry()->is_pointcloud()) {
+          /* Use the hit group that has an intersection program for point clouds. */
+          instance.sbtOffset = PG_HITD_POINTCLOUD - PG_HITD;
+
+          /* Also skip point clouds in local trace calls. */
           instance.visibilityMask |= 4;
         }
-        else if (hair->curve_shape == CURVE_THICK_LINEAR) {
-          instance.sbtOffset = PG_HITD_CURVE_LINEAR - PG_HITD;
-          if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
-            instance.sbtOffset = PG_HITD_CURVE_LINEAR_MOTION - PG_HITD;
+
+        if (instance.visibilityMask != exact_low_vis) {
+          tlas_requires_anyhit_visibility = 1;
+        }
+        {
+          /* Can disable __anyhit__kernel_optix_visibility_test by default (except for thick curves,
+           * since it needs to filter out end-caps there).
+           *
+           * It is enabled where necessary (visibility mask exceeds 8 bits or the other any-hit
+           * programs like __anyhit__kernel_optix_shadow_all_hit) via OPTIX_RAY_FLAG_ENFORCE_ANYHIT.
+           */
+          instance.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
+        }
+
+        /* Insert motion traversable if object has motion. */
+        if (pipeline_options.usesMotionBlur && ob->use_motion()) {
+          size_t motion_keys = max(ob->get_motion().size(), (size_t)2) - 2;
+          size_t motion_transform_size = sizeof(OptixSRTMotionTransform) +
+                                         motion_keys * sizeof(OptixSRTData);
+
+          const CUDAContextScope scope(this);
+
+          motion_transform_offset = align_up(motion_transform_offset,
+                                             OPTIX_TRANSFORM_BYTE_ALIGNMENT);
+          CUdeviceptr motion_transform_gpu = bvh_optix->motion_transform_data->device_pointer +
+                                             motion_transform_offset;
+          motion_transform_offset += motion_transform_size;
+
+          /* Allocate host side memory for motion transform and fill it with transform data. */
+          array<uint8_t> motion_transform_storage(motion_transform_size);
+          OptixSRTMotionTransform *motion_transform = reinterpret_cast<OptixSRTMotionTransform *>(
+              motion_transform_storage.data());
+          motion_transform->child = handle;
+          motion_transform->motionOptions.numKeys = ob->get_motion().size();
+          motion_transform->motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
+          motion_transform->motionOptions.timeBegin = 0.0f;
+          motion_transform->motionOptions.timeEnd = 1.0f;
+
+          OptixSRTData *const srt_data = motion_transform->srtData;
+          array<DecomposedTransform> decomp(ob->get_motion().size());
+          transform_motion_decompose(
+              decomp.data(), ob->get_motion().data(), ob->get_motion().size());
+
+          for (size_t i = 0; i < ob->get_motion().size(); ++i) {
+            /* Scale. */
+            srt_data[i].sx = decomp[i].y.w; /* scale.x.x */
+            srt_data[i].sy = decomp[i].z.w; /* scale.y.y */
+            srt_data[i].sz = decomp[i].w.w; /* scale.z.z */
+
+            /* Shear. */
+            srt_data[i].a = decomp[i].z.x; /* scale.x.y */
+            srt_data[i].b = decomp[i].z.y; /* scale.x.z */
+            srt_data[i].c = decomp[i].w.x; /* scale.y.z */
+            assert(decomp[i].z.z == 0.0f); /* scale.y.x */
+            assert(decomp[i].w.y == 0.0f); /* scale.z.x */
+            assert(decomp[i].w.z == 0.0f); /* scale.z.y */
+
+            /* Pivot point. */
+            srt_data[i].pvx = 0.0f;
+            srt_data[i].pvy = 0.0f;
+            srt_data[i].pvz = 0.0f;
+
+            /* Rotation. */
+            srt_data[i].qx = decomp[i].x.x;
+            srt_data[i].qy = decomp[i].x.y;
+            srt_data[i].qz = decomp[i].x.z;
+            srt_data[i].qw = decomp[i].x.w;
+
+            /* Translation. */
+            srt_data[i].tx = decomp[i].y.x;
+            srt_data[i].ty = decomp[i].y.y;
+            srt_data[i].tz = decomp[i].y.z;
           }
+
+          /* Upload motion transform to GPU. */
+          cuMemcpyHtoD(motion_transform_gpu, motion_transform, motion_transform_size);
+          motion_transform = nullptr;
+          motion_transform_storage.clear();
+
+          /* Get traversable handle to motion transform. */
+          optixConvertPointerToTraversableHandle(context,
+                                                 motion_transform_gpu,
+                                                 OPTIX_TRAVERSABLE_TYPE_SRT_MOTION_TRANSFORM,
+                                                 &instance.traversableHandle);
         }
         else {
-          if (pipeline_options.usesMotionBlur && hair->has_motion_blur()) {
-            /* Select between motion blur and non-motion blur built-in intersection module. */
-            instance.sbtOffset = PG_HITD_MOTION - PG_HITD;
+          instance.traversableHandle = handle;
+
+          if (ob->get_geometry()->is_instanced()) {
+            /* Set transform matrix. */
+            memcpy(instance.transform, &ob->get_tfm(), sizeof(instance.transform));
           }
-        }
-      }
-      else if (ob->get_geometry()->is_pointcloud()) {
-        /* Use the hit group that has an intersection program for point clouds. */
-        instance.sbtOffset = PG_HITD_POINTCLOUD - PG_HITD;
-
-        /* Also skip point clouds in local trace calls. */
-        instance.visibilityMask |= 4;
-      }
-
-      if (instance.visibilityMask != exact_low_vis) {
-        tlas_requires_anyhit_visibility = 1;
-      }
-      {
-        /* Can disable __anyhit__kernel_optix_visibility_test by default (except for thick curves,
-         * since it needs to filter out end-caps there).
-         *
-         * It is enabled where necessary (visibility mask exceeds 8 bits or the other any-hit
-         * programs like __anyhit__kernel_optix_shadow_all_hit) via OPTIX_RAY_FLAG_ENFORCE_ANYHIT.
-         */
-        instance.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
-      }
-
-      /* Insert motion traversable if object has motion. */
-      if (pipeline_options.usesMotionBlur && ob->use_motion()) {
-        size_t motion_keys = max(ob->get_motion().size(), (size_t)2) - 2;
-        size_t motion_transform_size = sizeof(OptixSRTMotionTransform) +
-                                       motion_keys * sizeof(OptixSRTData);
-
-        const CUDAContextScope scope(this);
-
-        motion_transform_offset = align_up(motion_transform_offset,
-                                           OPTIX_TRANSFORM_BYTE_ALIGNMENT);
-        CUdeviceptr motion_transform_gpu = bvh_optix->motion_transform_data->device_pointer +
-                                           motion_transform_offset;
-        motion_transform_offset += motion_transform_size;
-
-        /* Allocate host side memory for motion transform and fill it with transform data. */
-        array<uint8_t> motion_transform_storage(motion_transform_size);
-        OptixSRTMotionTransform *motion_transform = reinterpret_cast<OptixSRTMotionTransform *>(
-            motion_transform_storage.data());
-        motion_transform->child = handle;
-        motion_transform->motionOptions.numKeys = ob->get_motion().size();
-        motion_transform->motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
-        motion_transform->motionOptions.timeBegin = 0.0f;
-        motion_transform->motionOptions.timeEnd = 1.0f;
-
-        OptixSRTData *const srt_data = motion_transform->srtData;
-        array<DecomposedTransform> decomp(ob->get_motion().size());
-        transform_motion_decompose(
-            decomp.data(), ob->get_motion().data(), ob->get_motion().size());
-
-        for (size_t i = 0; i < ob->get_motion().size(); ++i) {
-          /* Scale. */
-          srt_data[i].sx = decomp[i].y.w; /* scale.x.x */
-          srt_data[i].sy = decomp[i].z.w; /* scale.y.y */
-          srt_data[i].sz = decomp[i].w.w; /* scale.z.z */
-
-          /* Shear. */
-          srt_data[i].a = decomp[i].z.x; /* scale.x.y */
-          srt_data[i].b = decomp[i].z.y; /* scale.x.z */
-          srt_data[i].c = decomp[i].w.x; /* scale.y.z */
-          assert(decomp[i].z.z == 0.0f); /* scale.y.x */
-          assert(decomp[i].w.y == 0.0f); /* scale.z.x */
-          assert(decomp[i].w.z == 0.0f); /* scale.z.y */
-
-          /* Pivot point. */
-          srt_data[i].pvx = 0.0f;
-          srt_data[i].pvy = 0.0f;
-          srt_data[i].pvz = 0.0f;
-
-          /* Rotation. */
-          srt_data[i].qx = decomp[i].x.x;
-          srt_data[i].qy = decomp[i].x.y;
-          srt_data[i].qz = decomp[i].x.z;
-          srt_data[i].qw = decomp[i].x.w;
-
-          /* Translation. */
-          srt_data[i].tx = decomp[i].y.x;
-          srt_data[i].ty = decomp[i].y.y;
-          srt_data[i].tz = decomp[i].y.z;
-        }
-
-        /* Upload motion transform to GPU. */
-        cuMemcpyHtoD(motion_transform_gpu, motion_transform, motion_transform_size);
-        motion_transform = nullptr;
-        motion_transform_storage.clear();
-
-        /* Get traversable handle to motion transform. */
-        optixConvertPointerToTraversableHandle(context,
-                                               motion_transform_gpu,
-                                               OPTIX_TRAVERSABLE_TYPE_SRT_MOTION_TRANSFORM,
-                                               &instance.traversableHandle);
-      }
-      else {
-        instance.traversableHandle = handle;
-
-        if (ob->get_geometry()->is_instanced()) {
-          /* Set transform matrix. */
-          memcpy(instance.transform, &ob->get_tfm(), sizeof(instance.transform));
         }
       }
     }

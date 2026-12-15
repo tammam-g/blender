@@ -19,6 +19,7 @@
 
 #include "util/log.h"
 #include "util/set.h"
+#include "util/tbb.h"
 
 #include "mikktspace.hh"
 
@@ -556,43 +557,52 @@ void Mesh::apply_transform(const Transform &tfm, const bool apply_to_motion)
   /* apply to mesh vertices */
   packed_float3 *verts = get_position_for_write();
   const size_t num_verts = this->num_verts();
-  for (size_t i = 0; i < num_verts; i++) {
-    verts[i] = transform_point(&tfm, verts[i]);
+  if (num_verts >= 16384) {
+    parallel_for(blocked_range<size_t>(0, num_verts, 8192),
+                 [&](const blocked_range<size_t> &r) {
+                   for (size_t i = r.begin(); i < r.end(); i++) {
+                     verts[i] = transform_point(&tfm, verts[i]);
+                   }
+                 });
+  }
+  else {
+    for (size_t i = 0; i < num_verts; i++) {
+      verts[i] = transform_point(&tfm, verts[i]);
+    }
   }
 
   tag_position_modified();
 
+  auto transform_normals = [](packed_normal *normals, const size_t count, const Transform &ntfm) {
+    if (count >= 8192) {
+      parallel_for(blocked_range<size_t>(0, count, 4096), [&](const blocked_range<size_t> &r) {
+        for (size_t i = r.begin(); i < r.end(); i++) {
+          normals[i] = packed_normal(normalize(transform_direction(&ntfm, normals[i].decode())));
+        }
+      });
+    }
+    else {
+      for (size_t i = 0; i < count; i++) {
+        normals[i] = packed_normal(normalize(transform_direction(&ntfm, normals[i].decode())));
+      }
+    }
+  };
+
   Attribute *attr_vN = attributes.find(ATTR_STD_VERTEX_NORMAL);
   if (attr_vN) {
-    const Transform ntfm = transform_normal;
-    const size_t num_verts = this->num_verts();
-    packed_normal *vN = attr_vN->data_for_write<packed_normal>();
-
-    for (size_t i = 0; i < num_verts; i++) {
-      vN[i] = packed_normal(normalize(transform_direction(&ntfm, vN[i].decode())));
-    }
+    transform_normals(attr_vN->data_for_write<packed_normal>(), this->num_verts(), transform_normal);
   }
 
   Attribute *attr_cN = attributes.find(ATTR_STD_CORNER_NORMAL);
   if (attr_cN) {
-    const Transform ntfm = transform_normal;
-    const size_t num_corners = triangles.size();
-    packed_normal *cN = attr_cN->data_for_write<packed_normal>();
-
-    for (size_t i = 0; i < num_corners; i++) {
-      cN[i] = packed_normal(normalize(transform_direction(&ntfm, cN[i].decode())));
-    }
+    transform_normals(
+        attr_cN->data_for_write<packed_normal>(), triangles.size(), transform_normal);
   }
 
   Attribute *attr_uN = attributes.find(ATTR_STD_NORMAL_UNDISPLACED);
   if (attr_uN) {
-    const Transform ntfm = transform_normal;
     const size_t size = attr_uN->buffer_size(this, ATTR_PRIM_GEOMETRY) / sizeof(packed_normal);
-    packed_normal *uN = attr_uN->data_for_write<packed_normal>();
-
-    for (size_t i = 0; i < size; i++) {
-      uN[i] = packed_normal(normalize(transform_direction(&ntfm, uN[i].decode())));
-    }
+    transform_normals(attr_uN->data_for_write<packed_normal>(), size, transform_normal);
   }
 
   if (apply_to_motion) {
@@ -668,22 +678,49 @@ void Mesh::add_vertex_normals()
     /* compute vertex normals */
     vector<float3> vN_float(verts_size, zero_float3());
 
-    for (size_t i = 0; i < triangles_size; i++) {
-      const float3 fN = get_triangle(i).compute_normal(verts_ptr);
-      for (size_t j = 0; j < 3; j++) {
-        vN_float[get_triangle(i).v[j]] += fN;
-      }
-    }
-
-    if (flip) {
-      for (size_t i = 0; i < verts_size; i++) {
-        vN[i] = packed_normal(-normalize(vN_float[i]));
+    if (triangles_size >= 65536) {
+      vector<float3> face_normals(triangles_size);
+      parallel_for(blocked_range<size_t>(0, triangles_size, 4096),
+                   [&](const blocked_range<size_t> &r) {
+                     for (size_t i = r.begin(); i < r.end(); i++) {
+                       face_normals[i] = get_triangle(i).compute_normal(verts_ptr);
+                     }
+                   });
+      const int *tris = triangles.data();
+      for (size_t i = 0; i < triangles_size; i++) {
+        const float3 fN = face_normals[i];
+        vN_float[tris[i * 3 + 0]] += fN;
+        vN_float[tris[i * 3 + 1]] += fN;
+        vN_float[tris[i * 3 + 2]] += fN;
       }
     }
     else {
-      for (size_t i = 0; i < verts_size; i++) {
-        vN[i] = packed_normal(normalize(vN_float[i]));
+      for (size_t i = 0; i < triangles_size; i++) {
+        const float3 fN = get_triangle(i).compute_normal(verts_ptr);
+        for (size_t j = 0; j < 3; j++) {
+          vN_float[get_triangle(i).v[j]] += fN;
+        }
       }
+    }
+
+    auto pack_normals = [&](const size_t begin, const size_t end) {
+      if (flip) {
+        for (size_t i = begin; i < end; i++) {
+          vN[i] = packed_normal(-normalize(vN_float[i]));
+        }
+      }
+      else {
+        for (size_t i = begin; i < end; i++) {
+          vN[i] = packed_normal(normalize(vN_float[i]));
+        }
+      }
+    };
+    if (verts_size >= 8192) {
+      parallel_for(blocked_range<size_t>(0, verts_size, 4096),
+                   [&](const blocked_range<size_t> &r) { pack_normals(r.begin(), r.end()); });
+    }
+    else {
+      pack_normals(0, verts_size);
     }
   }
 
