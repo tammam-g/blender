@@ -111,14 +111,23 @@ CCL_NAMESPACE_BEGIN
 #  define SVM_EVAL_STACK_SIZE __SVM_EVAL_STACK_SIZE__
 #endif
 
+#ifdef __KERNEL_CUDA_SVM_JIT__
+/* __CUDA_SVM_JIT_CODE__ */
+#endif
+
 /* Main Interpreter Loop */
 template<uint64_t node_feature_mask, ShaderType type, typename ConstIntegratorGenericState>
-ccl_device void svm_eval_nodes(KernelGlobals kg,
-                               ConstIntegratorGenericState state,
-                               ccl_private ShaderData *sd,
-                               ccl_global float *render_buffer,
-                               const PathRayVisibility path_visibility,
-                               const uint32_t path_flag)
+#ifdef __KERNEL_CUDA_SVM_JIT__
+ccl_device_noinline_always void svm_eval_nodes_interpreter(
+#else
+ccl_device void svm_eval_nodes(
+#endif
+    KernelGlobals kg,
+    ConstIntegratorGenericState state,
+    ccl_private ShaderData *sd,
+    ccl_global float *render_buffer,
+    const PathRayVisibility path_visibility,
+    const uint32_t path_flag)
 {
 #ifdef __KERNEL_ONEAPI__
   /* On Intel GPUs, for large structs in private memory, an alignment of 64 gives the best
@@ -688,5 +697,32 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
     }
   }
 }
+
+#ifdef __KERNEL_CUDA_SVM_JIT__
+template<uint64_t node_feature_mask, ShaderType type, typename ConstIntegratorGenericState>
+ccl_device void svm_eval_nodes(KernelGlobals kg,
+                               ConstIntegratorGenericState state,
+                               ccl_private ShaderData *sd,
+                               ccl_global float *render_buffer,
+                               const PathRayVisibility path_visibility,
+                               const uint32_t path_flag)
+{
+  if constexpr (type == SHADER_TYPE_SURFACE && svm_jit_surface_complete<node_feature_mask>()) {
+    svm_jit_eval_surface<node_feature_mask>(
+        kg, state, sd, render_buffer, path_visibility, path_flag);
+  }
+  else {
+    if constexpr (type == SHADER_TYPE_SURFACE) {
+      if (svm_jit_eval_surface<node_feature_mask>(
+              kg, state, sd, render_buffer, path_visibility, path_flag))
+      {
+        return;
+      }
+    }
+    svm_eval_nodes_interpreter<node_feature_mask, type>(
+        kg, state, sd, render_buffer, path_visibility, path_flag);
+  }
+}
+#endif
 
 CCL_NAMESPACE_END

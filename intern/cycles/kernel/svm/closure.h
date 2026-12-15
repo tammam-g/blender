@@ -156,20 +156,62 @@ principled_bsdf_emission(KernelGlobals kg,
   return weight;
 }
 
-template<uint64_t node_feature_mask, ShaderType shader_type>
-#ifndef __KERNEL_ONEAPI__
-ccl_device_noinline
-#else
-ccl_device
+#ifdef __KERNEL_CUDA__
+template<typename ExpectedT, typename ProvidedT>
+struct SvmBsdfConstHelper {
+  static ccl_device_inline_method ExpectedT get(const ProvidedT & /*provided*/)
+  {
+    return ExpectedT{};
+  }
+};
+
+template<typename T> struct SvmBsdfConstHelper<T, T> {
+  static ccl_device_inline_method const T &get(const T &provided)
+  {
+    return provided;
+  }
+};
+
+template<typename DataT> struct SvmBsdfConstFetcher {
+  const DataT &data;
+
+  template<typename T> ccl_device_inline_method decltype(auto) get() const
+  {
+    return SvmBsdfConstHelper<T, DataT>::get(data);
+  }
+  template<typename T> ccl_device_inline_method void skip() const {}
+  ccl_device_inline_method void skip_type(const uint /*type*/) const {}
+};
 #endif
-    int svm_node_closure_bsdf(KernelGlobals kg,
-                              ccl_private ShaderData *sd,
-                              ccl_private float *ccl_restrict stack,
-                              Spectrum closure_weight,
-                              const ccl_global SVMNodeClosureBsdf &ccl_restrict node,
-                              const PathRayVisibility ray_visibility,
-                              const uint32_t path_flag,
-                              int offset)
+
+struct SvmBsdfStreamFetcher {
+  KernelGlobals kg;
+  ccl_private int *offset;
+
+  template<typename T> ccl_device_inline_method const ccl_global T &get() const
+  {
+    return svm_node_get<T>(kg, offset);
+  }
+  template<typename T> ccl_device_inline_method void skip() const
+  {
+    *offset += sizeof(T) / sizeof(uint);
+  }
+  ccl_device_inline_method void skip_type(const uint type) const
+  {
+    *offset = svm_node_closure_bsdf_skip(*offset, type);
+  }
+};
+
+template<uint64_t node_feature_mask, ShaderType shader_type, typename Fetcher>
+ccl_device_forceinline void svm_node_closure_bsdf_impl(
+    KernelGlobals kg,
+    ccl_private ShaderData *sd,
+    ccl_private float *ccl_restrict stack,
+    Spectrum closure_weight,
+    const ccl_global SVMNodeClosureBsdf &ccl_restrict node,
+    const PathRayVisibility ray_visibility,
+    const uint32_t path_flag,
+    Fetcher fetcher)
 {
   ClosureType type = node.closure_type;
 
@@ -177,36 +219,40 @@ ccl_device
 
   /* Only compute BSDF for surfaces, transparent variable is shared with volume extinction. */
   if constexpr (shader_type != SHADER_TYPE_SURFACE) {
-    return svm_node_closure_bsdf_skip(offset, type);
+    fetcher.skip_type(type);
+    return;
   }
   IF_KERNEL_NODES_FEATURE (BSDF) {
     if (mix_weight == 0.0f) {
-      return svm_node_closure_bsdf_skip(offset, type);
+      fetcher.skip_type(type);
+      return;
     }
   }
   else IF_KERNEL_NODES_FEATURE (EMISSION) {
     if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_PRINCIPLED_ID)) {
       if (mix_weight == 0.0f || type != CLOSURE_BSDF_PRINCIPLED_ID) {
         /* Only principled BSDF can have emission. */
-        return svm_node_closure_bsdf_skip(offset, type);
+        fetcher.skip_type(type);
+        return;
       }
 
-      const ccl_global SVMNodePrincipledBsdfData &data = svm_node_get<SVMNodePrincipledBsdfData>(
-          kg, &offset);
+      const auto &data = fetcher.template get<SVMNodePrincipledBsdfData>();
 
       float3 N = stack_load_float3_default(stack, data.normal_offset, sd->N);
       N = safe_normalize_fallback(N, sd->N);
 
       principled_bsdf_emission(kg, sd, stack, data, N, ray_visibility, path_flag, mix_weight);
 
-      return offset;
+      return;
     }
     else {
-      return svm_node_closure_bsdf_skip(offset, type);
+      fetcher.skip_type(type);
+      return;
     }
   }
   else {
-    return svm_node_closure_bsdf_skip(offset, type);
+    fetcher.skip_type(type);
+    return;
   }
 
   const Spectrum black = zero_spectrum();
@@ -214,11 +260,10 @@ ccl_device
   switch (type) {
     case CLOSURE_BSDF_PRINCIPLED_ID: {
       if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_PRINCIPLED_ID)) {
-        offset += sizeof(SVMNodePrincipledBsdfData) / sizeof(uint);
+        fetcher.template skip<SVMNodePrincipledBsdfData>();
         break;
       }
-      const ccl_global SVMNodePrincipledBsdfData &data = svm_node_get<SVMNodePrincipledBsdfData>(
-          kg, &offset);
+      const auto &data = fetcher.template get<SVMNodePrincipledBsdfData>();
 
       float3 N = stack_load_float3_default(stack, data.normal_offset, sd->N);
       N = safe_normalize_fallback(N, sd->N);
@@ -466,8 +511,7 @@ ccl_device
       break;
     }
     case CLOSURE_BSDF_DIFFUSE_ID: {
-      const ccl_global SVMNodeDiffuseBsdfData &bsdf_data = svm_node_get<SVMNodeDiffuseBsdfData>(
-          kg, &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeDiffuseBsdfData>();
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
       N = safe_normalize_fallback(N, sd->N);
 
@@ -483,8 +527,7 @@ ccl_device
       break;
     }
     case CLOSURE_BSDF_TRANSLUCENT_ID: {
-      const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
-          kg, &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeSimpleBsdfData>();
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
       N = safe_normalize_fallback(N, sd->N);
 
@@ -495,7 +538,7 @@ ccl_device
       break;
     }
     case CLOSURE_BSDF_TRANSPARENT_ID: {
-      svm_node_get<SVMNodeSimpleBsdfData>(kg, &offset);
+      fetcher.template skip<SVMNodeSimpleBsdfData>();
       const Spectrum weight = closure_weight * mix_weight;
       bsdf_transparent_setup(sd, weight, path_flag);
       break;
@@ -505,11 +548,10 @@ ccl_device
       if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_PHYSICAL_CONDUCTOR) &&
                     !BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_F82_CONDUCTOR))
       {
-        offset += sizeof(SVMNodeMetallicBsdfData) / sizeof(uint);
+        fetcher.template skip<SVMNodeMetallicBsdfData>();
         break;
       }
-      const ccl_global SVMNodeMetallicBsdfData &cdata = svm_node_get<SVMNodeMetallicBsdfData>(
-          kg, &offset);
+      const auto &cdata = fetcher.template get<SVMNodeMetallicBsdfData>();
 
 #ifdef __CAUSTICS_TRICKS__
       if (!kernel_data.integrator.caustics_reflective &&
@@ -601,11 +643,10 @@ ccl_device
     }
     case CLOSURE_BSDF_RAY_PORTAL_ID: {
       if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_RAY_PORTAL_ID)) {
-        offset += sizeof(SVMNodeRayPortalBsdfData) / sizeof(uint);
+        fetcher.template skip<SVMNodeRayPortalBsdfData>();
         break;
       }
-      const ccl_global SVMNodeRayPortalBsdfData &bsdf_data =
-          svm_node_get<SVMNodeRayPortalBsdfData>(kg, &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeRayPortalBsdfData>();
       const Spectrum weight = closure_weight * mix_weight;
       const float3 position = stack_load_float3_default(stack, bsdf_data.position_offset, sd->P);
       const float3 direction = stack_load(stack, bsdf_data.direction);
@@ -616,8 +657,7 @@ ccl_device
     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
     case CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID: {
-      const ccl_global SVMNodeGlossyBsdfData &bsdf_data = svm_node_get<SVMNodeGlossyBsdfData>(
-          kg, &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeGlossyBsdfData>();
 
 #ifdef __CAUSTICS_TRICKS__
       if (!kernel_data.integrator.caustics_reflective &&
@@ -688,8 +728,7 @@ ccl_device
     }
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID: {
-      const ccl_global SVMNodeRefractionBsdfData &bsdf_data =
-          svm_node_get<SVMNodeRefractionBsdfData>(kg, &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeRefractionBsdfData>();
 
 #ifdef __CAUSTICS_TRICKS__
       if (!kernel_data.integrator.caustics_refractive &&
@@ -731,8 +770,7 @@ ccl_device
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
     case CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID: {
-      const ccl_global SVMNodeGlassBsdfData &bsdf_data = svm_node_get<SVMNodeGlassBsdfData>(
-          kg, &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeGlassBsdfData>();
 
 #ifdef __CAUSTICS_TRICKS__
       const bool reflective_caustics = (kernel_data.integrator.caustics_reflective ||
@@ -813,11 +851,10 @@ ccl_device
     }
     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID: {
       if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)) {
-        offset += sizeof(SVMNodeSimpleBsdfData) / sizeof(uint);
+        fetcher.template skip<SVMNodeSimpleBsdfData>();
         break;
       }
-      const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
-          kg, &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeSimpleBsdfData>();
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
       N = safe_normalize_fallback(N, sd->N);
 
@@ -835,11 +872,10 @@ ccl_device
     }
     case CLOSURE_BSDF_SHEEN_ID: {
       if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_SHEEN_ID)) {
-        offset += sizeof(SVMNodeSimpleBsdfData) / sizeof(uint);
+        fetcher.template skip<SVMNodeSimpleBsdfData>();
         break;
       }
-      const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
-          kg, &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeSimpleBsdfData>();
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
       N = safe_normalize_fallback(N, sd->N);
 
@@ -853,11 +889,10 @@ ccl_device
       if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_GLOSSY_TOON_ID) &&
                     !BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_DIFFUSE_TOON_ID))
       {
-        offset += sizeof(SVMNodeToonBsdfData) / sizeof(uint);
+        fetcher.template skip<SVMNodeToonBsdfData>();
         break;
       }
-      const ccl_global SVMNodeToonBsdfData &bsdf_data = svm_node_get<SVMNodeToonBsdfData>(kg,
-                                                                                          &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeToonBsdfData>();
 
 #ifdef __CAUSTICS_TRICKS__
       if (type == CLOSURE_BSDF_GLOSSY_TOON_ID && !kernel_data.integrator.caustics_reflective &&
@@ -889,8 +924,7 @@ ccl_device
     }
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
     case CLOSURE_BSDF_HAIR_HUANG_ID: {
-      const ccl_global SVMNodePrincipledHairBsdfData &hdata =
-          svm_node_get<SVMNodePrincipledHairBsdfData>(kg, &offset);
+      const auto &hdata = fetcher.template get<SVMNodePrincipledHairBsdfData>();
 
 #if defined(__HAIR__) && defined(__PRINCIPLED_HAIR__)
       const Spectrum weight = closure_weight * mix_weight;
@@ -1046,8 +1080,7 @@ ccl_device
     }
     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
     case CLOSURE_BSDF_HAIR_TRANSMISSION_ID: {
-      const ccl_global SVMNodeHairBsdfData &bsdf_data = svm_node_get<SVMNodeHairBsdfData>(kg,
-                                                                                          &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeHairBsdfData>();
 
 #ifdef __HAIR__
       const Spectrum weight = closure_weight * mix_weight;
@@ -1090,7 +1123,7 @@ ccl_device
     case CLOSURE_BSSRDF_RANDOM_WALK_ID:
     case CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID:
     case CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID: {
-      const ccl_global SVMNodeBssrdfData &bsdf_data = svm_node_get<SVMNodeBssrdfData>(kg, &offset);
+      const auto &bsdf_data = fetcher.template get<SVMNodeBssrdfData>();
 #ifdef __SUBSURFACE__
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
       N = safe_normalize_fallback(N, sd->N);
@@ -1117,12 +1150,61 @@ ccl_device
     }
     default:
       /* Unknown closure type, skip the minimum data payload. */
-      svm_node_get<SVMNodeSimpleBsdfData>(kg, &offset);
+      fetcher.template skip<SVMNodeSimpleBsdfData>();
       break;
   }
+}
 
+template<uint64_t node_feature_mask, ShaderType shader_type>
+#ifndef __KERNEL_ONEAPI__
+ccl_device_noinline
+#else
+ccl_device
+#endif
+    int svm_node_closure_bsdf(KernelGlobals kg,
+                              ccl_private ShaderData *sd,
+                              ccl_private float *ccl_restrict stack,
+                              Spectrum closure_weight,
+                              const ccl_global SVMNodeClosureBsdf &ccl_restrict node,
+                              const PathRayVisibility ray_visibility,
+                              const uint32_t path_flag,
+                              int offset)
+{
+  svm_node_closure_bsdf_impl<node_feature_mask, shader_type>(
+      kg,
+      sd,
+      stack,
+      closure_weight,
+      node,
+      ray_visibility,
+      path_flag,
+      SvmBsdfStreamFetcher{kg, &offset});
   return offset;
 }
+
+#ifdef __KERNEL_CUDA__
+template<uint64_t node_feature_mask, ShaderType shader_type, typename DataT>
+ccl_device_forceinline void svm_node_closure_bsdf_const(
+    KernelGlobals kg,
+    ccl_private ShaderData *sd,
+    ccl_private float *ccl_restrict stack,
+    Spectrum closure_weight,
+    const SVMNodeClosureBsdf &node,
+    const DataT &data,
+    const PathRayVisibility ray_visibility,
+    const uint32_t path_flag)
+{
+  svm_node_closure_bsdf_impl<node_feature_mask, shader_type>(
+      kg,
+      sd,
+      stack,
+      closure_weight,
+      node,
+      ray_visibility,
+      path_flag,
+      SvmBsdfConstFetcher<DataT>{data});
+}
+#endif
 
 ccl_device_inline void svm_alloc_closure_volume_scatter(ccl_private ShaderData *sd,
                                                         ccl_private float *stack,

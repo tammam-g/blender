@@ -95,8 +95,13 @@ void SVMShaderManager::device_update_specific(Device *device,
   task_pool.wait_work();
 
   int max_stack = 0;
+  shader_svm_stack_usage_.assign(num_shaders, 0);
   for (int i = 0; i < num_shaders; i++) {
     max_stack = max(max_stack, shader_peak_stack[i]);
+    const int sid = scene->shaders[i]->id;
+    if (sid >= 0 && sid < num_shaders) {
+      shader_svm_stack_usage_[sid] = clamp(shader_peak_stack[i], 1, SVM_STACK_SIZE);
+    }
   }
   max_svm_stack_usage_ = clamp(max_stack, 1, SVM_STACK_SIZE);
 

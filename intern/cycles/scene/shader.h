@@ -238,10 +238,21 @@ class ShaderManager {
     return max_svm_stack_usage_;
   }
 
+  int get_shader_svm_stack_usage(const int shader_id, const int fallback) const
+  {
+    if (shader_id >= 0 && shader_id < (int)shader_svm_stack_usage_.size() &&
+        shader_svm_stack_usage_[shader_id] > 0)
+    {
+      return shader_svm_stack_usage_[shader_id];
+    }
+    return fallback;
+  }
+
  protected:
   ShaderManager();
 
   int max_svm_stack_usage_ = 255;
+  vector<int> shader_svm_stack_usage_;
 
   uint32_t update_flags;
 

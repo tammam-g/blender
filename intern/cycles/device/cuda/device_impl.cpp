@@ -16,6 +16,7 @@
 #  endif
 
 #  include "device/cuda/device_impl.h"
+#  include "device/cuda/svm_jit.h"
 
 #  include "scene/scene.h"
 #  include "scene/shader.h"
@@ -736,6 +737,16 @@ static int cuda_spec_env_int(const char *name, const int default_val)
   return (parsed > 0) ? parsed : default_val;
 }
 
+static int cuda_spec_env_int_nonneg(const char *name, const int default_val)
+{
+  const char *val = getenv(name);
+  if (!val || val[0] == '\0') {
+    return default_val;
+  }
+  const int parsed = atoi(val);
+  return (parsed >= 0) ? parsed : default_val;
+}
+
 static const string &cuda_spec_get_template_source()
 {
   static thread_mutex template_mutex;
@@ -915,6 +926,30 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   const char *inline_env = getenv("CYCLES_CUDA_SPEC_INLINE_SVM");
   const bool inline_svm = !(inline_env != nullptr && strcmp(inline_env, "0") == 0);
 
+  const char *svm_jit_env = getenv("CYCLES_CUDA_SPEC_SVM_JIT");
+  const bool svm_jit_enabled = !(svm_jit_env != nullptr && strcmp(svm_jit_env, "0") == 0);
+  const char *svm_jit_param_env = getenv("CYCLES_CUDA_SPEC_SVM_JIT_PARAMETRIC");
+  const bool svm_jit_parametric = !(svm_jit_param_env != nullptr &&
+                                    strcmp(svm_jit_param_env, "0") == 0);
+  const int svm_jit_inline_max = cuda_spec_env_int_nonneg(
+      "CYCLES_CUDA_SPEC_SVM_JIT_INLINE_MAX_NODES", 20);
+  const int svm_jit_inline_budget = cuda_spec_env_int_nonneg(
+      "CYCLES_CUDA_SPEC_SVM_JIT_INLINE_BUDGET", 16);
+  const int svm_jit_max_nodes = cuda_spec_env_int("CYCLES_CUDA_SPEC_SVM_JIT_MAX_NODES", 256);
+  const int svm_jit_max_shaders = cuda_spec_env_int("CYCLES_CUDA_SPEC_SVM_JIT_MAX_SHADERS", 256);
+
+  CudaSvmJitResult svm_jit;
+  if (svm_jit_enabled) {
+    svm_jit = cuda_svm_jit_generate(scene,
+                                    spec_features,
+                                    svm_jit_inline_max,
+                                    svm_jit_inline_budget,
+                                    svm_jit_max_nodes,
+                                    svm_jit_max_shaders,
+                                    svm_jit_parametric);
+  }
+  const bool use_svm_jit = !svm_jit.code.empty();
+
   string global_defines;
   global_defines += string_printf("#define __KERNEL_FEATURES__ %lluULL\n",
                                   (unsigned long long)spec_features);
@@ -929,6 +964,9 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   global_defines += string_printf("#define GPU_SPEC_OTHER_MIN_BLOCKS %d\n", other_min_blk);
   if (inline_svm) {
     global_defines += "#define __KERNEL_CUDA_INLINE_SVM__\n";
+  }
+  if (use_svm_jit) {
+    global_defines += "#define __KERNEL_CUDA_SVM_JIT__\n";
   }
 #  ifdef WITH_NANOVDB
   if (spec_features & KERNEL_FEATURE_VOLUME) {
@@ -969,11 +1007,14 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   const double hash_time = time_dt() - hash_start;
 
   MD5Hash md5;
-  md5.append("cuda_spec_v1");
+  md5.append("cuda_spec_v3");
   md5.append(string_printf("sm_%d%d_drv_%d", major, minor, driver_version));
   md5.append(source_md5);
   md5.append(global_defines);
   md5.append(const_defs);
+  if (use_svm_jit) {
+    md5.append(svm_jit.code);
+  }
   const string cache_key = md5.get_hex();
 
   if (specialized_active_ && cuModuleSpecialized && specialized_cache_key_ == cache_key) {
@@ -1033,11 +1074,22 @@ void CUDADevice::optimize_for_scene(Scene *scene)
     }
 
     string full_source;
-    full_source.reserve(global_defines.size() + tmpl.size() + const_defs.size() + 64);
+    full_source.reserve(global_defines.size() + tmpl.size() + const_defs.size() +
+                        svm_jit.code.size() + 64);
     full_source += global_defines;
     full_source.append(tmpl, 0, marker_pos);
     full_source += const_defs;
     full_source.append(tmpl, marker_pos + marker.size(), string::npos);
+
+    if (use_svm_jit) {
+      const string jit_marker = "/* __CUDA_SVM_JIT_CODE__ */";
+      const size_t jit_pos = full_source.find(jit_marker);
+      if (jit_pos == string::npos) {
+        LOG_WARNING << "CUDA specialization: SVM JIT marker not found in kernel_specialized.cu.";
+        return;
+      }
+      full_source.replace(jit_pos, jit_marker.size(), svm_jit.code);
+    }
 
     nvrtcProgram prog = nullptr;
     nvrtcResult nres = nvrtcCreateProgram(
@@ -1204,7 +1256,16 @@ void CUDADevice::optimize_for_scene(Scene *scene)
            << ", total=" << std::fixed << std::setprecision(3) << (time_dt() - start_time)
            << "s, hash=" << hash_time << "s, max_closures=" << spec_max_closures
            << ", svm_stack=" << spec_svm_stack << ", closure_mask=0x" << std::hex << closure_mask
-           << std::dec << ", inline_svm=" << (inline_svm ? 1 : 0) << ")";
+           << std::dec << ", inline_svm=" << (inline_svm ? 1 : 0) << ", svm_jit=(surf="
+           << svm_jit.surface_compiled << "/" << svm_jit.surface_total
+           << " uniq=" << svm_jit.surface_unique << " inl=" << svm_jit.surface_inlined
+           << " comp=" << (svm_jit.surface_complete ? 1 : 0)
+           << ", light=" << svm_jit.light_compiled << " comp=" << (svm_jit.light_complete ? 1 : 0)
+           << ", shadow=" << svm_jit.shadow_compiled
+           << " comp=" << (svm_jit.shadow_complete ? 1 : 0)
+           << ", bg=" << svm_jit.background_compiled
+           << " comp=" << (svm_jit.background_complete ? 1 : 0)
+           << ", param=" << (svm_jit_parametric ? 1 : 0) << "))";
 }
 
 void CUDADevice::reserve_local_memory(const uint64_t kernel_features)
