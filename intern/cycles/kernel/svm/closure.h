@@ -450,11 +450,12 @@ ccl_device_forceinline void svm_node_closure_bsdf_impl(
           /* setup bsdf */
           sd->runtime_flag |= bsdf_microfacet_ggx_setup(bsdf);
           const bool is_multiggx = (distribution == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID);
-          bsdf_microfacet_setup_fresnel_generalized_schlick(
+          const Spectrum est_albedo = bsdf_microfacet_setup_fresnel_generalized_schlick(
               kg, bsdf, sd->wi, fresnel, is_multiggx);
 
-          /* Attenuate lower layers */
-          const Spectrum albedo = closure_layer_albedo(kg, sd, (ccl_private ShaderClosure *)bsdf);
+          /* Attenuate lower layers (fresnel->tint.transmittance is black, so est_albedo matches
+           * bsdf_albedo(..., true, false) exactly without a duplicate 3D LUT lookup). */
+          const Spectrum albedo = bsdf->weight * reduce_max(est_albedo);
           weight = closure_layering_weight(albedo, weight);
         }
       }

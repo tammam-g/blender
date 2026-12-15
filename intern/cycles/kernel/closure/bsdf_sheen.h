@@ -47,20 +47,11 @@ ccl_device_spec_noinline Spectrum bsdf_sheen_setup(KernelGlobals kg,
   const float cosNI = dot(bsdf->N, sd->wi);
 
   const int offset = kernel_data.tables.sheen_ltc;
-  bsdf->transformA = lookup_table_read_2D(
+  const float3 ltc = lookup_table_read_2D_3ch(
       kg, cosNI, bsdf->roughness, offset, SHEEN_RES_MU, SHEEN_RES_ROUGH);
-  bsdf->transformB = lookup_table_read_2D(kg,
-                                          cosNI,
-                                          bsdf->roughness,
-                                          offset + SHEEN_RES_MU * SHEEN_RES_ROUGH,
-                                          SHEEN_RES_MU,
-                                          SHEEN_RES_ROUGH);
-  const float albedo = lookup_table_read_2D(kg,
-                                            cosNI,
-                                            bsdf->roughness,
-                                            offset + 2 * SHEEN_RES_MU * SHEEN_RES_ROUGH,
-                                            SHEEN_RES_MU,
-                                            SHEEN_RES_ROUGH);
+  bsdf->transformA = ltc.x;
+  bsdf->transformB = ltc.y;
+  const float albedo = ltc.z;
 
   /* If the given roughness and angle result in an invalid LTC, skip the closure. */
   if (fabsf(bsdf->transformA) < 1e-5f || albedo < 1e-5f) {

@@ -92,23 +92,23 @@ ccl_device_inline
 #endif
   {
     if (sd->type == PRIMITIVE_TRIANGLE) {
-      /* static triangle */
+      /* static triangle (includes instance transform for P, N, Ng, dPdu, dPdv) */
       triangle_shader_setup(kg, sd);
     }
     else {
       kernel_assert(sd->type == PRIMITIVE_MOTION_TRIANGLE);
       /* motion triangle */
       motion_triangle_shader_setup(kg, sd);
-    }
 
-    if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
-      /* instance transform */
-      object_normal_transform(kg, sd, &sd->N);
-      object_normal_transform(kg, sd, &sd->Ng);
+      if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+        /* instance transform */
+        object_normal_transform(kg, sd, &sd->N);
+        object_normal_transform(kg, sd, &sd->Ng);
 #ifdef __DPDU__
-      object_dir_transform(kg, sd, &sd->dPdu);
-      object_dir_transform(kg, sd, &sd->dPdv);
+        object_dir_transform(kg, sd, &sd->dPdu);
+        object_dir_transform(kg, sd, &sd->dPdv);
 #endif
+      }
     }
   }
 

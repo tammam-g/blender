@@ -285,22 +285,69 @@ ccl_device_inline void triangle_shader_setup(KernelGlobals kg, ccl_private Shade
 {
   sd->shader = kernel_data_fetch(tri_shader, sd->prim);
 
-  sd->P = triangle_point_from_uv(kg, sd, sd->prim, sd->u, sd->v);
+  /* Fetch object offsets, triangle vertex indices, and vertices once for P, Ng, N, and dPdu/v. */
+  const int position_offset = kernel_data_fetch(objects, sd->object).position_offset;
+  const uint3 tri_vindex = kernel_data_fetch(tri_vindex, sd->prim);
+  const float3 v0 = kernel_data_fetch(tri_verts, position_offset + tri_vindex.x);
+  const float3 v1 = kernel_data_fetch(tri_verts, position_offset + tri_vindex.y);
+  const float3 v2 = kernel_data_fetch(tri_verts, position_offset + tri_vindex.z);
 
-  /* Normals. */
-  const float3 Ng = triangle_normal(kg, sd);
-  sd->Ng = Ng;
-  sd->N = Ng;
+  const float3 e1 = v1 - v0;
+  const float3 e2 = v2 - v0;
 
-  /* Smooth normal. */
+  /* This appears to give slightly better precision than interpolating with w = (1 - u - v). */
+  const float3 P = v0 + sd->u * e1 + sd->v * e2;
+
+  /* Geometric normal. */
+  const float3 Ng = object_negative_scale_applied(sd->object_flag) ? normalize(cross(e2, e1)) :
+                                                                     normalize(cross(e1, e2));
+  float3 N = Ng;
+  bool has_distinct_smooth_normal = false;
+
+  /* Smooth normal (reuses already-fetched tri_vindex). */
   if (sd->shader & SHADER_SMOOTH_NORMAL) {
-    sd->N = triangle_smooth_normal(kg, Ng, sd->object, sd->object_flag, sd->prim, sd->u, sd->v);
+    const int normal_offset = kernel_data_fetch(objects, sd->object).mesh_volume.normal_offset;
+    int i0, i1, i2;
+    if (sd->object_flag & SD_OBJECT_HAS_CORNER_NORMALS) {
+      i0 = sd->prim * 3 + 0;
+      i1 = sd->prim * 3 + 1;
+      i2 = sd->prim * 3 + 2;
+    }
+    else {
+      i0 = tri_vindex.x;
+      i1 = tri_vindex.y;
+      i2 = tri_vindex.z;
+    }
+    const float3 Ns = safe_normalize(
+        attribute_data_interpolate_normals(kg, normal_offset, i0, i1, i2, sd->u, sd->v));
+    if (!is_zero(Ns)) {
+      N = Ns;
+      has_distinct_smooth_normal = true;
+    }
   }
 
+  /* Apply instance transform once for P, Ng, N, and dPdu/dPdv. */
+  if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+    const Transform tfm = object_get_transform(kg, sd);
+    sd->P = transform_point(&tfm, P);
 #ifdef __DPDU__
-  /* dPdu/dPdv */
-  triangle_dPdudv(kg, sd->object, sd->prim, &sd->dPdu, &sd->dPdv);
+    sd->dPdu = transform_direction(&tfm, e1);
+    sd->dPdv = transform_direction(&tfm, e2);
 #endif
+    const Transform itfm = object_get_inverse_transform(kg, sd);
+    sd->Ng = normalize(transform_direction_transposed(&itfm, Ng));
+    sd->N = has_distinct_smooth_normal ? normalize(transform_direction_transposed(&itfm, N)) :
+                                         sd->Ng;
+  }
+  else {
+    sd->P = P;
+    sd->Ng = Ng;
+    sd->N = N;
+#ifdef __DPDU__
+    sd->dPdu = e1;
+    sd->dPdv = e2;
+#endif
+  }
 }
 
 CCL_NAMESPACE_END
