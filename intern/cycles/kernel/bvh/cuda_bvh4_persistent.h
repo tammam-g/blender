@@ -111,9 +111,10 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
     const int work_size)
 {
   /* Bank-conflict-free SoA shared-memory top-of-stack:
-   * 8 * 8 B * 256 = 16,384 B/block -> 32,768 B/SM for 2 full blocks/SM (33.3% occ + 96 KB L1!). */
+   * 7 * 8 B * 256 = 14,336 B + 1,024 B sm_80+ reserved SMEM = 15,360 B/block ->
+   * 30,720 B/SM fits 2 full blocks/SM in the 32 KB SMEM tier (33.3% occ + 96 KB L1!). */
   constexpr int kBlockThreads = 256;
-  constexpr int kSmemDepth = 8;
+  constexpr int kSmemDepth = 7;
   constexpr int kRefillThreshold = 20;
 
   if (work_size <= 0) {
@@ -459,9 +460,10 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
     const int work_size)
 {
   /* Bank-conflict-free SoA shared-memory top-of-stack for shadow rays:
-   * 16 * 4 B * 256 = 16,384 B/block -> 32 KB/SM for 2 blocks/SM (fits 32 KB SMEM + 96 KB L1!). */
+   * 15 * 4 B * 256 = 15,360 B + 1,024 B sm_80+ reserved SMEM = 16,384 B/block ->
+   * 32,768 B/SM fits 2 full blocks/SM in the 32 KB SMEM tier (33.3% occ + 96 KB L1!). */
   constexpr int kBlockThreads = 256;
-  constexpr int kSmemDepth = 16;
+  constexpr int kSmemDepth = 15;
   constexpr int kRefillThreshold = 16;
 
   if (work_size <= 0) {

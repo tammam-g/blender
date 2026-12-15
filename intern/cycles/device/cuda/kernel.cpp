@@ -28,6 +28,44 @@ void CUDADeviceKernels::load(CUDADevice *device)
     if (kernel.function) {
       cuda_device_assert(device, cuFuncSetCacheConfig(kernel.function, CU_FUNC_CACHE_PREFER_L1));
 
+      /* Kernels with large static shared memory (e.g. CUDA BVH4 ~15 KB SMEM top-of-stack)
+       * get throttled to 1 block/SM under CU_FUNC_CACHE_PREFER_L1 because the driver picks
+       * the minimum carveout that fits one block (16 KB on sm_89). Request enough carveout
+       * (including sm_80+ 1 KB per-block reserved SMEM) to fit 2 concurrent blocks/SM while
+       * preserving the rest of the unified cache as L1 (32 KB SMEM / 96 KB L1 on sm_89 ->
+       * doubles active warps/SM from 8 to 16). */
+      int static_smem = 0;
+      if (cuFuncGetAttribute(
+              &static_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, kernel.function) ==
+              CUDA_SUCCESS &&
+          static_smem >= 8192)
+      {
+        int max_smem_per_sm = 0;
+        if (cuDeviceGetAttribute(&max_smem_per_sm,
+                                 CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+                                 device->cuDevice) == CUDA_SUCCESS &&
+            max_smem_per_sm > 0)
+        {
+          /* CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK = 111 (CUDA 11+, sm_80+). */
+          int reserved_smem = 0;
+          if (cuDeviceGetAttribute(&reserved_smem,
+                                   static_cast<CUdevice_attribute>(111),
+                                   device->cuDevice) != CUDA_SUCCESS)
+          {
+            reserved_smem = (device->cuDevArchitecture >= 800) ? 1024 : 0;
+          }
+          const int needed_for_2 = 2 * (static_smem + reserved_smem);
+          if (needed_for_2 <= max_smem_per_sm) {
+            const int carveout = min(
+                100,
+                (int)(((int64_t)needed_for_2 * 100 + max_smem_per_sm - 1) / max_smem_per_sm));
+            cuFuncSetAttribute(kernel.function,
+                               CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                               carveout);
+          }
+        }
+      }
+
       cuda_device_assert(
           device,
           cuOccupancyMaxPotentialBlockSize(
