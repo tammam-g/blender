@@ -24,11 +24,15 @@ ccl_device_forceinline Transform bvh_unaligned_node_fetch_space(KernelGlobals kg
 
 #if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__)
 #  define BVH_FMA(a, b, c) __fmaf_rn((a), (b), (c))
+#  define BVH_FMAX(a, b) fmaxf((a), (b))
+#  define BVH_FMIN(a, b) fminf((a), (b))
 #  define BVH_FETCH_NODE(idx) __ldg(&kernel_data_fetch(bvh_nodes, (idx)))
 #  define BVH_FETCH_LEAF(idx) __ldg(&kernel_data_fetch(bvh_leaf_nodes, (idx)))
 #  define BVH_FETCH_TRI(idx) __ldg(&kernel_data_fetch(bvh_tris, (idx)))
 #else
 #  define BVH_FMA(a, b, c) ((a) * (b) + (c))
+#  define BVH_FMAX(a, b) max((a), (b))
+#  define BVH_FMIN(a, b) min((a), (b))
 #  define BVH_FETCH_NODE(idx) kernel_data_fetch(bvh_nodes, (idx))
 #  define BVH_FETCH_LEAF(idx) kernel_data_fetch(bvh_leaf_nodes, (idx))
 #  define BVH_FETCH_TRI(idx) kernel_data_fetch(bvh_tris, (idx))
@@ -54,40 +58,40 @@ ccl_device_forceinline int bvh_aligned_node_intersect_fma(KernelGlobals kg,
   {
     const float4 near_x = BVH_FETCH_NODE(node_addr + 2 + sx);
     const float4 far_x = BVH_FETCH_NODE(node_addr + 3 - sx);
-    tmin0 = max(tmin, BVH_FMA(near_x.x, idir.x, neg_ood.x));
-    tmax0 = min(tmax, BVH_FMA(far_x.x, idir.x, neg_ood.x));
-    tmin1 = max(tmin, BVH_FMA(near_x.y, idir.x, neg_ood.x));
-    tmax1 = min(tmax, BVH_FMA(far_x.y, idir.x, neg_ood.x));
-    tmin2 = max(tmin, BVH_FMA(near_x.z, idir.x, neg_ood.x));
-    tmax2 = min(tmax, BVH_FMA(far_x.z, idir.x, neg_ood.x));
-    tmin3 = max(tmin, BVH_FMA(near_x.w, idir.x, neg_ood.x));
-    tmax3 = min(tmax, BVH_FMA(far_x.w, idir.x, neg_ood.x));
+    tmin0 = BVH_FMAX(tmin, BVH_FMA(near_x.x, idir.x, neg_ood.x));
+    tmax0 = BVH_FMIN(tmax, BVH_FMA(far_x.x, idir.x, neg_ood.x));
+    tmin1 = BVH_FMAX(tmin, BVH_FMA(near_x.y, idir.x, neg_ood.x));
+    tmax1 = BVH_FMIN(tmax, BVH_FMA(far_x.y, idir.x, neg_ood.x));
+    tmin2 = BVH_FMAX(tmin, BVH_FMA(near_x.z, idir.x, neg_ood.x));
+    tmax2 = BVH_FMIN(tmax, BVH_FMA(far_x.z, idir.x, neg_ood.x));
+    tmin3 = BVH_FMAX(tmin, BVH_FMA(near_x.w, idir.x, neg_ood.x));
+    tmax3 = BVH_FMIN(tmax, BVH_FMA(far_x.w, idir.x, neg_ood.x));
   }
 
   {
     const float4 near_y = BVH_FETCH_NODE(node_addr + 4 + sy);
     const float4 far_y = BVH_FETCH_NODE(node_addr + 5 - sy);
-    tmin0 = max(tmin0, BVH_FMA(near_y.x, idir.y, neg_ood.y));
-    tmax0 = min(tmax0, BVH_FMA(far_y.x, idir.y, neg_ood.y));
-    tmin1 = max(tmin1, BVH_FMA(near_y.y, idir.y, neg_ood.y));
-    tmax1 = min(tmax1, BVH_FMA(far_y.y, idir.y, neg_ood.y));
-    tmin2 = max(tmin2, BVH_FMA(near_y.z, idir.y, neg_ood.y));
-    tmax2 = min(tmax2, BVH_FMA(far_y.z, idir.y, neg_ood.y));
-    tmin3 = max(tmin3, BVH_FMA(near_y.w, idir.y, neg_ood.y));
-    tmax3 = min(tmax3, BVH_FMA(far_y.w, idir.y, neg_ood.y));
+    tmin0 = BVH_FMAX(tmin0, BVH_FMA(near_y.x, idir.y, neg_ood.y));
+    tmax0 = BVH_FMIN(tmax0, BVH_FMA(far_y.x, idir.y, neg_ood.y));
+    tmin1 = BVH_FMAX(tmin1, BVH_FMA(near_y.y, idir.y, neg_ood.y));
+    tmax1 = BVH_FMIN(tmax1, BVH_FMA(far_y.y, idir.y, neg_ood.y));
+    tmin2 = BVH_FMAX(tmin2, BVH_FMA(near_y.z, idir.y, neg_ood.y));
+    tmax2 = BVH_FMIN(tmax2, BVH_FMA(far_y.z, idir.y, neg_ood.y));
+    tmin3 = BVH_FMAX(tmin3, BVH_FMA(near_y.w, idir.y, neg_ood.y));
+    tmax3 = BVH_FMIN(tmax3, BVH_FMA(far_y.w, idir.y, neg_ood.y));
   }
 
   {
     const float4 near_z = BVH_FETCH_NODE(node_addr + 6 + sz);
     const float4 far_z = BVH_FETCH_NODE(node_addr + 7 - sz);
-    tmin0 = max(tmin0, BVH_FMA(near_z.x, idir.z, neg_ood.z));
-    tmax0 = min(tmax0, BVH_FMA(far_z.x, idir.z, neg_ood.z));
-    tmin1 = max(tmin1, BVH_FMA(near_z.y, idir.z, neg_ood.z));
-    tmax1 = min(tmax1, BVH_FMA(far_z.y, idir.z, neg_ood.z));
-    tmin2 = max(tmin2, BVH_FMA(near_z.z, idir.z, neg_ood.z));
-    tmax2 = min(tmax2, BVH_FMA(far_z.z, idir.z, neg_ood.z));
-    tmin3 = max(tmin3, BVH_FMA(near_z.w, idir.z, neg_ood.z));
-    tmax3 = min(tmax3, BVH_FMA(far_z.w, idir.z, neg_ood.z));
+    tmin0 = BVH_FMAX(tmin0, BVH_FMA(near_z.x, idir.z, neg_ood.z));
+    tmax0 = BVH_FMIN(tmax0, BVH_FMA(far_z.x, idir.z, neg_ood.z));
+    tmin1 = BVH_FMAX(tmin1, BVH_FMA(near_z.y, idir.z, neg_ood.z));
+    tmax1 = BVH_FMIN(tmax1, BVH_FMA(far_z.y, idir.z, neg_ood.z));
+    tmin2 = BVH_FMAX(tmin2, BVH_FMA(near_z.z, idir.z, neg_ood.z));
+    tmax2 = BVH_FMIN(tmax2, BVH_FMA(far_z.z, idir.z, neg_ood.z));
+    tmin3 = BVH_FMAX(tmin3, BVH_FMA(near_z.w, idir.z, neg_ood.z));
+    tmax3 = BVH_FMIN(tmax3, BVH_FMA(far_z.w, idir.z, neg_ood.z));
   }
 
   dist[0] = tmin0;
@@ -111,6 +115,8 @@ ccl_device_forceinline int bvh_aligned_node_intersect_fma(KernelGlobals kg,
 }
 
 #undef BVH_FMA
+#undef BVH_FMAX
+#undef BVH_FMIN
 
 ccl_device_forceinline int bvh_aligned_node_intersect_vis(KernelGlobals kg,
                                                           const float3 P,
@@ -458,19 +464,65 @@ ccl_device_forceinline int bvh_next_node_dist_addr_smem(
     return addr;
   }
 
+#define BVH4_SWAP_FINITE_IF(da, ca, db, cb) \
+  if ((db) < (da)) { \
+    const float td = (da); \
+    (da) = (db); \
+    (db) = td; \
+    const int tc = (ca); \
+    (ca) = (cb); \
+    (cb) = tc; \
+  }
+
   const float4 cidx_f = BVH_FETCH_NODE(node_addr + 1);
-  if ((mask & (mask - 1)) == 0) {
+  const int rem = mask & (mask - 1);
+  if (rem == 0) {
     return (mask == 1) ? __float_as_int(cidx_f.x) :
            (mask == 2) ? __float_as_int(cidx_f.y) :
            (mask == 4) ? __float_as_int(cidx_f.z) :
                          __float_as_int(cidx_f.w);
   }
-  const int4 cidx = make_int4(__float_as_int(cidx_f.x),
-                              __float_as_int(cidx_f.y),
-                              __float_as_int(cidx_f.z),
-                              __float_as_int(cidx_f.w));
+  if ((rem & (rem - 1)) == 0) {
+    /* 2-hit fast path (~70% of multi-hit BVH4 nodes): 1 compare/swap + 1 push, register-only. */
+    const int i0 = __ffs(mask) - 1;
+    const int i1 = __ffs(rem) - 1;
+    int c0 = (i0 == 0) ? __float_as_int(cidx_f.x) :
+             (i0 == 1) ? __float_as_int(cidx_f.y) :
+                         __float_as_int(cidx_f.z);
+    int c1 = (i1 == 1) ? __float_as_int(cidx_f.y) :
+             (i1 == 2) ? __float_as_int(cidx_f.z) :
+                         __float_as_int(cidx_f.w);
+    float d0 = (i0 == 0) ? dist[0] : (i0 == 1) ? dist[1] : dist[2];
+    float d1 = (i1 == 1) ? dist[1] : (i1 == 2) ? dist[2] : dist[3];
+    BVH4_SWAP_FINITE_IF(d0, c0, d1, c1);
+    const int sp = *stack_ptr + 1;
+    if (sp < kSmemDepth) {
+      smem_addr[sp][tid] = c1;
+      smem_dist[sp][tid] = d1;
+    }
+    else {
+      spill_stack[sp - kSmemDepth] = {c1, d1};
+    }
+    kernel_assert(sp < BVH_STACK_SIZE);
+    *stack_ptr = sp;
+    return c0;
+  }
 
-  BVH4_ORDER_CHILDREN()
+  /* 3- or 4-hit path: all hit distances are finite (<= FLT_MAX < +inf), missed slot is +inf. */
+  const float inf_dist = __int_as_float(0x7f800000);
+  int c0 = __float_as_int(cidx_f.x);
+  int c1 = __float_as_int(cidx_f.y);
+  int c2 = __float_as_int(cidx_f.z);
+  int c3 = __float_as_int(cidx_f.w);
+  float d0 = (mask & 1) ? dist[0] : inf_dist;
+  float d1 = (mask & 2) ? dist[1] : inf_dist;
+  float d2 = (mask & 4) ? dist[2] : inf_dist;
+  float d3 = (mask & 8) ? dist[3] : inf_dist;
+  BVH4_SWAP_FINITE_IF(d0, c0, d2, c2);
+  BVH4_SWAP_FINITE_IF(d1, c1, d3, c3);
+  BVH4_SWAP_FINITE_IF(d0, c0, d1, c1);
+  BVH4_SWAP_FINITE_IF(d2, c2, d3, c3);
+  BVH4_SWAP_FINITE_IF(d1, c1, d2, c2);
 
   int sp = *stack_ptr;
   auto push_entry = [&](const int addr, const float d) {
@@ -483,12 +535,10 @@ ccl_device_forceinline int bvh_next_node_dist_addr_smem(
       spill_stack[sp - kSmemDepth] = {addr, d};
     }
   };
-  if (c3 != ENTRYPOINT_SENTINEL) {
+  if (mask == 15) {
     push_entry(c3, d3);
   }
-  if (c2 != ENTRYPOINT_SENTINEL) {
-    push_entry(c2, d2);
-  }
+  push_entry(c2, d2);
   push_entry(c1, d1);
   kernel_assert(sp < BVH_STACK_SIZE);
   *stack_ptr = sp;
@@ -514,18 +564,56 @@ ccl_device_forceinline int bvh_next_node_sorted_addr_smem(
   }
 
   const float4 cidx_f = BVH_FETCH_NODE(node_addr + 1);
-  if ((mask & (mask - 1)) == 0) {
+  const int rem = mask & (mask - 1);
+  if (rem == 0) {
     return (mask == 1) ? __float_as_int(cidx_f.x) :
            (mask == 2) ? __float_as_int(cidx_f.y) :
            (mask == 4) ? __float_as_int(cidx_f.z) :
                          __float_as_int(cidx_f.w);
   }
-  const int4 cidx = make_int4(__float_as_int(cidx_f.x),
-                              __float_as_int(cidx_f.y),
-                              __float_as_int(cidx_f.z),
-                              __float_as_int(cidx_f.w));
+  if ((rem & (rem - 1)) == 0) {
+    const int i0 = __ffs(mask) - 1;
+    const int i1 = __ffs(rem) - 1;
+    int c0 = (i0 == 0) ? __float_as_int(cidx_f.x) :
+             (i0 == 1) ? __float_as_int(cidx_f.y) :
+                         __float_as_int(cidx_f.z);
+    int c1 = (i1 == 1) ? __float_as_int(cidx_f.y) :
+             (i1 == 2) ? __float_as_int(cidx_f.z) :
+                         __float_as_int(cidx_f.w);
+    const float d0 = (i0 == 0) ? dist[0] : (i0 == 1) ? dist[1] : dist[2];
+    const float d1 = (i1 == 1) ? dist[1] : (i1 == 2) ? dist[2] : dist[3];
+    if (d1 < d0) {
+      const int tc = c0;
+      c0 = c1;
+      c1 = tc;
+    }
+    const int sp = *stack_ptr + 1;
+    if (sp < kSmemDepth) {
+      smem_addr[sp][tid] = c1;
+    }
+    else {
+      spill_stack[sp - kSmemDepth] = c1;
+    }
+    kernel_assert(sp < BVH_STACK_SIZE);
+    *stack_ptr = sp;
+    return c0;
+  }
 
-  BVH4_ORDER_CHILDREN()
+  const float inf_dist = __int_as_float(0x7f800000);
+  int c0 = __float_as_int(cidx_f.x);
+  int c1 = __float_as_int(cidx_f.y);
+  int c2 = __float_as_int(cidx_f.z);
+  int c3 = __float_as_int(cidx_f.w);
+  float d0 = (mask & 1) ? dist[0] : inf_dist;
+  float d1 = (mask & 2) ? dist[1] : inf_dist;
+  float d2 = (mask & 4) ? dist[2] : inf_dist;
+  float d3 = (mask & 8) ? dist[3] : inf_dist;
+  BVH4_SWAP_FINITE_IF(d0, c0, d2, c2);
+  BVH4_SWAP_FINITE_IF(d1, c1, d3, c3);
+  BVH4_SWAP_FINITE_IF(d0, c0, d1, c1);
+  BVH4_SWAP_FINITE_IF(d2, c2, d3, c3);
+  BVH4_SWAP_FINITE_IF(d1, c1, d2, c2);
+#undef BVH4_SWAP_FINITE_IF
 
   int sp = *stack_ptr;
   auto push_addr = [&](const int addr) {
@@ -537,12 +625,10 @@ ccl_device_forceinline int bvh_next_node_sorted_addr_smem(
       spill_stack[sp - kSmemDepth] = addr;
     }
   };
-  if (c3 != ENTRYPOINT_SENTINEL) {
+  if (mask == 15) {
     push_addr(c3);
   }
-  if (c2 != ENTRYPOINT_SENTINEL) {
-    push_addr(c2);
-  }
+  push_addr(c2);
   push_addr(c1);
   kernel_assert(sp < BVH_STACK_SIZE);
   *stack_ptr = sp;

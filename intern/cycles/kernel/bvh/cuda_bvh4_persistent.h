@@ -236,6 +236,9 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
                   }
                 }
 
+                if (ray_tmax > FLT_MAX) {
+                  ray_tmax = FLT_MAX;
+                }
                 isect.t = ray_tmax;
                 isect.u = 0.0f;
                 isect.v = 0.0f;
@@ -308,6 +311,11 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
             if (prim == last_isect_prim && prim_object == last_isect_object) {
               continue;
             }
+#  ifdef __VISIBILITY_FLAG__
+            if ((static_cast<uint>(t2.w) & visibility) == 0u) {
+              continue;
+            }
+#  endif
             const float3 tri_a = make_float3(
                 __int_as_float(t0.x), __int_as_float(t0.y), __int_as_float(t0.z));
             const float3 tri_b = make_float3(
@@ -578,6 +586,9 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
                 const float3 ray_D = INTEGRATOR_STATE(state, shadow_ray, D);
                 ray_tmin = INTEGRATOR_STATE(state, shadow_ray, tmin);
                 ray_tmax = INTEGRATOR_STATE(state, shadow_ray, tmax);
+                if (ray_tmax > FLT_MAX) {
+                  ray_tmax = FLT_MAX;
+                }
                 Ray tmp_ray ccl_optional_struct_init;
                 integrator_state_read_shadow_ray_self(state, &tmp_ray);
                 ray_self = tmp_ray.self;
@@ -659,6 +670,11 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
             if (intersection_skip_self_shadow(ray_self, prim_object, prim)) {
               continue;
             }
+#  ifdef __VISIBILITY_FLAG__
+            if ((static_cast<uint>(t2.w) & visibility) == 0u) {
+              continue;
+            }
+#  endif
 #  ifdef __SHADOW_LINKING__
             if (intersection_skip_shadow_link(nullptr, ray_self, prim_object)) {
               continue;
