@@ -1010,7 +1010,7 @@ ccl_device_inline ShaderEvalResult kernel_path_mnee_sample(KernelGlobals kg,
       /* Setup shader data on caustic caster and evaluate context. */
       shader_setup_from_ray(kg, sd_mnee, &probe_ray, &probe_isect);
 
-#ifdef __SPECTRAL__
+#if __KERNEL_USE_SPECTRAL__
       shader_setup_wavelength(kg, sd_mnee, state);
 #endif
 
@@ -1148,7 +1148,7 @@ ccl_device_inline ShaderEvalResult kernel_path_mnee_sample(KernelGlobals kg,
       return result;
     }
 
-#ifdef __SPECTRAL__
+#if __KERNEL_USE_SPECTRAL__
     if (has_dispersion && !(INTEGRATOR_STATE(state, path, flag) & PATH_RAY_SPECTRAL)) {
       *throughput *= dispersion_throughput_weight(kg, sd_mnee->rand_wavelength);
     }

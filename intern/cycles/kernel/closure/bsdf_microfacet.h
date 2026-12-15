@@ -357,7 +357,7 @@ ccl_device_forceinline float3 microfacet_ggx_sample_vndf(const float3 wi,
  * the ior at the Fraunhofer d spectral line, after applying backface flipping. */
 ccl_device_inline float bsdf_glass_ior(ccl_private ShaderData *sd, float ior, const float inv_abbe)
 {
-#ifdef __SPECTRAL__
+#if __KERNEL_USE_SPECTRAL__
   if (!(sd->shader_flag & SD_REQUIRES_WAVELENGTH) || (inv_abbe == 0.0f)) {
     return ior;
   }

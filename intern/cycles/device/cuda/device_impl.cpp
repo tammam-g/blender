@@ -850,13 +850,18 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   uint voronoi_dim_mask = 0u;
   uint voronoi_feature_mask = 0u;
   uint voronoi_metric_mask = 0u;
+  bool has_dispersion = false;
   int max_surface_closures = CAUSTICS_MAX_CLOSURE;
 
   for (Shader *shader : scene->shaders) {
     if (!shader) {
       continue;
     }
+    if (shader->has_dispersion) {
+      has_dispersion = true;
+    }
     if (!shader->graph) {
+      has_dispersion = true;
       noise_dim_mask = 0x1Eu;
       noise_type_mask = 0x1Fu;
       noise_norm_mask = 0x3u;
@@ -1107,6 +1112,10 @@ void CUDADevice::optimize_for_scene(Scene *scene)
                                   has_shadow_terminator_shading ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_SPLIT_REFLECT_GGX__ %d\n",
                                   split_reflect_ggx ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_NO_LIGHT_PASSES__ %d\n",
+                                  (spec_features & KERNEL_FEATURE_LIGHT_PASSES) ? 0 : 1);
+  global_defines += string_printf("#define __KERNEL_SPEC_NO_SPECTRAL__ %d\n",
+                                  has_dispersion ? 0 : 1);
   global_defines += string_printf("#define __KERNEL_SPEC_NOISE_DIM_MASK__ %uu\n", noise_dim_mask);
   global_defines += string_printf("#define __KERNEL_SPEC_NOISE_TYPE_MASK__ %uu\n", noise_type_mask);
   global_defines += string_printf("#define __KERNEL_SPEC_NOISE_NORM_MASK__ %uu\n", noise_norm_mask);

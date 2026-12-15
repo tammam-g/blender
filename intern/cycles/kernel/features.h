@@ -233,6 +233,12 @@ CCL_NAMESPACE_BEGIN
 #  define __BVH_LOCAL__
 #endif
 
+#if defined(__SPECTRAL__) && (!defined(__KERNEL_SPEC_NO_SPECTRAL__) || !__KERNEL_SPEC_NO_SPECTRAL__)
+#  define __KERNEL_USE_SPECTRAL__ 1
+#else
+#  define __KERNEL_USE_SPECTRAL__ 0
+#endif
+
 /* Feature mask for integrator states, to allocate state memory only when
  * certain features are on or off. */
 

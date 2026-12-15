@@ -476,8 +476,10 @@ enum CryptomatteType {
 };
 
 struct BsdfEval {
+#if !defined(__KERNEL_SPEC_NO_LIGHT_PASSES__) || !__KERNEL_SPEC_NO_LIGHT_PASSES__
   Spectrum diffuse;
   Spectrum glossy;
+#endif
   Spectrum sum;
 };
 

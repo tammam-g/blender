@@ -430,7 +430,7 @@ ccl_device_inline float path_state_rng_light_termination(KernelGlobals kg,
   return 0.0f;
 }
 
-#ifdef __SPECTRAL__
+#if __KERNEL_USE_SPECTRAL__
 ccl_device_inline Spectrum dispersion_throughput_weight(KernelGlobals kg, const float rand)
 {
   float prob;

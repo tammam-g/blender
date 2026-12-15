@@ -478,7 +478,7 @@ ccl_device_inline void shader_setup_from_volume(ccl_private ShaderData *ccl_rest
 }
 #endif /* __VOLUME__ */
 
-#ifdef __SPECTRAL__
+#if __KERNEL_USE_SPECTRAL__
 /* If shader requires, draw a random number for sampling a wavelength. */
 ccl_device_inline void shader_setup_wavelength(KernelGlobals kg,
                                                ccl_private ShaderData *ccl_restrict sd,

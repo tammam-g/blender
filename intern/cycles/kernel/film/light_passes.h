@@ -27,6 +27,11 @@ ccl_device_inline void bsdf_eval_init(ccl_private BsdfEval *eval,
                                       const float3 wo,
                                       Spectrum value)
 {
+#if defined(__KERNEL_SPEC_NO_LIGHT_PASSES__) && __KERNEL_SPEC_NO_LIGHT_PASSES__
+  (void)sc;
+  (void)wo;
+  eval->sum = value;
+#else
   eval->diffuse = zero_spectrum();
   eval->glossy = zero_spectrum();
 
@@ -44,12 +49,15 @@ ccl_device_inline void bsdf_eval_init(ccl_private BsdfEval *eval,
   }
 
   eval->sum = value;
+#endif
 }
 
 ccl_device_inline void bsdf_eval_init(ccl_private BsdfEval *eval, Spectrum value)
 {
+#if !defined(__KERNEL_SPEC_NO_LIGHT_PASSES__) || !__KERNEL_SPEC_NO_LIGHT_PASSES__
   eval->diffuse = zero_spectrum();
   eval->glossy = zero_spectrum();
+#endif
   eval->sum = value;
 }
 
@@ -58,6 +66,11 @@ ccl_device_inline void bsdf_eval_accum(ccl_private BsdfEval *eval,
                                        const float3 wo,
                                        Spectrum value)
 {
+#if defined(__KERNEL_SPEC_NO_LIGHT_PASSES__) && __KERNEL_SPEC_NO_LIGHT_PASSES__
+  (void)sc;
+  (void)wo;
+  eval->sum += value;
+#else
   if (CLOSURE_IS_BSDF_DIFFUSE(sc->type)) {
     eval->diffuse += value;
   }
@@ -71,6 +84,7 @@ ccl_device_inline void bsdf_eval_accum(ccl_private BsdfEval *eval,
   }
 
   eval->sum += value;
+#endif
 }
 
 ccl_device_inline void bsdf_eval_accum(ccl_private BsdfEval *eval, Spectrum value)
@@ -85,15 +99,19 @@ ccl_device_inline bool bsdf_eval_is_zero(ccl_private BsdfEval *eval)
 
 ccl_device_inline void bsdf_eval_mul(ccl_private BsdfEval *eval, const float value)
 {
+#if !defined(__KERNEL_SPEC_NO_LIGHT_PASSES__) || !__KERNEL_SPEC_NO_LIGHT_PASSES__
   eval->diffuse *= value;
   eval->glossy *= value;
+#endif
   eval->sum *= value;
 }
 
 ccl_device_inline void bsdf_eval_mul(ccl_private BsdfEval *eval, Spectrum value)
 {
+#if !defined(__KERNEL_SPEC_NO_LIGHT_PASSES__) || !__KERNEL_SPEC_NO_LIGHT_PASSES__
   eval->diffuse *= value;
   eval->glossy *= value;
+#endif
   eval->sum *= value;
 }
 
@@ -104,16 +122,26 @@ ccl_device_inline Spectrum bsdf_eval_sum(const ccl_private BsdfEval *eval)
 
 ccl_device_inline Spectrum bsdf_eval_pass_diffuse_weight(const ccl_private BsdfEval *eval)
 {
+#if defined(__KERNEL_SPEC_NO_LIGHT_PASSES__) && __KERNEL_SPEC_NO_LIGHT_PASSES__
+  (void)eval;
+  return zero_spectrum();
+#else
   /* Ratio of diffuse weight to recover proportions for writing to render pass.
    * We assume reflection, transmission and volume scatter to be exclusive. */
   return safe_divide(eval->diffuse, eval->sum);
+#endif
 }
 
 ccl_device_inline Spectrum bsdf_eval_pass_glossy_weight(const ccl_private BsdfEval *eval)
 {
+#if defined(__KERNEL_SPEC_NO_LIGHT_PASSES__) && __KERNEL_SPEC_NO_LIGHT_PASSES__
+  (void)eval;
+  return zero_spectrum();
+#else
   /* Ratio of glossy weight to recover proportions for writing to render pass.
    * We assume reflection, transmission and volume scatter to be exclusive. */
   return safe_divide(eval->glossy, eval->sum);
+#endif
 }
 
 /* --------------------------------------------------------------------

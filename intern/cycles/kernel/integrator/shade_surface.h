@@ -38,7 +38,7 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
 
   shader_setup_from_ray(kg, sd, &ray, &isect);
 
-#ifdef __SPECTRAL__
+#if __KERNEL_USE_SPECTRAL__
   shader_setup_wavelength(kg, sd, state);
 #endif
 }
@@ -800,7 +800,7 @@ ccl_device int integrate_surface(KernelGlobals kg,
       return LABEL_CACHE_MISS;
     }
 
-#ifdef __SPECTRAL__
+#if __KERNEL_USE_SPECTRAL__
     if (sd.runtime_flag & SR_BSDF_HAS_DISPERSION) {
       update_path_throughput_for_dispersion(kg, state, sd.rand_wavelength);
     }
