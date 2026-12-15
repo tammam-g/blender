@@ -200,7 +200,8 @@ ccl_device_inline void surface_shader_prepare_closures(KernelGlobals kg,
    *
    * Blurring of bsdf after bounces, for rays that have a small likelihood
    * of following this particular path (diffuse, rough glossy) */
-  if (kernel_data.integrator.filter_glossy != FLT_MAX
+  if (kernel_data.integrator.filter_glossy != FLT_MAX &&
+      !(path_visibility & PATH_RAY_VISIBILITY_CAMERA) && sd->num_closure > 0
 #ifdef __MNEE__
       && !(INTEGRATOR_STATE(state, path, mnee) & PATH_MNEE_VALID)
 #endif

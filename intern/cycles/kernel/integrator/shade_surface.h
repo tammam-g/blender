@@ -339,7 +339,7 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
                                         Spectrum(INTEGRATOR_STATE(state, path, throughput));
   const Spectrum throughput = unlit_throughput * bsdf_spectrum;
 
-  if (!(kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_TREE)) {
+  if (!constant_light_shader && !(kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_TREE)) {
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, bsdf_eval_average) = average(bsdf_spectrum);
   }
 
@@ -403,7 +403,14 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
       INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, diffuse_bounce) = INTEGRATOR_STATE(
           state, path, diffuse_bounce);
     }
-    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, bounce) = cur_bounce;
+    if (kernel_data.integrator.sample_clamp_direct !=
+            kernel_data.integrator.sample_clamp_indirect ||
+        ((kernel_data.kernel_features &
+          (KERNEL_FEATURE_LIGHT_PASSES | KERNEL_FEATURE_SHADOW_LINKING)) != 0) ||
+        CUDA_SPEC_SHADOW_USES_LIGHT_PATH)
+    {
+      INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, bounce) = cur_bounce;
+    }
   }
 
   /* Write Light-group, +1 as light-group is int but we need to encode into a uint8_t. */
@@ -633,7 +640,15 @@ ccl_device
   {
     INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, visibility) = path_visibility;
   }
-  INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, flag) = shadow_flag;
+  if (kernel_data.integrator.has_shadow_catcher ||
+      ((kernel_data.kernel_features &
+        (KERNEL_FEATURE_LIGHT_PASSES | KERNEL_FEATURE_AO_PASS | KERNEL_FEATURE_AO_ADDITIVE |
+         KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_SHADOW_LINKING)) != 0) ||
+      (kernel_data.film.pass_lightgroup != PASS_UNUSED) ||
+      (kernel_data.film.pass_volume_transmit != PASS_UNUSED))
+  {
+    INTEGRATOR_STATE_WRITE(shadow_state, shadow_path, flag) = shadow_flag;
+  }
 
   return SHADER_EVAL_OK;
 }
@@ -650,7 +665,8 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     const uint32_t path_flag,
     const uint16_t path_bounce,
     const ccl_private Spectrum *ccl_restrict cached_throughput,
-    const bool throughput_dirty
+    const bool throughput_dirty,
+    const bool ray_tmax_may_be_finite
 #endif
 )
 {
@@ -751,7 +767,13 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     INTEGRATOR_STATE_WRITE(state, ray, P) = integrate_surface_ray_offset(kg, sd, sd->P, D);
     INTEGRATOR_STATE_WRITE(state, ray, D) = D;
     INTEGRATOR_STATE_WRITE(state, ray, tmin) = 0.0f;
+#ifdef __KERNEL_CUDA_SVM_JIT__
+    if (ray_tmax_may_be_finite) {
+      INTEGRATOR_STATE_WRITE(state, ray, tmax) = FLT_MAX;
+    }
+#else
     INTEGRATOR_STATE_WRITE(state, ray, tmax) = FLT_MAX;
+#endif
 #ifdef __RAY_DIFFERENTIALS__
     if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {
       INTEGRATOR_STATE_WRITE(state, ray, dP) = differential_make_compact(sd->dP);
@@ -759,7 +781,13 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
       /* Widen ray differences, with same logic as NEE sampling to ensure
        * both MIS strategies converge to the same result. */
       const float dD = bsdf_widen_dD(kg, sd->dI, bsdf_avg_roughness_squared);
+#  ifdef __KERNEL_CUDA_SVM_JIT__
+      if (dD != sd->dI) {
+        INTEGRATOR_STATE_WRITE(state, ray, dD) = dD;
+      }
+#  else
       INTEGRATOR_STATE_WRITE(state, ray, dD) = dD;
+#  endif
     }
 #endif
   }
@@ -792,7 +820,9 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 
   /* Update path state */
   if (!(label & LABEL_TRANSPARENT)) {
-    INTEGRATOR_STATE_WRITE(state, path, mis_ray_pdf) = mis_pdf;
+    if (!(label & LABEL_SINGULAR)) {
+      INTEGRATOR_STATE_WRITE(state, path, mis_ray_pdf) = mis_pdf;
+    }
 #ifdef __KERNEL_CUDA_SVM_JIT__
     if ((kernel_data.kernel_features &
          (KERNEL_FEATURE_LIGHT_TREE | KERNEL_FEATURE_DENOISING | KERNEL_FEATURE_SHADOW_LINKING)) ||
@@ -803,7 +833,9 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     if ((kernel_data.integrator.filter_glossy != FLT_MAX) ||
         (kernel_data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE))
     {
-      const float min_ray_pdf = INTEGRATOR_STATE(state, path, min_ray_pdf);
+      const float min_ray_pdf = (path_bounce == 0) ?
+                                    FLT_MAX :
+                                    float(INTEGRATOR_STATE(state, path, min_ray_pdf));
       if (unguided_bsdf_pdf < min_ray_pdf) {
         INTEGRATOR_STATE_WRITE(state, path, min_ray_pdf) = unguided_bsdf_pdf;
       }
@@ -1035,6 +1067,13 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
 #  endif
     Spectrum cached_throughput = zero_spectrum();
     bool throughput_dirty = false;
+    uint16_t path_bounce = 0;
+    bool have_path_bounce = false;
+#  ifdef __SUBSURFACE__
+    const bool was_subsurface = (path_flag & PATH_RAY_SUBSURFACE) != 0;
+#  else
+    const bool was_subsurface = false;
+#  endif
 #endif
 
 #ifdef __SUBSURFACE__
@@ -1073,9 +1112,15 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
        * Also ensure we don't do it twice for SSS at both the entry and exit point. */
 #ifdef __KERNEL_CUDA_SVM_JIT__
       if (cache_throughput) {
+        if (path_flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) {
+          return LABEL_NONE;
+        }
+        path_bounce = INTEGRATOR_STATE(state, path, bounce);
+        have_path_bounce = true;
         const float continuation_probability =
-            (path_flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) ?
-                0.0f :
+            (!(path_flag & PATH_RAY_TRANSPARENT) &&
+             (int)path_bounce <= kernel_data.integrator.min_bounce) ?
+                1.0f :
                 float(INTEGRATOR_STATE(state, path, continuation_probability));
         if (continuation_probability == 0.0f) {
           return LABEL_NONE;
@@ -1125,7 +1170,9 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
     RNGState rng_state;
     path_state_rng_load(state, &rng_state);
 #ifdef __KERNEL_CUDA_SVM_JIT__
-    const uint16_t path_bounce = INTEGRATOR_STATE(state, path, bounce);
+    if (!have_path_bounce) {
+      path_bounce = INTEGRATOR_STATE(state, path, bounce);
+    }
 #endif
 
 #if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4
@@ -1178,7 +1225,8 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
                                                                cache_throughput ?
                                                                    &cached_throughput :
                                                                    nullptr,
-                                                               throughput_dirty
+                                                               throughput_dirty,
+                                                               (path_bounce == 0) || was_subsurface
 #endif
     );
 #ifdef __VOLUME__

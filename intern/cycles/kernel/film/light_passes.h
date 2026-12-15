@@ -429,6 +429,12 @@ ccl_device_inline void film_write_emission_or_background_pass(
   if (!(kernel_data.film.light_pass_flag & PASS_ANY)) {
     return;
   }
+  if (pass == PASS_UNUSED && kernel_data.film.pass_denoising_albedo == PASS_UNUSED &&
+      kernel_data.film.pass_lightgroup == PASS_UNUSED &&
+      !(kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES))
+  {
+    return;
+  }
 
 #ifdef __PASSES__
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
@@ -520,13 +526,34 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
 {
   /* The throughput for shadow paths already contains the light shader evaluation. */
   Spectrum contribution = INTEGRATOR_STATE(state, shadow_path, throughput);
-  film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, shadow_path, bounce));
+  const float clamp_direct = kernel_data.integrator.sample_clamp_direct;
+  const float clamp_indirect = kernel_data.integrator.sample_clamp_indirect;
+  if (clamp_direct == clamp_indirect) {
+    film_clamp_light(kg, &contribution, 0);
+  }
+  else {
+    film_clamp_light(kg, &contribution, INTEGRATOR_STATE(state, shadow_path, bounce));
+  }
 
   ccl_global float *buffer = film_pass_pixel_render_buffer_shadow(kg, state, render_buffer);
 
-  const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, shadow_path, visibility);
-  const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
-  const int sample = INTEGRATOR_STATE(state, shadow_path, sample);
+  const bool need_shadow_flag =
+      kernel_data.integrator.has_shadow_catcher ||
+      ((kernel_data.kernel_features & (KERNEL_FEATURE_AO_PASS | KERNEL_FEATURE_AO_ADDITIVE)) !=
+       0) ||
+      (kernel_data.film.pass_volume_transmit != PASS_UNUSED);
+  const bool need_shadow_vis = ((kernel_data.kernel_features & KERNEL_FEATURE_AO_PASS) != 0) ||
+                               (kernel_data.film.pass_volume_scatter != PASS_UNUSED);
+  const bool need_shadow_sample = (kernel_data.film.pass_adaptive_aux_buffer != PASS_UNUSED);
+
+  const PathRayVisibility path_visibility = need_shadow_vis ?
+                                                PathRayVisibility(INTEGRATOR_STATE(
+                                                    state, shadow_path, visibility)) :
+                                                PathRayVisibility(0);
+  const uint32_t path_flag = need_shadow_flag ?
+                                 uint32_t(INTEGRATOR_STATE(state, shadow_path, flag)) :
+                                 0u;
+  const int sample = need_shadow_sample ? int(INTEGRATOR_STATE(state, shadow_path, sample)) : 0;
 
   /* Ambient occlusion. */
   if (path_flag & PATH_RAY_SHADOW_FOR_AO) {
@@ -547,26 +574,33 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
   film_write_combined_pass(kg, path_visibility, path_flag, sample, contribution, buffer);
 
 #ifdef __PASSES__
-  if (kernel_data.film.light_pass_flag & PASS_ANY) {
-    const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
+  if ((kernel_data.film.light_pass_flag & PASS_ANY) &&
+      ((kernel_data.film.pass_lightgroup != PASS_UNUSED) ||
+       ((kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) != 0)))
+  {
+    const uint32_t pass_path_flag = need_shadow_flag ?
+                                        path_flag :
+                                        uint32_t(INTEGRATOR_STATE(state, shadow_path, flag));
 
     /* Don't write any light passes for shadow catcher, for easier
      * compositing back together of the combined pass. */
-    if (path_flag & PATH_RAY_SHADOW_CATCHER_HIT) {
+    if (pass_path_flag & PATH_RAY_SHADOW_CATCHER_HIT) {
       return;
     }
 
     /* Write lightgroup pass. LIGHTGROUP_NONE is ~0 so decode from unsigned to signed */
-    const int lightgroup = (int)(INTEGRATOR_STATE(state, shadow_path, lightgroup)) - 1;
-    if (lightgroup != LIGHTGROUP_NONE && kernel_data.film.pass_lightgroup != PASS_UNUSED) {
-      film_write_pass_spectrum(buffer + kernel_data.film.pass_lightgroup + 3 * lightgroup,
-                               contribution);
+    if (kernel_data.film.pass_lightgroup != PASS_UNUSED) {
+      const int lightgroup = (int)(INTEGRATOR_STATE(state, shadow_path, lightgroup)) - 1;
+      if (lightgroup != LIGHTGROUP_NONE) {
+        film_write_pass_spectrum(buffer + kernel_data.film.pass_lightgroup + 3 * lightgroup,
+                                 contribution);
+      }
     }
 
     if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
       int pass_offset = PASS_UNUSED;
 
-      if (path_flag & PATH_RAY_SURFACE_PASS) {
+      if (pass_path_flag & PATH_RAY_SURFACE_PASS) {
         /* Indirectly visible through reflection. */
         const Spectrum diffuse_weight = INTEGRATOR_STATE(state, shadow_path, pass_diffuse_weight);
         const Spectrum glossy_weight = INTEGRATOR_STATE(state, shadow_path, pass_glossy_weight);
@@ -600,7 +634,7 @@ ccl_device_inline void film_write_direct_light(KernelGlobals kg,
           contribution *= diffuse_weight;
         }
       }
-      else if (path_flag & PATH_RAY_VOLUME_PASS) {
+      else if (pass_path_flag & PATH_RAY_VOLUME_PASS) {
         /* Indirectly visible through volume. */
         pass_offset = (INTEGRATOR_STATE(state, shadow_path, bounce) == 0) ?
                           kernel_data.film.pass_volume_direct :

@@ -142,8 +142,10 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
   Intersection isect = {};
 
 #ifdef __SHADOW_LINKING__
-  const bool is_shadow_linking = INTEGRATOR_STATE(state, shadow_path, flag) &
-                                 PATH_RAY_SHADOW_FOR_LIGHT_LINKING;
+  const bool is_shadow_linking = (kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_LINKING) ?
+                                     ((INTEGRATOR_STATE(state, shadow_path, flag) &
+                                       PATH_RAY_SHADOW_FOR_LIGHT_LINKING) != 0) :
+                                     false;
 
   if (is_shadow_linking) {
     /* Shadow linking stores the intersection in the shadow state,

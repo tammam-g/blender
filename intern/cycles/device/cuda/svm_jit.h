@@ -33,6 +33,9 @@ struct CudaSvmSceneScan {
   bool shadow_uses_light_path = true;
   bool has_wireframe = true;
   bool has_custom_normal = true;
+  bool uses_diffuse_bounce = true;
+  bool uses_glossy_bounce = true;
+  bool uses_transmission_bounce = true;
 };
 
 struct CudaSvmJitResult {
@@ -1762,7 +1765,11 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
                                             const bool has_tiled_images)
 {
   CudaSvmSceneScan scan;
-  scan.shadow_uses_light_path = ((spec_features & KERNEL_FEATURE_NODE_LIGHT_PATH) != 0);
+  const bool has_lp_feature = ((spec_features & KERNEL_FEATURE_NODE_LIGHT_PATH) != 0);
+  scan.shadow_uses_light_path = has_lp_feature;
+  scan.uses_diffuse_bounce = has_lp_feature;
+  scan.uses_glossy_bounce = has_lp_feature;
+  scan.uses_transmission_bounce = has_lp_feature;
   if (!scene || !scene->dscene.svm_nodes.data() || scene->dscene.svm_nodes.size() == 0) {
     return scan;
   }
@@ -1841,13 +1848,19 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
   bool has_wireframe = false;
   bool has_custom_normal = ((spec_features & (KERNEL_FEATURE_SUBSURFACE | KERNEL_FEATURE_HAIR)) !=
                             0);
+  bool uses_diffuse_bounce = false;
+  bool uses_glossy_bounce = false;
+  bool uses_transmission_bounce = false;
 
   auto scan_graph = [&](const int start_offset,
                         bool &out_deriv,
                         bool &out_vec_disp,
                         bool &out_light_path,
                         bool &out_wireframe,
-                        bool &out_custom_normal) -> bool {
+                        bool &out_custom_normal,
+                        bool &out_lp_diffuse,
+                        bool &out_lp_glossy,
+                        bool &out_lp_transmission) -> bool {
     int pos = start_offset;
     int steps = 0;
     while (true) {
@@ -1940,11 +1953,24 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
         }
       }
       if (node_type == NODE_LIGHT_PATH) {
+        if (pos + 1 + (int)(sizeof(SVMNodeLightPath) / sizeof(uint)) > total_words) {
+          return false;
+        }
         SVMNodeLightPath lp;
         memcpy(&lp, &nodes[pos + 1], sizeof(lp));
-        if (lp.path_type == NODE_LP_ray_diffuse || lp.path_type == NODE_LP_ray_glossy ||
-            lp.path_type == NODE_LP_ray_transmission || lp.path_type == NODE_LP_ray_transparent)
-        {
+        if (lp.path_type == NODE_LP_ray_diffuse) {
+          out_lp_diffuse = true;
+          out_light_path = true;
+        }
+        else if (lp.path_type == NODE_LP_ray_glossy) {
+          out_lp_glossy = true;
+          out_light_path = true;
+        }
+        else if (lp.path_type == NODE_LP_ray_transmission) {
+          out_lp_transmission = true;
+          out_light_path = true;
+        }
+        else if (lp.path_type == NODE_LP_ray_transparent || lp.path_type == NODE_LP_ray_depth) {
           out_light_path = true;
         }
       }
@@ -1969,7 +1995,16 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
     bool light_path = false;
     bool wireframe = false;
     bool custom_normal = is_bump;
-    if (!scan_graph(jump.offset_surface, deriv, vec_disp, light_path, wireframe, custom_normal)) {
+    if (!scan_graph(jump.offset_surface,
+                    deriv,
+                    vec_disp,
+                    light_path,
+                    wireframe,
+                    custom_normal,
+                    uses_diffuse_bounce,
+                    uses_glossy_bounce,
+                    uses_transmission_bounce))
+    {
       return scan;
     }
     if ((spec_features & KERNEL_FEATURE_VOLUME) != 0) {
@@ -1982,7 +2017,10 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
                       vol_vec_disp,
                       light_path,
                       vol_wireframe,
-                      vol_custom_normal))
+                      vol_custom_normal,
+                      uses_diffuse_bounce,
+                      uses_glossy_bounce,
+                      uses_transmission_bounce))
       {
         return scan;
       }
@@ -2018,6 +2056,9 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
   scan.shadow_uses_light_path = shadow_uses_light_path;
   scan.has_wireframe = has_wireframe;
   scan.has_custom_normal = has_custom_normal;
+  scan.uses_diffuse_bounce = uses_diffuse_bounce;
+  scan.uses_glossy_bounce = uses_glossy_bounce;
+  scan.uses_transmission_bounce = uses_transmission_bounce;
   return scan;
 }
 

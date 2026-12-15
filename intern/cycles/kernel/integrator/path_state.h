@@ -109,6 +109,38 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
 #endif
 }
 
+#ifndef CUDA_SPEC_LP_DIFFUSE_BOUNCE
+#  ifdef __KERNEL_SPEC_LP_DIFFUSE_BOUNCE__
+#    define CUDA_SPEC_LP_DIFFUSE_BOUNCE ((__KERNEL_SPEC_LP_DIFFUSE_BOUNCE__) != 0)
+#  else
+#    define CUDA_SPEC_LP_DIFFUSE_BOUNCE (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_LP_GLOSSY_BOUNCE
+#  ifdef __KERNEL_SPEC_LP_GLOSSY_BOUNCE__
+#    define CUDA_SPEC_LP_GLOSSY_BOUNCE ((__KERNEL_SPEC_LP_GLOSSY_BOUNCE__) != 0)
+#  else
+#    define CUDA_SPEC_LP_GLOSSY_BOUNCE (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_LP_TRANSMISSION_BOUNCE
+#  ifdef __KERNEL_SPEC_LP_TRANSMISSION_BOUNCE__
+#    define CUDA_SPEC_LP_TRANSMISSION_BOUNCE ((__KERNEL_SPEC_LP_TRANSMISSION_BOUNCE__) != 0)
+#  else
+#    define CUDA_SPEC_LP_TRANSMISSION_BOUNCE (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_HAS_TRANSPARENT_SURFACE
+#  ifdef __KERNEL_SPEC_HAS_TRANSPARENT_SURFACE__
+#    define CUDA_SPEC_HAS_TRANSPARENT_SURFACE ((__KERNEL_SPEC_HAS_TRANSPARENT_SURFACE__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_TRANSPARENT_SURFACE (true)
+#  endif
+#endif
+
 ccl_device_inline void path_state_next_cached(KernelGlobals kg,
                                               IntegratorState state,
                                               const int label,
@@ -120,7 +152,10 @@ ccl_device_inline void path_state_next_cached(KernelGlobals kg,
 {
   /* ray through transparent keeps same flags from previous ray and is
    * not counted as a regular bounce, transparent has separate max */
-  if (label & (LABEL_TRANSPARENT | LABEL_RAY_PORTAL)) {
+  if ((CUDA_SPEC_HAS_TRANSPARENT_SURFACE ||
+       ((kernel_data.kernel_features & KERNEL_FEATURE_NODE_PORTAL) != 0)) &&
+      (label & (LABEL_TRANSPARENT | LABEL_RAY_PORTAL)))
+  {
     const int transparent_bounce = INTEGRATOR_STATE(state, path, transparent_bounce) + 1;
 
     flag |= PATH_RAY_TRANSPARENT;
@@ -176,22 +211,55 @@ ccl_device_inline void path_state_next_cached(KernelGlobals kg,
 #endif
   {
     /* surface reflection/transmission */
+    const bool need_per_type_bounce_global =
+        (kernel_data.integrator.ao_bounces != 0) ||
+        ((kernel_data.kernel_features & (KERNEL_FEATURE_MNEE | KERNEL_FEATURE_VOLUME)) != 0);
     if (label & LABEL_REFLECT) {
       flag |= PATH_RAY_REFLECT;
       flag &= ~PATH_RAY_TRANSPARENT_BACKGROUND;
 
       if (label & LABEL_DIFFUSE) {
-        const int diffuse_bounce = INTEGRATOR_STATE(state, path, diffuse_bounce) + 1;
-        INTEGRATOR_STATE_WRITE(state, path, diffuse_bounce) = diffuse_bounce;
-        if (diffuse_bounce >= kernel_data.integrator.max_diffuse_bounce) {
-          flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+        const bool need_diffuse_obs = need_per_type_bounce_global || CUDA_SPEC_LP_DIFFUSE_BOUNCE;
+        if (need_diffuse_obs ||
+            (kernel_data.integrator.max_diffuse_bounce < kernel_data.integrator.max_bounce &&
+             !(flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT)))
+        {
+          if (!need_diffuse_obs && kernel_data.integrator.max_diffuse_bounce <= 0) {
+            flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+          }
+          else {
+            const int diffuse_bounce = (cur_bounce == 0) ?
+                                           1 :
+                                           (int(INTEGRATOR_STATE(state, path, diffuse_bounce)) + 1);
+            if (diffuse_bounce >= kernel_data.integrator.max_diffuse_bounce) {
+              flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+            }
+            if (need_diffuse_obs || !(flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT)) {
+              INTEGRATOR_STATE_WRITE(state, path, diffuse_bounce) = diffuse_bounce;
+            }
+          }
         }
       }
       else {
-        const int glossy_bounce = INTEGRATOR_STATE(state, path, glossy_bounce) + 1;
-        INTEGRATOR_STATE_WRITE(state, path, glossy_bounce) = glossy_bounce;
-        if (glossy_bounce >= kernel_data.integrator.max_glossy_bounce) {
-          flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+        const bool need_glossy_obs = need_per_type_bounce_global || CUDA_SPEC_LP_GLOSSY_BOUNCE;
+        if (need_glossy_obs ||
+            (kernel_data.integrator.max_glossy_bounce < kernel_data.integrator.max_bounce &&
+             !(flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT)))
+        {
+          if (!need_glossy_obs && kernel_data.integrator.max_glossy_bounce <= 0) {
+            flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+          }
+          else {
+            const int glossy_bounce = (cur_bounce == 0) ?
+                                          1 :
+                                          (int(INTEGRATOR_STATE(state, path, glossy_bounce)) + 1);
+            if (glossy_bounce >= kernel_data.integrator.max_glossy_bounce) {
+              flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+            }
+            if (need_glossy_obs || !(flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT)) {
+              INTEGRATOR_STATE_WRITE(state, path, glossy_bounce) = glossy_bounce;
+            }
+          }
         }
       }
     }
@@ -204,10 +272,27 @@ ccl_device_inline void path_state_next_cached(KernelGlobals kg,
         flag &= ~PATH_RAY_TRANSPARENT_BACKGROUND;
       }
 
-      const int transmission_bounce = INTEGRATOR_STATE(state, path, transmission_bounce) + 1;
-      INTEGRATOR_STATE_WRITE(state, path, transmission_bounce) = transmission_bounce;
-      if (transmission_bounce >= kernel_data.integrator.max_transmission_bounce) {
-        flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+      const bool need_transmission_obs = need_per_type_bounce_global ||
+                                         CUDA_SPEC_LP_TRANSMISSION_BOUNCE;
+      if (need_transmission_obs ||
+          (kernel_data.integrator.max_transmission_bounce < kernel_data.integrator.max_bounce &&
+           !(flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT)))
+      {
+        if (!need_transmission_obs && kernel_data.integrator.max_transmission_bounce <= 0) {
+          flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+        }
+        else {
+          const int transmission_bounce =
+              (cur_bounce == 0) ?
+                  1 :
+                  (int(INTEGRATOR_STATE(state, path, transmission_bounce)) + 1);
+          if (transmission_bounce >= kernel_data.integrator.max_transmission_bounce) {
+            flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
+          }
+          if (need_transmission_obs || !(flag & PATH_RAY_TERMINATE_AFTER_TRANSPARENT)) {
+            INTEGRATOR_STATE_WRITE(state, path, transmission_bounce) = transmission_bounce;
+          }
+        }
       }
     }
 
@@ -286,8 +371,13 @@ ccl_device_inline PathRayVisibility path_state_ray_visibility(ConstIntegratorSta
     visibility &= ~(PATH_RAY_VISIBILITY_DIFFUSE | PATH_RAY_VISIBILITY_GLOSSY);
   }
 
-  const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
-  visibility = SHADOW_CATCHER_PATH_VISIBILITY(path_flag, visibility);
+#if defined(__KERNEL_CUDA__) || defined(__KERNEL_OPTIX__)
+  if (kernel_data.integrator.has_shadow_catcher)
+#endif
+  {
+    const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+    visibility = SHADOW_CATCHER_PATH_VISIBILITY(path_flag, visibility);
+  }
 
   return visibility;
 }

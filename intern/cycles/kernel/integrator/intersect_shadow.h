@@ -24,8 +24,13 @@ ccl_device_forceinline uint integrate_intersect_shadow_visibility(ConstIntegrato
   uint visibility = PATH_RAY_VISIBILITY_SHADOW;
 
 #ifdef __SHADOW_CATCHER__
-  const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
-  visibility = SHADOW_CATCHER_PATH_VISIBILITY(path_flag, visibility);
+#  if defined(__KERNEL_CUDA__) || defined(__KERNEL_OPTIX__)
+  if (kernel_data.integrator.has_shadow_catcher)
+#  endif
+  {
+    const uint32_t path_flag = INTEGRATOR_STATE(state, shadow_path, flag);
+    visibility = SHADOW_CATCHER_PATH_VISIBILITY(path_flag, visibility);
+  }
 #endif
 
   return visibility;

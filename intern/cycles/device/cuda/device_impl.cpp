@@ -1348,6 +1348,15 @@ void CUDADevice::optimize_for_scene(Scene *scene)
                                   svm_scan.has_non_bump_dpdu_dpdv ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_SHADOW_USES_LIGHT_PATH__ %d\n",
                                   svm_scan.shadow_uses_light_path ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_LP_DIFFUSE_BOUNCE__ %d\n",
+                                  svm_scan.uses_diffuse_bounce ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_LP_GLOSSY_BOUNCE__ %d\n",
+                                  svm_scan.uses_glossy_bounce ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_LP_TRANSMISSION_BOUNCE__ %d\n",
+                                  svm_scan.uses_transmission_bounce ? 1 : 0);
+  global_defines += string_printf(
+      "#define __KERNEL_SPEC_HAS_TRANSPARENT_SURFACE__ %d\n",
+      ((closure_mask & cuda_spec_closure_bit(CLOSURE_BSDF_TRANSPARENT_ID)) != 0ULL) ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_NEED_RAY_DIFF__ %d\n",
                                   need_ray_diff ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_HAS_MOTION_BLUR__ %d\n",
