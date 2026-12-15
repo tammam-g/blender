@@ -8,6 +8,16 @@
 #include "kernel/svm/util.h"
 #include "util/hash.h"
 
+#ifndef __KERNEL_SPEC_VORONOI_DIM_MASK__
+#  define __KERNEL_SPEC_VORONOI_DIM_MASK__ 0x1Eu
+#endif
+#ifndef __KERNEL_SPEC_VORONOI_FEATURE_MASK__
+#  define __KERNEL_SPEC_VORONOI_FEATURE_MASK__ 0x1Fu
+#endif
+#ifndef __KERNEL_SPEC_VORONOI_METRIC_MASK__
+#  define __KERNEL_SPEC_VORONOI_METRIC_MASK__ 0xFu
+#endif
+
 CCL_NAMESPACE_BEGIN
 
 /*
@@ -57,17 +67,28 @@ ccl_device float voronoi_distance(const float a, const float b)
 template<typename T>
 ccl_device float voronoi_distance(const T a, const T b, const ccl_private VoronoiParams &params)
 {
-  if (params.metric == NODE_VORONOI_EUCLIDEAN) {
+  if constexpr (__KERNEL_SPEC_VORONOI_METRIC_MASK__ == (1u << NODE_VORONOI_EUCLIDEAN)) {
     return distance(a, b);
   }
-  if (params.metric == NODE_VORONOI_MANHATTAN) {
-    return reduce_add(fabs(a - b));
+  if constexpr ((__KERNEL_SPEC_VORONOI_METRIC_MASK__ & (1u << NODE_VORONOI_EUCLIDEAN)) != 0u) {
+    if (params.metric == NODE_VORONOI_EUCLIDEAN) {
+      return distance(a, b);
+    }
   }
-  if (params.metric == NODE_VORONOI_CHEBYCHEV) {
-    return reduce_max(fabs(a - b));
+  if constexpr ((__KERNEL_SPEC_VORONOI_METRIC_MASK__ & (1u << NODE_VORONOI_MANHATTAN)) != 0u) {
+    if (params.metric == NODE_VORONOI_MANHATTAN) {
+      return reduce_add(fabs(a - b));
+    }
   }
-  if (params.metric == NODE_VORONOI_MINKOWSKI) {
-    return powf(reduce_add(power(fabs(a - b), params.exponent)), 1.0f / params.exponent);
+  if constexpr ((__KERNEL_SPEC_VORONOI_METRIC_MASK__ & (1u << NODE_VORONOI_CHEBYCHEV)) != 0u) {
+    if (params.metric == NODE_VORONOI_CHEBYCHEV) {
+      return reduce_max(fabs(a - b));
+    }
+  }
+  if constexpr ((__KERNEL_SPEC_VORONOI_METRIC_MASK__ & (1u << NODE_VORONOI_MINKOWSKI)) != 0u) {
+    if (params.metric == NODE_VORONOI_MINKOWSKI) {
+      return powf(reduce_add(power(fabs(a - b), params.exponent)), 1.0f / params.exponent);
+    }
   }
   return 0.0f;
 }
@@ -79,17 +100,28 @@ ccl_device float voronoi_distance_bound(const T a,
                                         const T b,
                                         const ccl_private VoronoiParams &params)
 {
-  if (params.metric == NODE_VORONOI_EUCLIDEAN) {
+  if constexpr (__KERNEL_SPEC_VORONOI_METRIC_MASK__ == (1u << NODE_VORONOI_EUCLIDEAN)) {
     return len_squared(a - b);
   }
-  if (params.metric == NODE_VORONOI_MANHATTAN) {
-    return reduce_add(fabs(a - b));
+  if constexpr ((__KERNEL_SPEC_VORONOI_METRIC_MASK__ & (1u << NODE_VORONOI_EUCLIDEAN)) != 0u) {
+    if (params.metric == NODE_VORONOI_EUCLIDEAN) {
+      return len_squared(a - b);
+    }
   }
-  if (params.metric == NODE_VORONOI_CHEBYCHEV) {
-    return reduce_max(fabs(a - b));
+  if constexpr ((__KERNEL_SPEC_VORONOI_METRIC_MASK__ & (1u << NODE_VORONOI_MANHATTAN)) != 0u) {
+    if (params.metric == NODE_VORONOI_MANHATTAN) {
+      return reduce_add(fabs(a - b));
+    }
   }
-  if (params.metric == NODE_VORONOI_MINKOWSKI) {
-    return reduce_add(power(fabs(a - b), params.exponent));
+  if constexpr ((__KERNEL_SPEC_VORONOI_METRIC_MASK__ & (1u << NODE_VORONOI_CHEBYCHEV)) != 0u) {
+    if (params.metric == NODE_VORONOI_CHEBYCHEV) {
+      return reduce_max(fabs(a - b));
+    }
+  }
+  if constexpr ((__KERNEL_SPEC_VORONOI_METRIC_MASK__ & (1u << NODE_VORONOI_MINKOWSKI)) != 0u) {
+    if (params.metric == NODE_VORONOI_MINKOWSKI) {
+      return reduce_add(power(fabs(a - b), params.exponent));
+    }
   }
   return 0.0f;
 }
@@ -948,12 +980,25 @@ ccl_device VoronoiOutput fractal_voronoi_x_fx(const ccl_private VoronoiParams &p
   const bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
 
   for (int i = 0; i <= ceilf(params.detail); ++i) {
-    VoronoiOutput octave = (params.feature == NODE_VORONOI_F2) ?
-                               voronoi_f2(params, coord * scale) :
-                           (params.feature == NODE_VORONOI_SMOOTH_F1 &&
-                            params.smoothness != 0.0f) ?
-                               voronoi_smooth_f1(params, coord * scale) :
-                               voronoi_f1(params, coord * scale);
+    VoronoiOutput octave;
+    if constexpr ((__KERNEL_SPEC_VORONOI_FEATURE_MASK__ & (1u << NODE_VORONOI_F2)) != 0u) {
+      if (params.feature == NODE_VORONOI_F2) {
+        octave = voronoi_f2(params, coord * scale);
+        goto got_octave;
+      }
+    }
+    if constexpr ((__KERNEL_SPEC_VORONOI_FEATURE_MASK__ & (1u << NODE_VORONOI_SMOOTH_F1)) != 0u) {
+      if (params.feature == NODE_VORONOI_SMOOTH_F1 && params.smoothness != 0.0f) {
+        octave = voronoi_smooth_f1(params, coord * scale);
+        goto got_octave;
+      }
+    }
+    if constexpr ((__KERNEL_SPEC_VORONOI_FEATURE_MASK__ &
+                   ((1u << NODE_VORONOI_F1) | (1u << NODE_VORONOI_SMOOTH_F1))) != 0u)
+    {
+      octave = voronoi_f1(params, coord * scale);
+    }
+  got_octave:;
 
     if (zero_input) {
       max_amplitude = 1.0f;
@@ -1093,107 +1138,316 @@ ccl_device_noinline void svm_node_tex_voronoi(
   /* Compute output, specialized for each dimension. */
   switch (params.feature) {
     case NODE_VORONOI_DISTANCE_TO_EDGE: {
-      float distance = 0.0f;
-      params.max_distance = 0.5f + 0.5f * params.randomness;
-      switch (node.dimensions) {
-        case 1:
-          distance = fractal_voronoi_distance_to_edge(params, w);
-          break;
-        case 2:
-          distance = fractal_voronoi_distance_to_edge(params, make_float2(coord));
-          break;
-        case 3:
-          distance = fractal_voronoi_distance_to_edge(params, coord);
-          break;
-        case 4:
-          distance = fractal_voronoi_distance_to_edge(params, make_float4(coord, w));
-          break;
-        default:
-          kernel_assert(0);
-          break;
-      }
+      if constexpr ((__KERNEL_SPEC_VORONOI_FEATURE_MASK__ & (1u << NODE_VORONOI_DISTANCE_TO_EDGE)) !=
+                    0u)
+      {
+        float distance = 0.0f;
+        params.max_distance = 0.5f + 0.5f * params.randomness;
+        switch (node.dimensions) {
+          case 1:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 1)) != 0u) {
+              distance = fractal_voronoi_distance_to_edge(params, w);
+            }
+            break;
+          case 2:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 2)) != 0u) {
+              distance = fractal_voronoi_distance_to_edge(params, make_float2(coord));
+            }
+            break;
+          case 3:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 3)) != 0u) {
+              distance = fractal_voronoi_distance_to_edge(params, coord);
+            }
+            break;
+          case 4:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 4)) != 0u) {
+              distance = fractal_voronoi_distance_to_edge(params, make_float4(coord, w));
+            }
+            break;
+          default:
+            kernel_assert(0);
+            break;
+        }
 
-      svm_voronoi_output(stack, node, distance, zero_float3(), zero_float3(), 0.0f, 0.0f);
+        svm_voronoi_output(stack, node, distance, zero_float3(), zero_float3(), 0.0f, 0.0f);
+      }
       break;
     }
     case NODE_VORONOI_N_SPHERE_RADIUS: {
-      float radius = 0.0f;
-      switch (node.dimensions) {
-        case 1:
-          radius = voronoi_n_sphere_radius(params, w);
-          break;
-        case 2:
-          radius = voronoi_n_sphere_radius(params, make_float2(coord));
-          break;
-        case 3:
-          radius = voronoi_n_sphere_radius(params, coord);
-          break;
-        case 4:
-          radius = voronoi_n_sphere_radius(params, make_float4(coord, w));
-          break;
-        default:
-          kernel_assert(0);
-          break;
-      }
+      if constexpr ((__KERNEL_SPEC_VORONOI_FEATURE_MASK__ & (1u << NODE_VORONOI_N_SPHERE_RADIUS)) !=
+                    0u)
+      {
+        float radius = 0.0f;
+        switch (node.dimensions) {
+          case 1:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 1)) != 0u) {
+              radius = voronoi_n_sphere_radius(params, w);
+            }
+            break;
+          case 2:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 2)) != 0u) {
+              radius = voronoi_n_sphere_radius(params, make_float2(coord));
+            }
+            break;
+          case 3:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 3)) != 0u) {
+              radius = voronoi_n_sphere_radius(params, coord);
+            }
+            break;
+          case 4:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 4)) != 0u) {
+              radius = voronoi_n_sphere_radius(params, make_float4(coord, w));
+            }
+            break;
+          default:
+            kernel_assert(0);
+            break;
+        }
 
-      svm_voronoi_output(stack, node, 0.0f, zero_float3(), zero_float3(), 0.0f, radius);
+        svm_voronoi_output(stack, node, 0.0f, zero_float3(), zero_float3(), 0.0f, radius);
+      }
       break;
     }
     default: {
-      VoronoiOutput output;
-      switch (node.dimensions) {
-        case 1:
-          params.max_distance = (0.5f + 0.5f * params.randomness) *
-                                ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
-          output = fractal_voronoi_x_fx(params, w);
-          break;
-        case 2:
-          IF_KERNEL_NODES_FEATURE (VORONOI_EXTRA) {
-            params.max_distance = voronoi_distance(zero_float2(),
-                                                   make_float2(0.5f + 0.5f * params.randomness,
-                                                               0.5f + 0.5f * params.randomness),
-                                                   params) *
-                                  ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
-            output = fractal_voronoi_x_fx(params, make_float2(coord));
-          }
-          break;
-        case 3:
-          IF_KERNEL_NODES_FEATURE (VORONOI_EXTRA) {
-            params.max_distance = voronoi_distance(zero_float3(),
-                                                   make_float3(0.5f + 0.5f * params.randomness,
-                                                               0.5f + 0.5f * params.randomness,
-                                                               0.5f + 0.5f * params.randomness),
-                                                   params) *
-                                  ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
-            output = fractal_voronoi_x_fx(params, coord);
-          }
-          break;
-        case 4:
-          IF_KERNEL_NODES_FEATURE (VORONOI_EXTRA) {
-            params.max_distance = voronoi_distance(zero_float4(),
-                                                   make_float4(0.5f + 0.5f * params.randomness,
-                                                               0.5f + 0.5f * params.randomness,
-                                                               0.5f + 0.5f * params.randomness,
-                                                               0.5f + 0.5f * params.randomness),
-                                                   params) *
-                                  ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
-            output = fractal_voronoi_x_fx(params, make_float4(coord, w));
-          }
-          break;
-        default:
-          kernel_assert(0);
-          break;
-      }
+      if constexpr ((__KERNEL_SPEC_VORONOI_FEATURE_MASK__ &
+                     ((1u << NODE_VORONOI_F1) | (1u << NODE_VORONOI_F2) |
+                      (1u << NODE_VORONOI_SMOOTH_F1))) != 0u)
+      {
+        VoronoiOutput output;
+        switch (node.dimensions) {
+          case 1:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 1)) != 0u) {
+              params.max_distance = (0.5f + 0.5f * params.randomness) *
+                                    ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
+              output = fractal_voronoi_x_fx(params, w);
+            }
+            break;
+          case 2:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 2)) != 0u) {
+              IF_KERNEL_NODES_FEATURE (VORONOI_EXTRA) {
+                params.max_distance = voronoi_distance(zero_float2(),
+                                                       make_float2(0.5f + 0.5f * params.randomness,
+                                                                   0.5f + 0.5f * params.randomness),
+                                                       params) *
+                                      ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
+                output = fractal_voronoi_x_fx(params, make_float2(coord));
+              }
+            }
+            break;
+          case 3:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 3)) != 0u) {
+              IF_KERNEL_NODES_FEATURE (VORONOI_EXTRA) {
+                params.max_distance = voronoi_distance(zero_float3(),
+                                                       make_float3(0.5f + 0.5f * params.randomness,
+                                                                   0.5f + 0.5f * params.randomness,
+                                                                   0.5f + 0.5f * params.randomness),
+                                                       params) *
+                                      ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
+                output = fractal_voronoi_x_fx(params, coord);
+              }
+            }
+            break;
+          case 4:
+            if constexpr ((__KERNEL_SPEC_VORONOI_DIM_MASK__ & (1u << 4)) != 0u) {
+              IF_KERNEL_NODES_FEATURE (VORONOI_EXTRA) {
+                params.max_distance = voronoi_distance(zero_float4(),
+                                                       make_float4(0.5f + 0.5f * params.randomness,
+                                                                   0.5f + 0.5f * params.randomness,
+                                                                   0.5f + 0.5f * params.randomness,
+                                                                   0.5f + 0.5f * params.randomness),
+                                                       params) *
+                                      ((params.feature == NODE_VORONOI_F2) ? 2.0f : 1.0f);
+                output = fractal_voronoi_x_fx(params, make_float4(coord, w));
+              }
+            }
+            break;
+          default:
+            kernel_assert(0);
+            break;
+        }
 
-      svm_voronoi_output(stack,
-                         node,
-                         output.distance,
-                         output.color,
-                         make_float3(output.position),
-                         output.position.w,
-                         0.0f);
+        svm_voronoi_output(stack,
+                           node,
+                           output.distance,
+                           output.color,
+                           make_float3(output.position),
+                           output.position.w,
+                           0.0f);
+      }
       break;
     }
+  }
+}
+
+template<int feature, bool normalize, typename T>
+ccl_device_inline VoronoiOutput fractal_voronoi_x_fx_spec(
+    const ccl_private VoronoiParams &params, const T coord)
+{
+  float amplitude = 1.0f;
+  float max_amplitude = 0.0f;
+  float scale = 1.0f;
+
+  VoronoiOutput output;
+  const bool zero_input = params.detail == 0.0f || params.roughness == 0.0f;
+
+  for (int i = 0; i <= ceilf(params.detail); ++i) {
+    VoronoiOutput octave;
+    if constexpr (feature == NODE_VORONOI_F2) {
+      octave = voronoi_f2(params, coord * scale);
+    }
+    else if constexpr (feature == NODE_VORONOI_SMOOTH_F1) {
+      octave = (params.smoothness != 0.0f) ? voronoi_smooth_f1(params, coord * scale) :
+                                             voronoi_f1(params, coord * scale);
+    }
+    else {
+      octave = voronoi_f1(params, coord * scale);
+    }
+
+    if (zero_input) {
+      max_amplitude = 1.0f;
+      output = octave;
+      break;
+    }
+    if (i <= params.detail) {
+      max_amplitude += amplitude;
+      output.distance += octave.distance * amplitude;
+      output.color += octave.color * amplitude;
+      output.position = mix(output.position, octave.position / scale, amplitude);
+      scale *= params.lacunarity;
+      amplitude *= params.roughness;
+    }
+    else {
+      const float remainder = params.detail - floorf(params.detail);
+      if (remainder != 0.0f) {
+        max_amplitude = mix(max_amplitude, max_amplitude + amplitude, remainder);
+        output.distance = mix(
+            output.distance, output.distance + octave.distance * amplitude, remainder);
+        output.color = mix(output.color, output.color + octave.color * amplitude, remainder);
+        output.position = mix(
+            output.position, mix(output.position, octave.position / scale, amplitude), remainder);
+      }
+    }
+  }
+
+  if constexpr (normalize) {
+    output.distance /= max_amplitude * params.max_distance;
+    output.color /= max_amplitude;
+  }
+
+  output.position = safe_divide(output.position, params.scale);
+
+  return output;
+}
+
+template<uint64_t node_feature_mask, int dimensions, int feature, int metric, bool normalize>
+ccl_device_inline void svm_node_tex_voronoi_spec(
+    ccl_private float *ccl_restrict stack, const ccl_global SVMNodeTexVoronoi &ccl_restrict node)
+{
+  float3 coord = stack_load_float3(stack, node.coord);
+  float w = stack_load(stack, node.w);
+
+  VoronoiParams params;
+  params.feature = (NodeVoronoiFeature)feature;
+  params.metric = (NodeVoronoiDistanceMetric)metric;
+  params.scale = stack_load(stack, node.scale);
+  params.detail = stack_load(stack, node.detail);
+  params.roughness = stack_load(stack, node.roughness);
+  params.lacunarity = stack_load(stack, node.lacunarity);
+  params.smoothness = stack_load(stack, node.smoothness);
+  params.exponent = stack_load(stack, node.exponent);
+  params.randomness = stack_load(stack, node.randomness);
+  params.max_distance = 0.0f;
+  params.normalize = normalize;
+
+  params.detail = clamp(params.detail, 0.0f, 15.0f);
+  params.roughness = clamp(params.roughness, 0.0f, 1.0f);
+  params.randomness = clamp(params.randomness, 0.0f, 1.0f);
+  params.smoothness = clamp(params.smoothness / 2.0f, 0.0f, 0.5f);
+
+  coord *= params.scale;
+  w *= params.scale;
+
+  if constexpr (feature == NODE_VORONOI_DISTANCE_TO_EDGE) {
+    float distance = 0.0f;
+    params.max_distance = 0.5f + 0.5f * params.randomness;
+    if constexpr (dimensions == 1) {
+      distance = fractal_voronoi_distance_to_edge(params, w);
+    }
+    else if constexpr (dimensions == 2) {
+      distance = fractal_voronoi_distance_to_edge(params, make_float2(coord));
+    }
+    else if constexpr (dimensions == 3) {
+      distance = fractal_voronoi_distance_to_edge(params, coord);
+    }
+    else if constexpr (dimensions == 4) {
+      distance = fractal_voronoi_distance_to_edge(params, make_float4(coord, w));
+    }
+    svm_voronoi_output(stack, node, distance, zero_float3(), zero_float3(), 0.0f, 0.0f);
+  }
+  else if constexpr (feature == NODE_VORONOI_N_SPHERE_RADIUS) {
+    float radius = 0.0f;
+    if constexpr (dimensions == 1) {
+      radius = voronoi_n_sphere_radius(params, w);
+    }
+    else if constexpr (dimensions == 2) {
+      radius = voronoi_n_sphere_radius(params, make_float2(coord));
+    }
+    else if constexpr (dimensions == 3) {
+      radius = voronoi_n_sphere_radius(params, coord);
+    }
+    else if constexpr (dimensions == 4) {
+      radius = voronoi_n_sphere_radius(params, make_float4(coord, w));
+    }
+    svm_voronoi_output(stack, node, 0.0f, zero_float3(), zero_float3(), 0.0f, radius);
+  }
+  else {
+    VoronoiOutput output;
+    constexpr float f2_mult = (feature == NODE_VORONOI_F2) ? 2.0f : 1.0f;
+    if constexpr (dimensions == 1) {
+      params.max_distance = (0.5f + 0.5f * params.randomness) * f2_mult;
+      output = fractal_voronoi_x_fx_spec<feature, normalize>(params, w);
+    }
+    else if constexpr (dimensions == 2) {
+      IF_KERNEL_NODES_FEATURE (VORONOI_EXTRA) {
+        params.max_distance = voronoi_distance(zero_float2(),
+                                               make_float2(0.5f + 0.5f * params.randomness,
+                                                           0.5f + 0.5f * params.randomness),
+                                               params) *
+                              f2_mult;
+        output = fractal_voronoi_x_fx_spec<feature, normalize>(params, make_float2(coord));
+      }
+    }
+    else if constexpr (dimensions == 3) {
+      IF_KERNEL_NODES_FEATURE (VORONOI_EXTRA) {
+        params.max_distance = voronoi_distance(zero_float3(),
+                                               make_float3(0.5f + 0.5f * params.randomness,
+                                                           0.5f + 0.5f * params.randomness,
+                                                           0.5f + 0.5f * params.randomness),
+                                               params) *
+                              f2_mult;
+        output = fractal_voronoi_x_fx_spec<feature, normalize>(params, coord);
+      }
+    }
+    else if constexpr (dimensions == 4) {
+      IF_KERNEL_NODES_FEATURE (VORONOI_EXTRA) {
+        params.max_distance = voronoi_distance(zero_float4(),
+                                               make_float4(0.5f + 0.5f * params.randomness,
+                                                           0.5f + 0.5f * params.randomness,
+                                                           0.5f + 0.5f * params.randomness,
+                                                           0.5f + 0.5f * params.randomness),
+                                               params) *
+                              f2_mult;
+        output = fractal_voronoi_x_fx_spec<feature, normalize>(params, make_float4(coord, w));
+      }
+    }
+
+    svm_voronoi_output(stack,
+                       node,
+                       output.distance,
+                       output.color,
+                       make_float3(output.position),
+                       output.position.w,
+                       0.0f);
   }
 }
 

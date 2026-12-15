@@ -844,18 +844,64 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   uint fresnel_mask = 0u;
   bool has_thin_film = false;
   bool has_anisotropic = false;
+  uint noise_dim_mask = 0u;
+  uint noise_type_mask = 0u;
+  uint noise_norm_mask = 0u;
+  uint voronoi_dim_mask = 0u;
+  uint voronoi_feature_mask = 0u;
+  uint voronoi_metric_mask = 0u;
   int max_surface_closures = CAUSTICS_MAX_CLOSURE;
 
   for (Shader *shader : scene->shaders) {
-    if (!shader || !shader->has_surface) {
+    if (!shader) {
       continue;
     }
     if (!shader->graph) {
-      closure_mask = ~uint64_t(0);
-      fresnel_mask = FRESNEL_BIT_ALL_SVM;
-      has_thin_film = true;
-      has_anisotropic = true;
-      max_surface_closures = MAX_CLOSURE;
+      noise_dim_mask = 0x1Eu;
+      noise_type_mask = 0x1Fu;
+      noise_norm_mask = 0x3u;
+      voronoi_dim_mask = 0x1Eu;
+      voronoi_feature_mask = 0x1Fu;
+      voronoi_metric_mask = 0xFu;
+      if (shader->has_surface) {
+        closure_mask = ~uint64_t(0);
+        fresnel_mask = FRESNEL_BIT_ALL_SVM;
+        has_thin_film = true;
+        has_anisotropic = true;
+        max_surface_closures = MAX_CLOSURE;
+      }
+      continue;
+    }
+    for (ShaderNode *node : shader->graph->nodes) {
+      if (node->type == NoiseTextureNode::get_node_type()) {
+        const NoiseTextureNode *nn = static_cast<const NoiseTextureNode *>(node);
+        const int dims = nn->get_dimensions();
+        if (dims >= 1 && dims <= 4) {
+          noise_dim_mask |= (1u << dims);
+        }
+        const int ntype = (int)nn->get_type();
+        if (ntype >= 0 && ntype < 5) {
+          noise_type_mask |= (1u << ntype);
+        }
+        noise_norm_mask |= nn->get_use_normalize() ? 2u : 1u;
+      }
+      else if (node->type == VoronoiTextureNode::get_node_type()) {
+        const VoronoiTextureNode *vn = static_cast<const VoronoiTextureNode *>(node);
+        const int dims = vn->get_dimensions();
+        if (dims >= 1 && dims <= 4) {
+          voronoi_dim_mask |= (1u << dims);
+        }
+        const int vfeat = (int)vn->get_feature();
+        if (vfeat >= 0 && vfeat < 5) {
+          voronoi_feature_mask |= (1u << vfeat);
+        }
+        const int vmet = (int)vn->get_metric();
+        if (vmet >= 0 && vmet < 4) {
+          voronoi_metric_mask |= (1u << vmet);
+        }
+      }
+    }
+    if (!shader->has_surface) {
       continue;
     }
     int surface_slots = 0;
@@ -1061,6 +1107,15 @@ void CUDADevice::optimize_for_scene(Scene *scene)
                                   has_shadow_terminator_shading ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_SPLIT_REFLECT_GGX__ %d\n",
                                   split_reflect_ggx ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_NOISE_DIM_MASK__ %uu\n", noise_dim_mask);
+  global_defines += string_printf("#define __KERNEL_SPEC_NOISE_TYPE_MASK__ %uu\n", noise_type_mask);
+  global_defines += string_printf("#define __KERNEL_SPEC_NOISE_NORM_MASK__ %uu\n", noise_norm_mask);
+  global_defines += string_printf("#define __KERNEL_SPEC_VORONOI_DIM_MASK__ %uu\n",
+                                  voronoi_dim_mask);
+  global_defines += string_printf("#define __KERNEL_SPEC_VORONOI_FEATURE_MASK__ %uu\n",
+                                  voronoi_feature_mask);
+  global_defines += string_printf("#define __KERNEL_SPEC_VORONOI_METRIC_MASK__ %uu\n",
+                                  voronoi_metric_mask);
   global_defines += "#define __KERNEL_USE_DATA_CONSTANTS__\n";
   global_defines += string_printf("#define GPU_SPEC_SURFACE_BLOCK_THREADS %d\n", surface_blk);
   global_defines += string_printf("#define GPU_SPEC_SURFACE_MIN_BLOCKS %d\n", surface_min_blk);

@@ -523,7 +523,7 @@ static void svm_jit_classify_node(const uint node_type,
       SVM_JIT_MARK_F(SVMNodeTexNoise, lacunarity, d);
       SVM_JIT_MARK_F(SVMNodeTexNoise, offset, d);
       SVM_JIT_MARK_F(SVMNodeTexNoise, gain, d);
-      SVM_JIT_MARK_F(SVMNodeTexNoise, distortion, d);
+      SVM_JIT_MARK_FG(SVMNodeTexNoise, distortion, d, [](float v) { return v == 0.0f; });
       break;
     }
     case NODE_TEX_VORONOI: {
@@ -531,10 +531,10 @@ static void svm_jit_classify_node(const uint node_type,
       memcpy(&d, &nodes[data_pos], sizeof(d));
       SVM_JIT_MARK_F(SVMNodeTexVoronoi, w, d);
       SVM_JIT_MARK_F(SVMNodeTexVoronoi, scale, d);
-      SVM_JIT_MARK_F(SVMNodeTexVoronoi, detail, d);
+      SVM_JIT_MARK_FG(SVMNodeTexVoronoi, detail, d, [](float v) { return v == 0.0f; });
       SVM_JIT_MARK_F(SVMNodeTexVoronoi, roughness, d);
       SVM_JIT_MARK_F(SVMNodeTexVoronoi, lacunarity, d);
-      SVM_JIT_MARK_F(SVMNodeTexVoronoi, smoothness, d);
+      SVM_JIT_MARK_FG(SVMNodeTexVoronoi, smoothness, d, [](float v) { return v == 0.0f; });
       SVM_JIT_MARK_F(SVMNodeTexVoronoi, exponent, d);
       SVM_JIT_MARK_F(SVMNodeTexVoronoi, randomness, d);
       break;
@@ -1264,10 +1264,23 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         emit_node("SVMNodeTexImageBox", node_type, data_pos, sizeof(SVMNodeTexImageBox) / 4);
         body += "  svm_node_tex_image_box<dual3>(kg, sd, stack, _n);\n";
         break;
-      case NODE_TEX_NOISE:
+      case NODE_TEX_NOISE: {
+        SVMNodeTexNoise d;
+        memcpy(&d, &nodes[data_pos], sizeof(d));
         emit_node("SVMNodeTexNoise", node_type, data_pos, sizeof(SVMNodeTexNoise) / 4);
-        body += "  svm_node_tex_noise(stack, _n);\n";
+        if (d.dimensions >= 1 && d.dimensions <= 4 && (uint)d.noise_type <= 4u) {
+          body += string_printf("  svm_node_tex_noise_spec<%d, %d, %s, %s, %s>(stack, _n);\n",
+                                (int)d.dimensions,
+                                (int)d.noise_type,
+                                d.normalize ? "true" : "false",
+                                (d.value_offset != SVM_STACK_INVALID) ? "true" : "false",
+                                (d.color_offset != SVM_STACK_INVALID) ? "true" : "false");
+        }
+        else {
+          body += "  svm_node_tex_noise(stack, _n);\n";
+        }
         break;
+      }
       case NODE_SET_BUMP:
         emit_node("SVMNodeSetBump", node_type, data_pos, sizeof(SVMNodeSetBump) / 4);
         body += "  svm_node_set_bump<node_feature_mask>(kg, sd, stack, _n);\n";
@@ -1407,10 +1420,24 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         emit_node("SVMNodeTexGradient", node_type, data_pos, sizeof(SVMNodeTexGradient) / 4);
         body += "  svm_node_tex_gradient(stack, _n);\n";
         break;
-      case NODE_TEX_VORONOI:
+      case NODE_TEX_VORONOI: {
+        SVMNodeTexVoronoi d;
+        memcpy(&d, &nodes[data_pos], sizeof(d));
         emit_node("SVMNodeTexVoronoi", node_type, data_pos, sizeof(SVMNodeTexVoronoi) / 4);
-        body += "  svm_node_tex_voronoi<node_feature_mask>(stack, _n);\n";
+        if (d.dimensions >= 1 && d.dimensions <= 4 && (uint)d.feature <= 4u && (uint)d.metric <= 3u)
+        {
+          body += string_printf(
+              "  svm_node_tex_voronoi_spec<node_feature_mask, %d, %d, %d, %s>(stack, _n);\n",
+              (int)d.dimensions,
+              (int)d.feature,
+              (int)d.metric,
+              d.normalize ? "true" : "false");
+        }
+        else {
+          body += "  svm_node_tex_voronoi<node_feature_mask>(stack, _n);\n";
+        }
         break;
+      }
       case NODE_TEX_GABOR:
         emit_node("SVMNodeTexGabor", node_type, data_pos, sizeof(SVMNodeTexGabor) / 4);
         body += "  svm_node_tex_gabor(stack, _n);\n";
