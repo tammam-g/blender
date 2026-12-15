@@ -35,6 +35,52 @@ using blender::Object;
 
 CCL_NAMESPACE_BEGIN
 
+struct BlenderSync::ObjectSyncCache {
+  struct RealObInfo {
+    bool use_adaptive_subdiv = false;
+    float ao_distance = 0.0f;
+    bool is_caustics_caster = false;
+    bool is_caustics_receiver = false;
+    ustring ob_name;
+    ustring asset_name;
+    ustring lightgroup;
+  };
+  struct ParentInfo {
+    const blender::Base *base = nullptr;
+    bool ao_loaded = false;
+    float ao_distance = 0.0f;
+    ustring lightgroup;
+  };
+  struct LightLinkInfo {
+    uint64_t light_set_membership = 0;
+    uint receiver_light_set = 0;
+    uint64_t shadow_set_membership = 0;
+    uint blocker_shadow_set = 0;
+  };
+  struct GeomAttrReq {
+    ustring name;
+    std::string real_name;
+    bool use_instancer = false;
+  };
+  struct GeomAttrInfo {
+    vector<GeomAttrReq> obj_attrs;
+    bool has_any = false;
+  };
+
+  struct PairHash {
+    size_t operator()(const std::pair<const void *, const void *> &p) const noexcept
+    {
+      return std::hash<const void *>{}(p.first) ^
+             (std::hash<const void *>{}(p.second) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+
+  unordered_map<blender::Object *, RealObInfo> real_ob_cache;
+  unordered_map<blender::Object *, ParentInfo> parent_cache;
+  unordered_map<std::pair<const void *, const void *>, LightLinkInfo, PairHash> light_link_cache;
+  unordered_map<Geometry *, GeomAttrInfo> geom_attr_cache;
+};
+
 /* Utilities */
 
 bool BlenderSync::BKE_object_is_modified(blender::Object &b_ob)
@@ -109,17 +155,23 @@ void BlenderSync::sync_object_motion_init(blender::Object &b_parent,
 {
   /* Initialize motion blur for object, detecting if it's enabled and creating motion
    * steps array if so. */
-  array<Transform> motion = object->get_motion();
-
   Geometry *geom = object->get_geometry();
   if (!geom) {
     return;
   }
 
+  const Scene::MotionType need_motion = scene->need_motion();
+  if (need_motion == Scene::MOTION_NONE && object->get_motion().empty() &&
+      !geom->get_use_motion_blur())
+  {
+    return;
+  }
+
+  array<Transform> motion = object->get_motion();
+
   int motion_steps = 0;
   bool use_motion_blur = false;
 
-  const Scene::MotionType need_motion = scene->need_motion();
   if (need_motion == Scene::MOTION_BLUR) {
     motion_steps = object_motion_steps(b_parent, b_ob, Object::MAX_MOTION_STEPS);
     if (motion_steps && object_use_deform_motion(b_parent, b_ob)) {
@@ -156,14 +208,52 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
                                  bool use_particle_hair,
                                  bool show_lights,
                                  BlenderObjectCulling &culling,
-                                 TaskPool *geom_task_pool)
+                                 TaskPool *geom_task_pool,
+                                 ObjectSyncCache &sync_cache)
 {
   const bool is_instance = b_deg_iter_data.dupli_object_current;
   blender::Object *b_parent = is_instance ? b_deg_iter_data.dupli_parent : &b_ob;
   blender::Object *b_real_object = is_instance ? b_deg_iter_data.dupli_object_current->ob : &b_ob;
-  const bool use_adaptive_subdiv = object_subdivision_type(
-                                       *b_real_object, preview, use_adaptive_subdivision) !=
-                                   Mesh::SUBDIVISION_NONE;
+
+  const bool same_props_as_real = (!is_instance ||
+                                   b_ob.id.properties == b_real_object->id.properties);
+  ObjectSyncCache::RealObInfo *cached_real = nullptr;
+  if (same_props_as_real) {
+    auto [it, inserted] = sync_cache.real_ob_cache.try_emplace(b_real_object);
+    cached_real = &it->second;
+    if (inserted) {
+      cached_real->use_adaptive_subdiv =
+          object_subdivision_type(*b_real_object, preview, use_adaptive_subdivision) !=
+          Mesh::SUBDIVISION_NONE;
+      blender::PointerRNA b_ob_rna_ptr = RNA_id_pointer_create(&b_real_object->id);
+      blender::PointerRNA cobject = RNA_pointer_get(&b_ob_rna_ptr, "cycles");
+      cached_real->ao_distance = get_float(cobject, "ao_distance");
+      cached_real->is_caustics_caster = get_boolean(cobject, "is_caustics_caster");
+      cached_real->is_caustics_receiver = get_boolean(cobject, "is_caustics_receiver");
+      cached_real->ob_name = BKE_id_name(b_real_object->id);
+
+      blender::Object *root_parent = b_real_object->parent;
+      if (root_parent) {
+        while (root_parent->parent) {
+          root_parent = root_parent->parent;
+        }
+        cached_real->asset_name = BKE_id_name(root_parent->id);
+      }
+      else {
+        cached_real->asset_name = cached_real->ob_name;
+      }
+
+      if (b_real_object->lightgroup) {
+        cached_real->lightgroup = ustring(b_real_object->lightgroup->name);
+      }
+    }
+  }
+
+  const bool use_adaptive_subdiv = cached_real ?
+                                       cached_real->use_adaptive_subdiv :
+                                       (object_subdivision_type(
+                                            *b_real_object, preview, use_adaptive_subdivision) !=
+                                        Mesh::SUBDIVISION_NONE);
   BObjectInfo b_ob_info{
       &b_ob, b_real_object, object_get_data(b_ob, use_adaptive_subdiv), use_adaptive_subdiv};
   const bool motion = motion_time != 0.0f;
@@ -194,10 +284,16 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
   }
 
   /* Visibility flags for both parent and child. */
-  blender::PointerRNA b_ob_rna_ptr = RNA_id_pointer_create(&b_ob.id);
-  blender::PointerRNA cobject = RNA_pointer_get(&b_ob_rna_ptr, "cycles");
+  auto [parent_it, parent_inserted] = sync_cache.parent_cache.try_emplace(b_parent);
+  ObjectSyncCache::ParentInfo &parent_info = parent_it->second;
+  if (parent_inserted) {
+    parent_info.base = BKE_view_layer_base_find(&b_view_layer, b_parent);
+    if (b_parent->lightgroup) {
+      parent_info.lightgroup = ustring(b_parent->lightgroup->name);
+    }
+  }
   /* Note base_parent is null for objects from the background scene. */
-  const blender::Base *base_parent = BKE_view_layer_base_find(&b_view_layer, b_parent);
+  const blender::Base *base_parent = parent_info.base;
   const bool use_holdout = (base_parent && (base_parent->flag & blender::BASE_HOLDOUT) != 0) ||
                            ((b_parent->visibility_flag & blender::OB_HOLDOUT) != 0);
   PathRayVisibility visibility = object_ray_visibility(b_ob);
@@ -265,7 +361,7 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
 
   /* special case not tracked by object update flags */
 
-  if (sync_object_attributes(b_ob, b_deg_iter_data, object)) {
+  if (sync_object_attributes(b_ob, b_deg_iter_data, object, sync_cache)) {
     object_updated = true;
   }
 
@@ -281,33 +377,52 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
 
   object->set_shadow_terminator_geometry_offset(b_ob.shadow_terminator_geometry_offset);
 
-  float ao_distance = get_float(cobject, "ao_distance");
+  float ao_distance = 0.0f;
+  bool is_caustics_caster = false;
+  bool is_caustics_receiver = false;
+  if (cached_real) {
+    ao_distance = cached_real->ao_distance;
+    is_caustics_caster = cached_real->is_caustics_caster;
+    is_caustics_receiver = cached_real->is_caustics_receiver;
+  }
+  else {
+    blender::PointerRNA b_ob_rna_ptr = RNA_id_pointer_create(&b_ob.id);
+    blender::PointerRNA cobject = RNA_pointer_get(&b_ob_rna_ptr, "cycles");
+    ao_distance = get_float(cobject, "ao_distance");
+    is_caustics_caster = get_boolean(cobject, "is_caustics_caster");
+    is_caustics_receiver = get_boolean(cobject, "is_caustics_receiver");
+  }
   if (ao_distance == 0.0f && b_parent != &b_ob) {
-    blender::PointerRNA b_parent_rna_ptr = RNA_id_pointer_create(&b_parent->id);
-    blender::PointerRNA cparent = RNA_pointer_get(&b_parent_rna_ptr, "cycles");
-    ao_distance = get_float(cparent, "ao_distance");
+    if (!parent_info.ao_loaded) {
+      blender::PointerRNA b_parent_rna_ptr = RNA_id_pointer_create(&b_parent->id);
+      blender::PointerRNA cparent = RNA_pointer_get(&b_parent_rna_ptr, "cycles");
+      parent_info.ao_distance = get_float(cparent, "ao_distance");
+      parent_info.ao_loaded = true;
+    }
+    ao_distance = parent_info.ao_distance;
   }
   object->set_ao_distance(ao_distance);
-
-  const bool is_caustics_caster = get_boolean(cobject, "is_caustics_caster");
   object->set_is_caustics_caster(is_caustics_caster);
-
-  const bool is_caustics_receiver = get_boolean(cobject, "is_caustics_receiver");
   object->set_is_caustics_receiver(is_caustics_receiver);
 
   object->set_is_bake_target(b_ob_info.real_object == b_bake_target);
 
   /* sync the asset name for Cryptomatte */
-  blender::Object *parent = b_ob.parent;
   ustring parent_name;
-  if (parent) {
-    while (parent->parent) {
-      parent = parent->parent;
-    }
-    parent_name = BKE_id_name(parent->id);
+  if (cached_real && b_ob.parent == b_real_object->parent) {
+    parent_name = cached_real->asset_name;
   }
   else {
-    parent_name = BKE_id_name(b_ob.id);
+    blender::Object *parent = b_ob.parent;
+    if (parent) {
+      while (parent->parent) {
+        parent = parent->parent;
+      }
+      parent_name = BKE_id_name(parent->id);
+    }
+    else {
+      parent_name = BKE_id_name(b_ob.id);
+    }
   }
   object->set_asset_name(parent_name);
 
@@ -317,7 +432,7 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
   const bool do_sync = object->is_modified() || object_updated ||
                        (object->get_geometry() && object->get_geometry()->is_modified());
   if (do_sync) {
-    object->name = BKE_id_name(b_ob.id);
+    object->name = cached_real ? cached_real->ob_name : ustring(BKE_id_name(b_ob.id));
     object->set_pass_id(b_ob.index);
     const float *object_color = b_ob.color;
     object->set_color(make_float3(object_color[0], object_color[1], object_color[2]));
@@ -340,16 +455,40 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
     }
 
     /* Light group and linking. */
-    string lightgroup = b_ob.lightgroup ? b_ob.lightgroup->name : "";
-    if (lightgroup.empty()) {
-      lightgroup = b_parent->lightgroup ? b_parent->lightgroup->name : "";
+    ustring lightgroup;
+    if (cached_real && b_ob.lightgroup == b_real_object->lightgroup) {
+      lightgroup = cached_real->lightgroup;
     }
-    object->set_lightgroup(ustring(lightgroup));
+    else if (b_ob.lightgroup) {
+      lightgroup = ustring(b_ob.lightgroup->name);
+    }
+    if (lightgroup.empty()) {
+      lightgroup = parent_info.lightgroup;
+    }
+    object->set_lightgroup(lightgroup);
 
-    object->set_light_set_membership(BlenderLightLink::get_light_set_membership(b_parent, b_ob));
-    object->set_receiver_light_set(BlenderLightLink::get_receiver_light_set(b_parent, b_ob));
-    object->set_shadow_set_membership(BlenderLightLink::get_shadow_set_membership(b_parent, b_ob));
-    object->set_blocker_shadow_set(BlenderLightLink::get_blocker_shadow_set(b_parent, b_ob));
+    if (b_ob.light_linking == b_real_object->light_linking) {
+      auto [ll_it, ll_inserted] = sync_cache.light_link_cache.try_emplace(
+          std::make_pair(b_parent, b_real_object));
+      ObjectSyncCache::LightLinkInfo &ll = ll_it->second;
+      if (ll_inserted) {
+        ll.light_set_membership = BlenderLightLink::get_light_set_membership(b_parent, b_ob);
+        ll.receiver_light_set = BlenderLightLink::get_receiver_light_set(b_parent, b_ob);
+        ll.shadow_set_membership = BlenderLightLink::get_shadow_set_membership(b_parent, b_ob);
+        ll.blocker_shadow_set = BlenderLightLink::get_blocker_shadow_set(b_parent, b_ob);
+      }
+      object->set_light_set_membership(ll.light_set_membership);
+      object->set_receiver_light_set(ll.receiver_light_set);
+      object->set_shadow_set_membership(ll.shadow_set_membership);
+      object->set_blocker_shadow_set(ll.blocker_shadow_set);
+    }
+    else {
+      object->set_light_set_membership(BlenderLightLink::get_light_set_membership(b_parent, b_ob));
+      object->set_receiver_light_set(BlenderLightLink::get_receiver_light_set(b_parent, b_ob));
+      object->set_shadow_set_membership(
+          BlenderLightLink::get_shadow_set_membership(b_parent, b_ob));
+      object->set_blocker_shadow_set(BlenderLightLink::get_blocker_shadow_set(b_parent, b_ob));
+    }
   }
 
   sync_object_motion_init(*b_parent, b_ob, object);
@@ -388,58 +527,77 @@ static float4 lookup_instance_property(blender::Object &ob,
 
 bool BlenderSync::sync_object_attributes(blender::Object &b_ob,
                                          blender::DEGObjectIterData &b_deg_iter_data,
-                                         Object *object)
+                                         Object *object,
+                                         ObjectSyncCache &sync_cache)
 {
-  /* Find which attributes are needed. */
-  AttributeRequestSet requests = object->get_geometry()->needed_attributes();
+  /* Cache per-geometry object/instancer attribute requests to avoid rebuilding
+   * AttributeRequestSet and splitting names for every instance. */
+  Geometry *geom = object->get_geometry();
+  auto [it, inserted] = sync_cache.geom_attr_cache.try_emplace(geom);
+  ObjectSyncCache::GeomAttrInfo &info = it->second;
+  if (inserted) {
+    AttributeRequestSet requests = geom->needed_attributes();
+    info.has_any = !requests.requests.empty();
+    for (const AttributeRequest &req : requests.requests) {
+      std::string real_name;
+      const int type = blender_attribute_name_split_type(req.name, &real_name);
+      if (type == blender::SHD_ATTRIBUTE_OBJECT || type == blender::SHD_ATTRIBUTE_INSTANCER) {
+        ObjectSyncCache::GeomAttrReq cached_req;
+        cached_req.name = req.name;
+        cached_req.real_name = std::move(real_name);
+        cached_req.use_instancer = (type == blender::SHD_ATTRIBUTE_INSTANCER);
+        info.obj_attrs.push_back(std::move(cached_req));
+      }
+    }
+  }
+
+  vector<ParamValue> &attributes = object->attributes;
+  if (info.obj_attrs.empty() && attributes.empty()) {
+    return false;
+  }
 
   /* Delete attributes that became unnecessary. */
-  vector<ParamValue> &attributes = object->attributes;
   bool changed = false;
 
-  for (int i = attributes.size() - 1; i >= 0; i--) {
-    if (!requests.find(attributes[i].name())) {
-      attributes.erase(attributes.begin() + i);
-      changed = true;
+  if (!attributes.empty()) {
+    AttributeRequestSet requests = geom->needed_attributes();
+    for (int i = attributes.size() - 1; i >= 0; i--) {
+      if (!requests.find(attributes[i].name())) {
+        attributes.erase(attributes.begin() + i);
+        changed = true;
+      }
     }
   }
 
   /* Update attribute values. */
-  for (const AttributeRequest &req : requests.requests) {
+  for (const ObjectSyncCache::GeomAttrReq &req : info.obj_attrs) {
     const ustring name = req.name;
+    float4 value = lookup_instance_property(b_ob, b_deg_iter_data, req.real_name, req.use_instancer);
 
-    std::string real_name;
-    const int type = blender_attribute_name_split_type(name, &real_name);
+    /* Try finding the existing attribute value. */
+    ParamValue *param = nullptr;
 
-    if (type == blender::SHD_ATTRIBUTE_OBJECT || type == blender::SHD_ATTRIBUTE_INSTANCER) {
-      const bool use_instancer = (type == blender::SHD_ATTRIBUTE_INSTANCER);
-      float4 value = lookup_instance_property(b_ob, b_deg_iter_data, real_name, use_instancer);
-
-      /* Try finding the existing attribute value. */
-      ParamValue *param = nullptr;
-
-      for (size_t i = 0; i < attributes.size(); i++) {
-        if (attributes[i].name() == name) {
-          param = &attributes[i];
-          break;
-        }
+    for (size_t i = 0; i < attributes.size(); i++) {
+      if (attributes[i].name() == name) {
+        param = &attributes[i];
+        break;
       }
+    }
 
-      /* Replace or add the value. */
-      const ParamValue new_param(name, TypeFloat4, 1, &value);
-      assert(new_param.datasize() == sizeof(value));
+    /* Replace or add the value. */
+    const ParamValue new_param(name, TypeFloat4, 1, &value);
+    assert(new_param.datasize() == sizeof(value));
 
-      if (!param) {
+    if (!param) {
+      changed = true;
+      attributes.push_back(new_param);
+    }
+    else {
+      /* Cannot use param->get<float4>, ParamValue storage is not guaranteed to be aligned. */
+      const float *param_data = static_cast<const float *>(param->data());
+      if (make_float4(param_data[0], param_data[1], param_data[2], param_data[3]) != value) {
         changed = true;
-        attributes.push_back(new_param);
-      }
-      else {
-        /* Cannot use param->get<float4>, ParamValue storage is not guaranteed to be aligned. */
-        const float *param_data = static_cast<const float *>(param->data());
-        if (make_float4(param_data[0], param_data[1], param_data[2], param_data[3]) != value) {
-          changed = true;
-          *param = new_param;
-        }
+        *param = new_param;
       }
     }
   }
@@ -498,6 +656,8 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
   deg_iter_data.graph = deg_iter_settings.depsgraph;
   deg_iter_data.flag = deg_iter_settings.flags;
 
+  ObjectSyncCache sync_cache;
+
   ITER_BEGIN (blender::DEG_iterator_objects_begin,
               blender::DEG_iterator_objects_next,
               blender::DEG_iterator_objects_end,
@@ -531,7 +691,8 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
                   false,
                   show_lights,
                   culling,
-                  sync_hair ? nullptr : &geom_task_pool);
+                  sync_hair ? nullptr : &geom_task_pool,
+                  sync_cache);
     }
 
     /* Particle hair as separate object. */
@@ -543,7 +704,8 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
                   true,
                   show_lights,
                   culling,
-                  &geom_task_pool);
+                  &geom_task_pool,
+                  sync_cache);
     }
 
     cancel = progress.get_cancel();

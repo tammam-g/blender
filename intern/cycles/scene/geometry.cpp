@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include <atomic>
+
 #include "bvh/bvh.h"
 
 #include "device/device.h"
@@ -848,14 +850,19 @@ void GeometryManager::device_update(Device *device,
       }
     });
 
-    for (Geometry *geom : scene->geometry) {
+    std::atomic<bool> true_displacement_atomic(false);
+    std::atomic<size_t> num_tessellation_atomic(0);
+    parallel_for_each(scene->geometry.begin(), scene->geometry.end(), [&](Geometry *geom) {
+      if (progress.get_cancel()) {
+        return;
+      }
       if (geom->is_modified()) {
         if (geom->is_mesh() || geom->is_volume()) {
           Mesh *mesh = static_cast<Mesh *>(geom);
 
           /* Test if we need tessellation and setup normals if required. */
           if (mesh->need_tessellation()) {
-            num_tessellation++;
+            num_tessellation_atomic.fetch_add(1, std::memory_order_relaxed);
             /* OPENSUBDIV Catmull-Clark does not make use of input normals and will overwrite them.
              */
 #ifdef WITH_OPENSUBDIV
@@ -871,7 +878,7 @@ void GeometryManager::device_update(Device *device,
 
           /* Test if we need displacement. */
           if (mesh->has_true_displacement()) {
-            true_displacement_used = true;
+            true_displacement_atomic.store(true, std::memory_order_relaxed);
           }
         }
         else if (geom->is_pointcloud()) {
@@ -880,10 +887,11 @@ void GeometryManager::device_update(Device *device,
           pointcloud->update_gsplat_radii();
         }
       }
-
-      if (progress.get_cancel()) {
-        return;
-      }
+    });
+    true_displacement_used = true_displacement_atomic.load(std::memory_order_relaxed);
+    num_tessellation = num_tessellation_atomic.load(std::memory_order_relaxed);
+    if (progress.get_cancel()) {
+      return;
     }
 
     for (Geometry *geom : scene->geometry) {
@@ -1127,9 +1135,26 @@ void GeometryManager::device_update(Device *device,
       }
     });
 
+    vector<bool> bvh_handled(scene->geometry.size(), false);
+    for (Geometry *geom : scene->geometry) {
+      if (geom->is_modified() || geom->need_update_bvh_for_offset) {
+        need_update_scene_bvh = true;
+        break;
+      }
+    }
+
+    if (need_update_scene_bvh) {
+      device->build_geometries_bvh_batch(
+          scene->geometry, scene->params, *dscene, progress, bvh_handled);
+    }
+
     size_t i = 0;
     size_t num_bvh = 0;
-    for (Geometry *geom : scene->geometry) {
+    for (size_t geom_idx = 0; geom_idx < scene->geometry.size(); ++geom_idx) {
+      if (bvh_handled[geom_idx]) {
+        continue;
+      }
+      Geometry *geom = scene->geometry[geom_idx];
       if (geom->is_modified() || geom->need_update_bvh_for_offset) {
         need_update_scene_bvh = true;
 
@@ -1168,9 +1193,12 @@ void GeometryManager::device_update(Device *device,
         scene->update_stats->geometry.times.add_entry({"device_update (compute bounds)", time});
       }
     });
-    for (Object *object : scene->objects) {
-      object->compute_bounds(motion_blur);
-    }
+    parallel_for(blocked_range<size_t>(0, scene->objects.size(), 256),
+                 [&](const blocked_range<size_t> &r) {
+                   for (size_t idx = r.begin(); idx != r.end(); ++idx) {
+                     scene->objects[idx]->compute_bounds(motion_blur);
+                   }
+                 });
   }
 
   if (progress.get_cancel()) {

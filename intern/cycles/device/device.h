@@ -25,10 +25,13 @@ CCL_NAMESPACE_BEGIN
 
 class BVH;
 class DeviceQueue;
+class DeviceScene;
+class Geometry;
 class GraphicsInteropDevice;
 class Progress;
 class CPUKernels;
 class Scene;
+class SceneParams;
 
 struct OSLGlobals;
 struct ThreadKernelGlobalsCPU;
@@ -250,6 +253,15 @@ class Device {
 
   /* Acceleration structure building. */
   virtual void build_bvh(BVH *bvh, Progress &progress, bool refit);
+  /* Optional batched BLAS build for multiple geometries. Returns true for geometries handled. */
+  virtual bool build_geometries_bvh_batch(const vector<Geometry *> & /*geometries*/,
+                                          const SceneParams & /*scene_params*/,
+                                          const DeviceScene & /*dscene*/,
+                                          Progress & /*progress*/,
+                                          vector<bool> & /*handled*/)
+  {
+    return false;
+  }
   /* Used by Metal and OptiX. */
   virtual void release_bvh(BVH * /*bvh*/) {}
 
@@ -441,6 +453,15 @@ class GPUDevice : public Device {
   using MemMap = map<device_memory *, Mem>;
   MemMap device_mem_map;
   thread_mutex device_mem_map_mutex;
+
+  /* Cached device free/total memory estimate to avoid calling cuMemGetInfo on every allocation. */
+  thread_mutex cached_vram_mutex_;
+  size_t cached_vram_total_ = 0;
+  size_t cached_vram_free_ = 0;
+  bool cached_vram_valid_ = false;
+  void get_cached_device_memory_info(size_t &total, size_t &free, const size_t needed_bytes);
+  void cached_vram_on_alloc(const size_t size);
+  void cached_vram_on_free(const size_t size);
 
   virtual void init_host_memory(const size_t preferred_texture_headroom = 0,
                                 const size_t preferred_working_headroom = 0);

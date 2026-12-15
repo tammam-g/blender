@@ -24,6 +24,7 @@
 #  include "util/path.h"
 #  include "util/progress.h"
 #  include "util/task.h"
+#  include "util/tbb.h"
 #  include "util/time.h"
 
 #  define __KERNEL_OPTIX__
@@ -1479,6 +1480,335 @@ static bool geometry_has_transparent_shadow(const Geometry *geom)
     }
   }
   return false;
+}
+
+bool OptiXDevice::build_geometries_bvh_batch(const vector<Geometry *> &geometries,
+                                             const SceneParams &scene_params,
+                                             const DeviceScene &dscene,
+                                             Progress &progress,
+                                             vector<bool> &handled)
+{
+  if (scene_params.bvh_type != BVH_TYPE_STATIC) {
+    return false;
+  }
+
+  const BVHLayout bvh_layout = BVHParams::best_bvh_layout(
+      scene_params.bvh_layout, get_bvh_layout_mask(dscene.data.kernel_features));
+  if (bvh_layout != BVH_LAYOUT_OPTIX) {
+    return false;
+  }
+
+  struct BatchItem {
+    size_t geom_idx = 0;
+    Mesh *mesh = nullptr;
+    BVHOptiX *bvh_optix = nullptr;
+    size_t num_verts = 0;
+    size_t num_tris = 0;
+    size_t index_bytes = 0;
+    size_t vertex_bytes = 0;
+    size_t geom_index_offset = 0;
+    size_t geom_vertex_offset = 0;
+    size_t temp_offset = 0;
+    size_t temp_size = 0;
+    size_t uncompacted_offset = 0;
+    size_t uncompacted_size = 0;
+    unsigned int build_flags = OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL;
+    OptixTraversableHandle uncompacted_handle = 0;
+  };
+
+  vector<BatchItem> candidates;
+  candidates.reserve(geometries.size());
+
+  for (size_t i = 0; i < geometries.size(); ++i) {
+    if (handled[i]) {
+      continue;
+    }
+    Geometry *geom = geometries[i];
+    if (!(geom->is_modified() || geom->need_update_bvh_for_offset)) {
+      continue;
+    }
+    if (!geom->need_build_bvh(bvh_layout)) {
+      continue;
+    }
+    if (!(geom->is_mesh() || geom->is_volume())) {
+      continue;
+    }
+    Mesh *mesh = static_cast<Mesh *>(geom);
+    if (mesh->num_triangles() == 0) {
+      continue;
+    }
+    const Attribute *attr_P = mesh->attributes.find(ATTR_STD_POSITION);
+    if (!attr_P) {
+      continue;
+    }
+    if (pipeline_options.usesMotionBlur && mesh->get_use_motion_blur() && attr_P->has_motion()) {
+      continue;
+    }
+
+    BatchItem item;
+    item.geom_idx = i;
+    item.mesh = mesh;
+    item.num_verts = mesh->num_verts();
+    item.num_tris = mesh->num_triangles();
+    item.index_bytes = mesh->get_triangles().size() * sizeof(int);
+    item.vertex_bytes = item.num_verts * sizeof(packed_float3);
+    candidates.push_back(item);
+  }
+
+  if (candidates.size() < 2) {
+    return false;
+  }
+
+  /* Compute geometry bounds in parallel across all candidate meshes. */
+  parallel_for(static_cast<size_t>(0), candidates.size(), [&](const size_t k) {
+    candidates[k].mesh->compute_bounds();
+  });
+
+  if (progress.get_cancel()) {
+    return true;
+  }
+
+  /* Create BVHOptiX containers and query OptiX memory sizes. */
+  BVHParams bparams;
+  bparams.use_spatial_split = scene_params.use_bvh_spatial_split;
+  bparams.use_compact_structure = scene_params.use_bvh_compact_structure;
+  bparams.bvh_layout = bvh_layout;
+  bparams.use_unaligned_nodes = dscene.data.bvh.have_curves &&
+                                scene_params.use_bvh_unaligned_nodes;
+  bparams.num_motion_triangle_steps = scene_params.num_bvh_time_steps;
+  bparams.num_motion_curve_steps = scene_params.num_bvh_time_steps;
+  bparams.num_motion_point_steps = scene_params.num_bvh_time_steps;
+  bparams.bvh_type = scene_params.bvh_type;
+  bparams.curve_subdivisions = clamp(1 << scene_params.hair_subdivisions, 1, 16);
+
+  OptixAccelBuildOptions options = {};
+  options.operation = OPTIX_BUILD_OPERATION_BUILD;
+  options.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
+  options.motionOptions.numKeys = 1;
+  options.motionOptions.flags = OPTIX_MOTION_FLAG_START_VANISH | OPTIX_MOTION_FLAG_END_VANISH;
+  options.motionOptions.timeBegin = 0.0f;
+  options.motionOptions.timeEnd = 1.0f;
+
+  CUdeviceptr dummy_vert_ptr = OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT;
+  const bool has_shader_raytrace = (shader_raytrace_module != nullptr);
+
+  const CUDAContextScope scope(this);
+
+  CUstream batch_stream = nullptr;
+  if (cuStreamCreate(&batch_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) {
+    return false;
+  }
+
+  for (BatchItem &item : candidates) {
+    Object dummy_object;
+    dummy_object.set_is_shadow_catcher(true);
+    dummy_object.set_visibility(PATH_RAY_VISIBILITY_OBJECT_ALL);
+    dummy_object.set_geometry(item.mesh);
+
+    vector<Geometry *> g_vec = {item.mesh};
+    vector<Object *> o_vec = {&dummy_object};
+    item.mesh->bvh = BVH::create(bparams, g_vec, o_vec, this);
+    item.bvh_optix = static_cast<BVHOptiX *>(item.mesh->bvh.get());
+
+    const bool need_single_anyhit = geometry_has_transparent_shadow(item.mesh) ||
+                                    item.mesh->has_surface_bssrdf || has_shader_raytrace;
+    item.build_flags = need_single_anyhit ? OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL :
+                                            OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+
+    OptixBuildInput bi = {};
+    bi.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+    bi.triangleArray.vertexBuffers = &dummy_vert_ptr;
+    bi.triangleArray.numVertices = static_cast<unsigned int>(item.num_verts);
+    bi.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+    bi.triangleArray.vertexStrideInBytes = sizeof(packed_float3);
+    bi.triangleArray.indexBuffer = dummy_vert_ptr;
+    bi.triangleArray.numIndexTriplets = static_cast<unsigned int>(item.num_tris);
+    bi.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
+    bi.triangleArray.indexStrideInBytes = 3 * sizeof(int);
+    bi.triangleArray.flags = &item.build_flags;
+    bi.triangleArray.numSbtRecords = 1;
+    bi.triangleArray.primitiveIndexOffset = item.mesh->prim_offset;
+
+    OptixAccelBufferSizes sizes = {};
+    optix_assert(optixAccelComputeMemoryUsage(context, &options, &bi, 1, &sizes));
+    item.temp_size = align_up(sizes.tempSizeInBytes, OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT);
+    item.uncompacted_size = align_up(sizes.outputSizeInBytes, OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT);
+  }
+
+  /* Process meshes in VRAM-bounded waves so temporary build + uncompacted memory stays modest. */
+  constexpr size_t kMaxWaveBytes = 256 * 1024 * 1024;
+  size_t wave_begin = 0;
+
+  while (wave_begin < candidates.size() && !progress.get_cancel() && !have_error()) {
+    size_t wave_geom_bytes = 0;
+    size_t wave_temp_bytes = 0;
+    size_t wave_out_bytes = 0;
+    size_t wave_end = wave_begin;
+
+    while (wave_end < candidates.size()) {
+      BatchItem &item = candidates[wave_end];
+      const size_t idx_aligned = align_up(item.index_bytes, 16);
+      const size_t vtx_aligned = align_up(item.vertex_bytes, 16);
+      const size_t next_total = (wave_geom_bytes + idx_aligned + vtx_aligned) +
+                                (wave_temp_bytes + item.temp_size) +
+                                (wave_out_bytes + item.uncompacted_size);
+      if (wave_end > wave_begin && next_total > kMaxWaveBytes) {
+        break;
+      }
+      item.geom_index_offset = wave_geom_bytes;
+      item.geom_vertex_offset = wave_geom_bytes + idx_aligned;
+      wave_geom_bytes += idx_aligned + vtx_aligned;
+
+      item.temp_offset = wave_temp_bytes;
+      wave_temp_bytes += item.temp_size;
+
+      item.uncompacted_offset = wave_out_bytes;
+      wave_out_bytes += item.uncompacted_size;
+      wave_end++;
+    }
+
+    const size_t wave_count = wave_end - wave_begin;
+
+    /* Pack all triangle vertices & indices in parallel into a single staging buffer. */
+    void *h_geom_pinned = nullptr;
+    vector<char> h_geom_fallback;
+    char *h_geom_ptr = nullptr;
+    if (cuMemHostAlloc(&h_geom_pinned, wave_geom_bytes, 0) == CUDA_SUCCESS) {
+      h_geom_ptr = static_cast<char *>(h_geom_pinned);
+    }
+    else {
+      h_geom_fallback.resize(wave_geom_bytes);
+      h_geom_ptr = h_geom_fallback.data();
+    }
+
+    parallel_for(wave_begin, wave_end, [&](const size_t k) {
+      const BatchItem &item = candidates[k];
+      memcpy(h_geom_ptr + item.geom_index_offset,
+             item.mesh->get_triangles().data(),
+             item.index_bytes);
+      const Attribute *attr_P = item.mesh->attributes.find(ATTR_STD_POSITION);
+      const packed_float3 *verts = attr_P->data_at_time_step<packed_float3>(0, 1);
+      memcpy(h_geom_ptr + item.geom_vertex_offset, verts, item.vertex_bytes);
+    });
+
+    device_only_memory<char> d_geom_slab(this, "optix batch geom slab", true);
+    device_only_memory<char> d_temp_slab(this, "optix batch temp slab", true);
+    device_only_memory<char> d_uncompacted_slab(this, "optix batch uncompacted slab", true);
+    device_only_memory<uint64_t> d_compacted_sizes(this, "optix batch compacted sizes", true);
+
+    d_geom_slab.alloc_to_device(wave_geom_bytes);
+    d_temp_slab.alloc_to_device(wave_temp_bytes);
+    d_uncompacted_slab.alloc_to_device(wave_out_bytes);
+    d_compacted_sizes.alloc_to_device(wave_count);
+
+    if (!d_geom_slab.device_pointer || !d_temp_slab.device_pointer ||
+        !d_uncompacted_slab.device_pointer || !d_compacted_sizes.device_pointer)
+    {
+      if (h_geom_pinned) {
+        cuMemFreeHost(h_geom_pinned);
+      }
+      cuStreamDestroy(batch_stream);
+      return false;
+    }
+
+    cuda_assert(cuMemcpyHtoDAsync(static_cast<CUdeviceptr>(d_geom_slab.device_pointer),
+                                  h_geom_ptr,
+                                  wave_geom_bytes,
+                                  batch_stream));
+
+    /* Enqueue all optixAccelBuild calls back-to-back on the same stream with zero per-mesh sync. */
+    for (size_t k = wave_begin; k < wave_end; ++k) {
+      BatchItem &item = candidates[k];
+      CUdeviceptr vtx_ptr = static_cast<CUdeviceptr>(d_geom_slab.device_pointer +
+                                                     item.geom_vertex_offset);
+      OptixBuildInput bi = {};
+      bi.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+      bi.triangleArray.vertexBuffers = &vtx_ptr;
+      bi.triangleArray.numVertices = static_cast<unsigned int>(item.num_verts);
+      bi.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+      bi.triangleArray.vertexStrideInBytes = sizeof(packed_float3);
+      bi.triangleArray.indexBuffer = static_cast<CUdeviceptr>(d_geom_slab.device_pointer +
+                                                              item.geom_index_offset);
+      bi.triangleArray.numIndexTriplets = static_cast<unsigned int>(item.num_tris);
+      bi.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
+      bi.triangleArray.indexStrideInBytes = 3 * sizeof(int);
+      bi.triangleArray.flags = &item.build_flags;
+      bi.triangleArray.numSbtRecords = 1;
+      bi.triangleArray.primitiveIndexOffset = item.mesh->prim_offset;
+
+      OptixAccelEmitDesc compacted_prop = {};
+      compacted_prop.type = OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
+      compacted_prop.result = static_cast<CUdeviceptr>(
+          d_compacted_sizes.device_pointer + (k - wave_begin) * sizeof(uint64_t));
+
+      optix_assert(optixAccelBuild(
+          context,
+          batch_stream,
+          &options,
+          &bi,
+          1,
+          static_cast<CUdeviceptr>(d_temp_slab.device_pointer + item.temp_offset),
+          item.temp_size,
+          static_cast<CUdeviceptr>(d_uncompacted_slab.device_pointer + item.uncompacted_offset),
+          item.uncompacted_size,
+          &item.uncompacted_handle,
+          &compacted_prop,
+          1));
+    }
+
+    /* Single synchronize for all builds in the wave + single D2H readback of compacted sizes. */
+    vector<uint64_t> h_compacted_sizes(wave_count);
+    cuda_assert(cuMemcpyDtoHAsync(h_compacted_sizes.data(),
+                                  static_cast<CUdeviceptr>(d_compacted_sizes.device_pointer),
+                                  wave_count * sizeof(uint64_t),
+                                  batch_stream));
+    cuda_assert(cuStreamSynchronize(batch_stream));
+
+    if (h_geom_pinned) {
+      cuMemFreeHost(h_geom_pinned);
+      h_geom_pinned = nullptr;
+    }
+    d_geom_slab.free();
+    d_temp_slab.free();
+    d_compacted_sizes.free();
+
+    /* Enqueue all compactions back-to-back into each mesh's owned final AS buffer. */
+    for (size_t k = wave_begin; k < wave_end; ++k) {
+      BatchItem &item = candidates[k];
+      const uint64_t compacted_size = h_compacted_sizes[k - wave_begin];
+      device_only_memory<char> &out_data = *item.bvh_optix->as_data;
+      out_data.alloc_to_device(compacted_size);
+      if (!out_data.device_pointer) {
+        progress.set_error("Failed to allocate compacted OptiX acceleration structure");
+        break;
+      }
+
+      OptixTraversableHandle compacted_handle = 0;
+      optix_assert(optixAccelCompact(context,
+                                     batch_stream,
+                                     item.uncompacted_handle,
+                                     static_cast<CUdeviceptr>(out_data.device_pointer),
+                                     compacted_size,
+                                     &compacted_handle));
+      item.bvh_optix->traversable_handle = static_cast<uint64_t>(compacted_handle);
+    }
+
+    /* Single synchronize for all compactions in the wave. */
+    cuda_assert(cuStreamSynchronize(batch_stream));
+    d_uncompacted_slab.free();
+
+    for (size_t k = wave_begin; k < wave_end; ++k) {
+      BatchItem &item = candidates[k];
+      item.mesh->need_update_rebuild = false;
+      item.mesh->need_update_bvh_for_offset = false;
+      handled[item.geom_idx] = true;
+    }
+
+    wave_begin = wave_end;
+  }
+
+  cuStreamDestroy(batch_stream);
+  return true;
 }
 
 void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)

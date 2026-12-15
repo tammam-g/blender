@@ -158,6 +158,7 @@ class BlenderSync {
                                      blender::Depsgraph &b_depsgraph);
 
   /* Object */
+  struct ObjectSyncCache;
   Object *sync_object(blender::ViewLayer &b_view_layer,
                       blender::Object &b_ob,
                       blender::DEGObjectIterData &b_deg_iter_data,
@@ -165,7 +166,8 @@ class BlenderSync {
                       bool use_particle_hair,
                       bool show_lights,
                       BlenderObjectCulling &culling,
-                      TaskPool *geom_task_pool);
+                      TaskPool *geom_task_pool,
+                      ObjectSyncCache &sync_cache);
   void sync_object_motion_init(blender::Object &b_parent, blender::Object &b_ob, Object *object);
 
   void sync_procedural(blender::Object &b_ob,
@@ -174,7 +176,8 @@ class BlenderSync {
 
   bool sync_object_attributes(blender::Object &b_ob,
                               blender::DEGObjectIterData &b_deg_iter_data,
-                              Object *object);
+                              Object *object,
+                              ObjectSyncCache &sync_cache);
 
   /* Volume */
   void sync_volume(BObjectInfo &b_ob_info, Volume *volume);

@@ -797,19 +797,23 @@ void ObjectManager::device_update_prim_offsets(Device * /*device*/,
   /* On MetalRT, primitive / curve segment offsets can't be baked at BVH build time. Intersection
    * handlers need to apply the offset manually. */
   uint *object_prim_offset = dscene->object_prim_offset.alloc(scene->objects.size());
-  for (Object *ob : scene->objects) {
-    uint32_t prim_offset = 0;
-    if (Geometry *const geom = ob->geometry) {
-      if (geom->is_hair()) {
-        prim_offset = ((Hair *)geom)->curve_segment_offset;
-      }
-      else {
-        prim_offset = geom->prim_offset;
-      }
-    }
-    const uint obj_index = ob->get_device_index();
-    object_prim_offset[obj_index] = prim_offset;
-  }
+  parallel_for(blocked_range<size_t>(0, scene->objects.size(), 256),
+               [&](const blocked_range<size_t> &r) {
+                 for (size_t i = r.begin(); i != r.end(); ++i) {
+                   Object *ob = scene->objects[i];
+                   uint32_t prim_offset = 0;
+                   if (Geometry *const geom = ob->geometry) {
+                     if (geom->is_hair()) {
+                       prim_offset = ((Hair *)geom)->curve_segment_offset;
+                     }
+                     else {
+                       prim_offset = geom->prim_offset;
+                     }
+                   }
+                   const uint obj_index = ob->get_device_index();
+                   object_prim_offset[obj_index] = prim_offset;
+                 }
+               });
 
   dscene->object_prim_offset.copy_to_device();
   dscene->object_prim_offset.clear_modified();

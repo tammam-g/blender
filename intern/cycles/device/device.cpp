@@ -695,8 +695,45 @@ void GPUDevice::init_host_memory(const size_t preferred_texture_headroom,
            << " bytes. (" << string_human_readable_size(map_host_limit) << ")";
 }
 
+void GPUDevice::get_cached_device_memory_info(size_t &total,
+                                              size_t &free,
+                                              const size_t needed_bytes)
+{
+  const thread_scoped_lock lock(cached_vram_mutex_);
+  if (!cached_vram_valid_ || needed_bytes >= cached_vram_free_) {
+    get_device_memory_info(cached_vram_total_, cached_vram_free_);
+    cached_vram_valid_ = (cached_vram_total_ > 0);
+  }
+  total = cached_vram_total_;
+  free = cached_vram_free_;
+}
+
+void GPUDevice::cached_vram_on_alloc(const size_t size)
+{
+  const thread_scoped_lock lock(cached_vram_mutex_);
+  if (cached_vram_valid_) {
+    cached_vram_free_ = (size < cached_vram_free_) ? (cached_vram_free_ - size) : 0;
+  }
+}
+
+void GPUDevice::cached_vram_on_free(const size_t size)
+{
+  const thread_scoped_lock lock(cached_vram_mutex_);
+  if (cached_vram_valid_) {
+    cached_vram_free_ = min(cached_vram_total_, cached_vram_free_ + size);
+  }
+}
+
 void GPUDevice::move_textures_to_host(size_t size, const size_t headroom, const bool for_texture)
 {
+  /* Fast path: skip mutex and cuMemGetInfo when cached free VRAM has ample headroom. */
+  {
+    const thread_scoped_lock vram_lock(cached_vram_mutex_);
+    if (cached_vram_valid_ && (size + headroom) < cached_vram_free_) {
+      return;
+    }
+  }
+
   static thread_mutex move_mutex;
   const thread_scoped_lock lock(move_mutex);
 
@@ -705,6 +742,12 @@ void GPUDevice::move_textures_to_host(size_t size, const size_t headroom, const 
   size_t total = 0;
   size_t free = 0;
   get_device_memory_info(total, free);
+  {
+    const thread_scoped_lock vram_lock(cached_vram_mutex_);
+    cached_vram_total_ = total;
+    cached_vram_free_ = free;
+    cached_vram_valid_ = (total > 0);
+  }
   if (size + headroom < free) {
     return;
   }
@@ -812,13 +855,20 @@ GPUDevice::Mem *GPUDevice::generic_alloc(device_memory &mem, const size_t pitch_
 
     size_t total = 0;
     size_t free = 0;
-    get_device_memory_info(total, free);
+    if (!no_host_fallback) {
+      get_cached_device_memory_info(total, free, size + headroom);
+    }
 
     /* Allocate in device memory. */
-    if ((size + headroom) < free || no_host_fallback) {
+    if (no_host_fallback || (size + headroom) < free) {
       mem_alloc_result = alloc_device(device_pointer, size);
       if (mem_alloc_result) {
+        cached_vram_on_alloc(size);
         status = " in device memory";
+      }
+      else {
+        const thread_scoped_lock vram_lock(cached_vram_mutex_);
+        cached_vram_valid_ = false;
       }
     }
   }
@@ -928,6 +978,7 @@ void GPUDevice::generic_free(device_memory &mem)
   else {
     /* Free device memory. */
     free_device((void *)mem.device_pointer);
+    cached_vram_on_free(mem.device_size);
   }
 
   stats.mem_free(mem.device_size);

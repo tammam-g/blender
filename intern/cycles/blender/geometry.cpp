@@ -124,9 +124,6 @@ Geometry *BlenderSync::sync_geometry(BObjectInfo &b_ob_info,
                                     b_ob_info.object_data;
   const GeometryKey key(b_key_id, geom_type);
 
-  /* Find shader indices. */
-  array<Node *> used_shaders = find_used_shaders(*b_ob_info.iter_object);
-
   /* Ensure we only sync instanced geometry once. */
   Geometry *geom = geometry_map.find(key);
   if (geom) {
@@ -134,6 +131,9 @@ Geometry *BlenderSync::sync_geometry(BObjectInfo &b_ob_info,
       return geom;
     }
   }
+
+  /* Find shader indices. */
+  array<Node *> used_shaders = find_used_shaders(*b_ob_info.iter_object);
 
   /* Test if we need to sync. */
   bool sync = true;

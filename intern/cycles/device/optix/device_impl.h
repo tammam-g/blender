@@ -148,6 +148,11 @@ class OptiXDevice : public CUDADevice {
                        uint16_t num_motion_steps);
 
   void build_bvh(BVH *bvh, Progress &progress, bool refit) override;
+  bool build_geometries_bvh_batch(const vector<Geometry *> &geometries,
+                                  const SceneParams &scene_params,
+                                  const DeviceScene &dscene,
+                                  Progress &progress,
+                                  vector<bool> &handled) override;
 
   void release_bvh(BVH *bvh) override;
   void free_bvh_memory_delayed();

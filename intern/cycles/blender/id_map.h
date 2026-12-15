@@ -31,9 +31,8 @@ template<typename K, typename T, typename Flags = uint> class id_map {
   {
     set<T *> nodes;
 
-    typename map<K, T *>::iterator jt;
-    for (jt = b_map.begin(); jt != b_map.end(); jt++) {
-      nodes.insert(jt->second);
+    for (const auto &entry : b_map) {
+      nodes.insert(entry.second);
     }
 
     scene->delete_nodes(nodes);
@@ -41,12 +40,8 @@ template<typename K, typename T, typename Flags = uint> class id_map {
 
   T *find(const K &key)
   {
-    if (b_map.find(key) != b_map.end()) {
-      T *data = b_map[key];
-      return data;
-    }
-
-    return nullptr;
+    auto it = b_map.find(key);
+    return (it != b_map.end()) ? it->second : nullptr;
   }
 
   void set_recalc(void *id_ptr)
@@ -73,7 +68,7 @@ template<typename K, typename T, typename Flags = uint> class id_map {
   void add(const K &key, T *data)
   {
     assert(find(key) == nullptr);
-    b_map[key] = data;
+    b_map.emplace(key, data);
     used(data);
   }
 
@@ -84,9 +79,12 @@ template<typename K, typename T, typename Flags = uint> class id_map {
   }
   bool update(T *data, const blender::ID *id, const blender::ID *parent)
   {
-    bool recalc = (b_recalc.contains(id));
-    if (parent && parent != id) {
-      recalc = recalc || (b_recalc.contains(parent));
+    bool recalc = false;
+    if (!b_recalc.empty()) {
+      recalc = b_recalc.contains(id);
+      if (parent && parent != id && !recalc) {
+        recalc = b_recalc.contains(parent);
+      }
     }
     used(data);
     return recalc;
@@ -103,21 +101,22 @@ template<typename K, typename T, typename Flags = uint> class id_map {
   }
   bool add_or_update(T **r_data, const blender::ID *id, const blender::ID *parent, const K &key)
   {
-    T *data = find(key);
+    auto [it, inserted] = b_map.try_emplace(key, nullptr);
     bool recalc;
 
-    if (!data) {
+    if (inserted) {
       /* Add data if it didn't exist yet. */
-      data = scene->create_node<T>();
-      add(key, data);
+      T *data = scene->create_node<T>();
+      it->second = data;
+      used(data);
       recalc = true;
     }
     else {
       /* check if updated needed. */
-      recalc = update(data, id, parent);
+      recalc = update(it->second, id, parent);
     }
 
-    *r_data = data;
+    *r_data = it->second;
     return recalc;
   }
 
@@ -142,40 +141,36 @@ template<typename K, typename T, typename Flags = uint> class id_map {
 
   void post_sync(bool do_delete = true)
   {
-    map<K, T *> new_map;
-    set<T *> nodes_to_delete;
-    using TMapPair = pair<const K, T *>;
-    typename map<K, T *>::iterator jt;
-
-    for (jt = b_map.begin(); jt != b_map.end(); jt++) {
-      TMapPair &pair = *jt;
-
-      if (do_delete && used_set.find(pair.second) == used_set.end()) {
-        flags.erase(pair.second);
-        nodes_to_delete.insert(pair.second);
+    if (do_delete && used_set.size() < b_map.size()) {
+      set<T *> nodes_to_delete;
+      for (auto jt = b_map.begin(); jt != b_map.end();) {
+        if (!used_set.contains(jt->second)) {
+          flags.erase(jt->second);
+          nodes_to_delete.insert(jt->second);
+          jt = b_map.erase(jt);
+        }
+        else {
+          ++jt;
+        }
       }
-      else {
-        new_map[pair.first] = pair.second;
-      }
-    }
 
-    if (!nodes_to_delete.empty()) {
-      scene->delete_nodes(nodes_to_delete);
+      if (!nodes_to_delete.empty()) {
+        scene->delete_nodes(nodes_to_delete);
+      }
     }
 
     used_set.clear();
     b_recalc.clear();
-    b_map = new_map;
   }
 
-  const map<K, T *> &key_to_scene_data()
+  const unordered_map<K, T *> &key_to_scene_data()
   {
     return b_map;
   }
 
   bool test_flag(T *data, Flags val)
   {
-    typename map<T *, uint>::iterator it = flags.find(data);
+    auto it = flags.find(data);
     return it != flags.end() && (it->second & (1 << val)) != 0;
   }
 
@@ -186,7 +181,7 @@ template<typename K, typename T, typename Flags = uint> class id_map {
 
   void clear_flag(T *data, Flags val)
   {
-    typename map<T *, uint>::iterator it = flags.find(data);
+    auto it = flags.find(data);
     if (it != flags.end()) {
       it->second &= ~(1 << val);
 
@@ -197,10 +192,10 @@ template<typename K, typename T, typename Flags = uint> class id_map {
   }
 
  protected:
-  map<K, T *> b_map;
-  set<T *> used_set;
-  map<T *, uint> flags;
-  set<const void *> b_recalc;
+  unordered_map<K, T *> b_map;
+  unordered_set<T *> used_set;
+  unordered_map<T *, uint> flags;
+  unordered_set<const void *> b_recalc;
   Scene *scene;
 };
 
@@ -229,6 +224,12 @@ struct ObjectKey {
     else {
       memset(id, 0, sizeof(id));
     }
+  }
+
+  bool operator==(const ObjectKey &k) const
+  {
+    return ob == k.ob && parent == k.parent && use_particle_hair == k.use_particle_hair &&
+           memcmp(id, k.id, sizeof(id)) == 0;
   }
 
   bool operator<(const ObjectKey &k) const
@@ -265,6 +266,11 @@ struct GeometryKey {
 
   GeometryKey(void *id, Geometry::Type geometry_type) : id(id), geometry_type(geometry_type) {}
 
+  bool operator==(const GeometryKey &k) const
+  {
+    return id == k.id && geometry_type == k.geometry_type;
+  }
+
   bool operator<(const GeometryKey &k) const
   {
     if (id < k.id) {
@@ -296,6 +302,12 @@ struct ParticleSystemKey {
     }
   }
 
+  bool operator==(const ParticleSystemKey &k) const
+  {
+    return ob == k.ob &&
+           memcmp(id + 1, k.id + 1, sizeof(int) * (OBJECT_PERSISTENT_ID_SIZE - 1)) == 0;
+  }
+
   bool operator<(const ParticleSystemKey &k) const
   {
     /* first id is particle index, we don't compare that */
@@ -311,3 +323,39 @@ struct ParticleSystemKey {
 };
 
 CCL_NAMESPACE_END
+
+namespace std {
+
+template<> struct hash<ccl::ObjectKey> {
+  size_t operator()(const ccl::ObjectKey &k) const noexcept
+  {
+    size_t h = hash<void *>{}(k.ob) ^ (hash<void *>{}(k.parent) * 0x9e3779b97f4a7c15ULL);
+    h ^= static_cast<size_t>(k.use_particle_hair) * 0xbf58476d1ce4e5b9ULL;
+    for (int i = 0; i < ccl::OBJECT_PERSISTENT_ID_SIZE; ++i) {
+      h ^= static_cast<size_t>(static_cast<uint32_t>(k.id[i])) + 0x9e3779b97f4a7c15ULL +
+           (h << 6) + (h >> 2);
+    }
+    return h;
+  }
+};
+
+template<> struct hash<ccl::GeometryKey> {
+  size_t operator()(const ccl::GeometryKey &k) const noexcept
+  {
+    return hash<void *>{}(k.id) ^ (static_cast<size_t>(k.geometry_type) * 0x9e3779b97f4a7c15ULL);
+  }
+};
+
+template<> struct hash<ccl::ParticleSystemKey> {
+  size_t operator()(const ccl::ParticleSystemKey &k) const noexcept
+  {
+    size_t h = hash<void *>{}(k.ob);
+    for (int i = 1; i < ccl::OBJECT_PERSISTENT_ID_SIZE; ++i) {
+      h ^= static_cast<size_t>(static_cast<uint32_t>(k.id[i])) + 0x9e3779b97f4a7c15ULL +
+           (h << 6) + (h >> 2);
+    }
+    return h;
+  }
+};
+
+}  // namespace std

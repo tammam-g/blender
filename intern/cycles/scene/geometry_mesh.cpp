@@ -20,6 +20,7 @@
 #include "scene/shader_nodes.h"
 
 #include "util/progress.h"
+#include "util/tbb.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -64,24 +65,36 @@ void GeometryManager::device_update_mesh(Device * /*unused*/,
     const bool copy_all_data = dscene->tri_shader.need_realloc() ||
                                dscene->tri_vindex.need_realloc();
 
+    vector<Mesh *> meshes_to_pack;
+    meshes_to_pack.reserve(scene->geometry.size());
     for (Geometry *geom : scene->geometry) {
       if (geom->is_mesh() || geom->is_volume()) {
         Mesh *mesh = static_cast<Mesh *>(geom);
-
         if (mesh->shader_is_modified() || mesh->smooth_is_modified() ||
             mesh->triangles_is_modified() || copy_all_data)
         {
-          mesh->pack_shaders(scene, &tri_shader[mesh->prim_offset]);
-        }
-
-        if (mesh->triangles_is_modified() || copy_all_data) {
-          mesh->pack_triangles(&tri_vindex[mesh->prim_offset]);
-        }
-
-        if (progress.get_cancel()) {
-          return;
+          meshes_to_pack.push_back(mesh);
         }
       }
+    }
+
+    parallel_for(static_cast<size_t>(0), meshes_to_pack.size(), [&](const size_t i) {
+      if (progress.get_cancel()) {
+        return;
+      }
+      Mesh *mesh = meshes_to_pack[i];
+      if (mesh->shader_is_modified() || mesh->smooth_is_modified() ||
+          mesh->triangles_is_modified() || copy_all_data)
+      {
+        mesh->pack_shaders(scene, &tri_shader[mesh->prim_offset]);
+      }
+      if (mesh->triangles_is_modified() || copy_all_data) {
+        mesh->pack_triangles(&tri_vindex[mesh->prim_offset]);
+      }
+    });
+
+    if (progress.get_cancel()) {
+      return;
     }
 
     /* vertex coordinates */
