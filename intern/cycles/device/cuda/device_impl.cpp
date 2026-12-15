@@ -727,6 +727,28 @@ static bool cuda_spec_int_socket_nonzero(ShaderNode *node, const char *socket_na
   return (in->link != nullptr) || (node->get_int(in->socket_type) != 0);
 }
 
+static bool cuda_spec_opt_float_socket_gt(ShaderNode *node,
+                                          const char *socket_name,
+                                          const float thresh)
+{
+  ShaderInput *in = node->input(socket_name);
+  if (!in) {
+    return false;
+  }
+  return (in->link != nullptr) || (node->get_float(in->socket_type) > thresh);
+}
+
+static bool cuda_spec_opt_float_socket_abs_gt(ShaderNode *node,
+                                              const char *socket_name,
+                                              const float thresh)
+{
+  ShaderInput *in = node->input(socket_name);
+  if (!in) {
+    return false;
+  }
+  return (in->link != nullptr) || (fabsf(node->get_float(in->socket_type)) > thresh);
+}
+
 static int cuda_spec_env_int(const char *name, const int default_val)
 {
   const char *val = getenv(name);
@@ -808,7 +830,20 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   if (!kdata.integrator.use_light_tree) {
     spec_features &= ~uint64_t(KERNEL_FEATURE_LIGHT_TREE);
   }
+  /* MicrofacetFresnel bit positions matching kernel/closure/bsdf_microfacet.h. */
+  constexpr uint FRESNEL_BIT_NONE = (1u << 0);
+  constexpr uint FRESNEL_BIT_DIELECTRIC = (1u << 1);
+  constexpr uint FRESNEL_BIT_CONDUCTOR = (1u << 3);
+  constexpr uint FRESNEL_BIT_GENERALIZED_SCHLICK = (1u << 4);
+  constexpr uint FRESNEL_BIT_F82_TINT = (1u << 5);
+  constexpr uint FRESNEL_BIT_ALL_SVM = FRESNEL_BIT_NONE | FRESNEL_BIT_DIELECTRIC |
+                                       FRESNEL_BIT_CONDUCTOR | FRESNEL_BIT_GENERALIZED_SCHLICK |
+                                       FRESNEL_BIT_F82_TINT;
+
   uint64_t closure_mask = cuda_spec_closure_bit(CLOSURE_BSDF_DIFFUSE_ID);
+  uint fresnel_mask = 0u;
+  bool has_thin_film = false;
+  bool has_anisotropic = false;
   int max_surface_closures = CAUSTICS_MAX_CLOSURE;
 
   for (Shader *shader : scene->shaders) {
@@ -817,6 +852,9 @@ void CUDADevice::optimize_for_scene(Scene *scene)
     }
     if (!shader->graph) {
       closure_mask = ~uint64_t(0);
+      fresnel_mask = FRESNEL_BIT_ALL_SVM;
+      has_thin_film = true;
+      has_anisotropic = true;
       max_surface_closures = MAX_CLOSURE;
       continue;
     }
@@ -829,6 +867,27 @@ void CUDADevice::optimize_for_scene(Scene *scene)
 
       closure_mask |= cuda_spec_closure_bit(ct);
 
+      if (CLOSURE_IS_PRINCIPLED(ct)) {
+        if (cuda_spec_opt_float_socket_gt(node, "Anisotropic", 0.0f)) {
+          has_anisotropic = true;
+        }
+        if (cuda_spec_opt_float_socket_gt(node, "Thin Film Thickness", THINFILM_THICKNESS_CUTOFF))
+        {
+          has_thin_film = true;
+        }
+      }
+      else if (CLOSURE_IS_BSDF_MICROFACET(ct) || CLOSURE_IS_BSDF_MULTISCATTER(ct) ||
+               ct == CLOSURE_BSDF_PHYSICAL_CONDUCTOR || ct == CLOSURE_BSDF_F82_CONDUCTOR)
+      {
+        if (cuda_spec_opt_float_socket_abs_gt(node, "Anisotropy", 0.0f)) {
+          has_anisotropic = true;
+        }
+        if (cuda_spec_opt_float_socket_gt(node, "Thin Film Thickness", THINFILM_THICKNESS_CUTOFF))
+        {
+          has_thin_film = true;
+        }
+      }
+
       if (CLOSURE_IS_BSSRDF(ct)) {
         surface_slots += 3;
         closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_DIFFUSE_ID);
@@ -836,6 +895,7 @@ void CUDADevice::optimize_for_scene(Scene *scene)
       else if (CLOSURE_IS_PRINCIPLED(ct)) {
         closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_DIFFUSE_ID) |
                         cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_GGX_ID);
+        fresnel_mask |= FRESNEL_BIT_GENERALIZED_SCHLICK;
         surface_slots += 3; /* specular (2) + diffuse (1) */
 
         if (cuda_spec_float_socket_gt(node, "Diffuse Roughness", 1e-4f)) {
@@ -851,9 +911,11 @@ void CUDADevice::optimize_for_scene(Scene *scene)
         }
         if (cuda_spec_float_socket_gt(node, "Coat Weight", CLOSURE_WEIGHT_CUTOFF)) {
           surface_slots += 2;
+          fresnel_mask |= FRESNEL_BIT_DIELECTRIC;
         }
         if (cuda_spec_float_socket_gt(node, "Metallic", CLOSURE_WEIGHT_CUTOFF)) {
           surface_slots += 2;
+          fresnel_mask |= FRESNEL_BIT_F82_TINT;
         }
         const bool thin_wall = cuda_spec_int_socket_nonzero(node, "Thin Wall");
         if (cuda_spec_float_socket_gt(node, "Transmission Weight", CLOSURE_WEIGHT_CUTOFF)) {
@@ -861,6 +923,7 @@ void CUDADevice::optimize_for_scene(Scene *scene)
           closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID);
           if (thin_wall) {
             closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID);
+            fresnel_mask |= FRESNEL_BIT_NONE;
           }
         }
         if ((spec_features & KERNEL_FEATURE_SUBSURFACE) &&
@@ -881,21 +944,38 @@ void CUDADevice::optimize_for_scene(Scene *scene)
         surface_slots += 2;
         if (ct == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID) {
           closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_GGX_ID);
+          fresnel_mask |= FRESNEL_BIT_NONE;
         }
         else if (ct == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID) {
           closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID);
+          fresnel_mask |= FRESNEL_BIT_GENERALIZED_SCHLICK | FRESNEL_BIT_DIELECTRIC;
         }
       }
       else if (ct == CLOSURE_BSDF_PHYSICAL_CONDUCTOR || ct == CLOSURE_BSDF_F82_CONDUCTOR) {
         surface_slots += 2;
         closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_GGX_ID) |
-                        cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_BECKMANN_ID);
+                        cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_BECKMANN_ID) |
+                        cuda_spec_closure_bit(CLOSURE_BSDF_PHYSICAL_CONDUCTOR) |
+                        cuda_spec_closure_bit(CLOSURE_BSDF_F82_CONDUCTOR);
+        fresnel_mask |= FRESNEL_BIT_CONDUCTOR | FRESNEL_BIT_F82_TINT;
       }
       else if (ct == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
                ct == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID || ct == CLOSURE_BSDF_HAIR_CHIANG_ID ||
                ct == CLOSURE_BSDF_HAIR_HUANG_ID)
       {
         surface_slots += 2;
+        if (ct == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
+            ct == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID)
+        {
+          fresnel_mask |= FRESNEL_BIT_GENERALIZED_SCHLICK | FRESNEL_BIT_DIELECTRIC;
+        }
+      }
+      else if (ct == CLOSURE_BSDF_MICROFACET_GGX_ID || ct == CLOSURE_BSDF_MICROFACET_BECKMANN_ID ||
+               ct == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
+               ct == CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID)
+      {
+        surface_slots += 1;
+        fresnel_mask |= FRESNEL_BIT_NONE;
       }
       else if (ct == CLOSURE_BSDF_DIFFUSE_ID) {
         surface_slots += 1;
@@ -906,6 +986,18 @@ void CUDADevice::optimize_for_scene(Scene *scene)
       }
     }
     max_surface_closures = max(max_surface_closures, surface_slots);
+  }
+
+  bool has_shadow_terminator_shading = (scene->dscene.objects.data() == nullptr);
+  if (!has_shadow_terminator_shading) {
+    const KernelObject *kobjects = scene->dscene.objects.data();
+    const size_t num_kobjects = scene->dscene.objects.size();
+    for (size_t i = 0; i < num_kobjects; i++) {
+      if (kobjects[i].shadow_terminator_shading_offset != 1.0f) {
+        has_shadow_terminator_shading = true;
+        break;
+      }
+    }
   }
 
   const int spec_max_closures = clamp(
@@ -950,6 +1042,9 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   }
   const bool use_svm_jit = !svm_jit.code.empty();
 
+  const char *split_ggx_env = getenv("CYCLES_CUDA_SPEC_SPLIT_REFLECT_GGX");
+  const bool split_reflect_ggx = !(split_ggx_env != nullptr && strcmp(split_ggx_env, "0") == 0);
+
   string global_defines;
   global_defines += string_printf("#define __KERNEL_FEATURES__ %lluULL\n",
                                   (unsigned long long)spec_features);
@@ -957,6 +1052,15 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   global_defines += string_printf("#define __SVM_EVAL_STACK_SIZE__ %d\n", spec_svm_stack);
   global_defines += string_printf("#define __KERNEL_CLOSURE_MASK__ %lluULL\n",
                                   (unsigned long long)closure_mask);
+  global_defines += string_printf("#define __KERNEL_SPEC_FRESNEL_MASK__ %uu\n", fresnel_mask);
+  global_defines += string_printf("#define __KERNEL_SPEC_THIN_FILM__ %d\n",
+                                  has_thin_film ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_ANISOTROPIC__ %d\n",
+                                  has_anisotropic ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_SHADOW_TERMINATOR_SHADING__ %d\n",
+                                  has_shadow_terminator_shading ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_SPLIT_REFLECT_GGX__ %d\n",
+                                  split_reflect_ggx ? 1 : 0);
   global_defines += "#define __KERNEL_USE_DATA_CONSTANTS__\n";
   global_defines += string_printf("#define GPU_SPEC_SURFACE_BLOCK_THREADS %d\n", surface_blk);
   global_defines += string_printf("#define GPU_SPEC_SURFACE_MIN_BLOCKS %d\n", surface_min_blk);
@@ -1007,7 +1111,7 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   const double hash_time = time_dt() - hash_start;
 
   MD5Hash md5;
-  md5.append("cuda_spec_v3");
+  md5.append("cuda_spec_v4");
   md5.append(string_printf("sm_%d%d_drv_%d", major, minor, driver_version));
   md5.append(source_md5);
   md5.append(global_defines);
@@ -1256,7 +1360,12 @@ void CUDADevice::optimize_for_scene(Scene *scene)
            << ", total=" << std::fixed << std::setprecision(3) << (time_dt() - start_time)
            << "s, hash=" << hash_time << "s, max_closures=" << spec_max_closures
            << ", svm_stack=" << spec_svm_stack << ", closure_mask=0x" << std::hex << closure_mask
-           << std::dec << ", inline_svm=" << (inline_svm ? 1 : 0) << ", svm_jit=(surf="
+           << ", fresnel_mask=0x" << fresnel_mask << std::dec
+           << ", thin_film=" << (has_thin_film ? 1 : 0)
+           << ", aniso=" << (has_anisotropic ? 1 : 0)
+           << ", sterm=" << (has_shadow_terminator_shading ? 1 : 0)
+           << ", split_ggx=" << (split_reflect_ggx ? 1 : 0)
+           << ", inline_svm=" << (inline_svm ? 1 : 0) << ", svm_jit=(surf="
            << svm_jit.surface_compiled << "/" << svm_jit.surface_total
            << " uniq=" << svm_jit.surface_unique << " inl=" << svm_jit.surface_inlined
            << " comp=" << (svm_jit.surface_complete ? 1 : 0)

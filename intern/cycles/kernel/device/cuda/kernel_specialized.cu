@@ -28,6 +28,22 @@
 #  include "kernel/geom/shader_data.h"
 #  include "kernel/integrator/path_state.h"
 
+#  ifndef __KERNEL_SPEC_FRESNEL_MASK__
+#    define __KERNEL_SPEC_FRESNEL_MASK__ 0xffffffffu
+#  endif
+#  ifndef __KERNEL_SPEC_THIN_FILM__
+#    define __KERNEL_SPEC_THIN_FILM__ 1
+#  endif
+#  ifndef __KERNEL_SPEC_ANISOTROPIC__
+#    define __KERNEL_SPEC_ANISOTROPIC__ 1
+#  endif
+#  ifndef __KERNEL_SPEC_SHADOW_TERMINATOR_SHADING__
+#    define __KERNEL_SPEC_SHADOW_TERMINATOR_SHADING__ 1
+#  endif
+#  ifndef __KERNEL_SPEC_SPLIT_REFLECT_GGX__
+#    define __KERNEL_SPEC_SPLIT_REFLECT_GGX__ 1
+#  endif
+
 #  include "kernel/integrator/shade_background.h"
 #  include "kernel/integrator/shade_light.h"
 #  include "kernel/integrator/shade_shadow.h"

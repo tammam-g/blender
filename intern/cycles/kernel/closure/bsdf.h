@@ -30,6 +30,18 @@ CCL_NAMESPACE_BEGIN
 #  define BSDF_CLOSURE_ACTIVE(id) (true)
 #endif
 
+#ifdef __KERNEL_SPEC_SHADOW_TERMINATOR_SHADING__
+#  define CUDA_SPEC_SHADOW_TERMINATOR_SHADING ((__KERNEL_SPEC_SHADOW_TERMINATOR_SHADING__) != 0)
+#else
+#  define CUDA_SPEC_SHADOW_TERMINATOR_SHADING (true)
+#endif
+
+#ifdef __KERNEL_SPEC_SPLIT_REFLECT_GGX__
+#  define CUDA_SPEC_SPLIT_REFLECT_GGX ((__KERNEL_SPEC_SPLIT_REFLECT_GGX__) != 0)
+#else
+#  define CUDA_SPEC_SPLIT_REFLECT_GGX (false)
+#endif
+
 /* Returns the square of the roughness of the closure if it has roughness,
  * 0 for singular closures and 1 otherwise. */
 ccl_device_inline float bsdf_get_specular_roughness_squared(const ccl_private ShaderClosure *sc)
@@ -250,13 +262,26 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
       kernel_assert(false);
       break;
     case CLOSURE_BSDF_MICROFACET_GGX_ID:
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_ID)) {
+        if constexpr (CUDA_SPEC_SPLIT_REFLECT_GGX ||
+                      !(BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) ||
+                        BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID)))
+        {
+          label = bsdf_microfacet_ggx_sample<true, false>(
+              kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+        }
+        else {
+          label = bsdf_microfacet_ggx_sample<true, true>(
+              kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+        }
+      }
+      break;
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
-      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_ID) ||
-                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) ||
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) ||
                     BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID))
       {
-        label = bsdf_microfacet_ggx_sample(
+        label = bsdf_microfacet_ggx_sample<true, true>(
             kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
       }
       break;
@@ -273,7 +298,10 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
                     BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) ||
                     BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID))
       {
-        label = bsdf_microfacet_beckmann_sample(
+        constexpr bool has_beckmann_trans =
+            BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) ||
+            BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID);
+        label = bsdf_microfacet_beckmann_sample<true, has_beckmann_trans>(
             kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
       }
       break;
@@ -359,11 +387,13 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
   }
   else if (label != LABEL_NONE) {
     /* Shadow terminator offset. */
-    const float frequency_multiplier =
-        kernel_data_fetch(objects, sd->object).shadow_terminator_shading_offset;
-    if (frequency_multiplier > 1.0f) {
-      const float cosNO = dot(*wo, sc->N);
-      *eval *= shift_cos_in(cosNO, frequency_multiplier);
+    if constexpr (CUDA_SPEC_SHADOW_TERMINATOR_SHADING) {
+      const float frequency_multiplier =
+          kernel_data_fetch(objects, sd->object).shadow_terminator_shading_offset;
+      if (frequency_multiplier > 1.0f) {
+        const float cosNO = dot(*wo, sc->N);
+        *eval *= shift_cos_in(cosNO, frequency_multiplier);
+      }
     }
     *eval *= bump_shadowing_term(sd, sc, *wo, false);
   }
@@ -655,13 +685,24 @@ ccl_device_inline
       }
       break;
     case CLOSURE_BSDF_MICROFACET_GGX_ID:
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_ID)) {
+        if constexpr (CUDA_SPEC_SPLIT_REFLECT_GGX ||
+                      !(BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) ||
+                        BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID)))
+        {
+          eval = bsdf_microfacet_ggx_eval<true, false>(kg, sc, sd->wi, wo, pdf);
+        }
+        else {
+          eval = bsdf_microfacet_ggx_eval<true, true>(kg, sc, sd->wi, wo, pdf);
+        }
+      }
+      break;
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
-      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_ID) ||
-                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) ||
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) ||
                     BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID))
       {
-        eval = bsdf_microfacet_ggx_eval(kg, sc, sd->wi, wo, pdf);
+        eval = bsdf_microfacet_ggx_eval<true, true>(kg, sc, sd->wi, wo, pdf);
       }
       break;
     case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
@@ -676,7 +717,10 @@ ccl_device_inline
                     BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) ||
                     BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID))
       {
-        eval = bsdf_microfacet_beckmann_eval(kg, sc, sd->wi, wo, pdf);
+        constexpr bool has_beckmann_trans =
+            BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) ||
+            BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID);
+        eval = bsdf_microfacet_beckmann_eval<true, has_beckmann_trans>(kg, sc, sd->wi, wo, pdf);
       }
       break;
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
@@ -734,12 +778,14 @@ ccl_device_inline
   eval *= bump_shadowing;
 
   /* Shadow terminator offset. */
-  const float frequency_multiplier =
-      kernel_data_fetch(objects, sd->object).shadow_terminator_shading_offset;
-  if (frequency_multiplier > 1.0f) {
-    const float cosNO = dot(wo, sc->N);
-    if (cosNO >= 0.0f) {
-      eval *= shift_cos_in(cosNO, frequency_multiplier);
+  if constexpr (CUDA_SPEC_SHADOW_TERMINATOR_SHADING) {
+    const float frequency_multiplier =
+        kernel_data_fetch(objects, sd->object).shadow_terminator_shading_offset;
+    if (frequency_multiplier > 1.0f) {
+      const float cosNO = dot(wo, sc->N);
+      if (cosNO >= 0.0f) {
+        eval *= shift_cos_in(cosNO, frequency_multiplier);
+      }
     }
   }
 
@@ -762,18 +808,33 @@ ccl_device void bsdf_blur(ccl_private ShaderClosure *sc, const float roughness)
     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
-      /* TODO: Recompute energy preservation after blur? */
-      bsdf_microfacet_blur(sc, roughness);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID))
+      {
+        /* TODO: Recompute energy preservation after blur? */
+        bsdf_microfacet_blur(sc, roughness);
+      }
       break;
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
-      bsdf_ashikhmin_shirley_blur(sc, roughness);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)) {
+        bsdf_ashikhmin_shirley_blur(sc, roughness);
+      }
       break;
 #  ifdef __PRINCIPLED_HAIR__
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
-      bsdf_hair_chiang_blur(sc, roughness);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_HAIR_CHIANG_ID)) {
+        bsdf_hair_chiang_blur(sc, roughness);
+      }
       break;
     case CLOSURE_BSDF_HAIR_HUANG_ID:
-      bsdf_hair_huang_blur(sc, roughness);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_HAIR_HUANG_ID)) {
+        bsdf_hair_huang_blur(sc, roughness);
+      }
       break;
 #  endif
     default:
