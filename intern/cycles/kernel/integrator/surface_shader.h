@@ -23,6 +23,14 @@
 
 CCL_NAMESPACE_BEGIN
 
+#ifndef CUDA_SPEC_NEED_RAY_DIFF
+#  ifdef __KERNEL_SPEC_NEED_RAY_DIFF__
+#    define CUDA_SPEC_NEED_RAY_DIFF ((__KERNEL_SPEC_NEED_RAY_DIFF__) != 0)
+#  else
+#    define CUDA_SPEC_NEED_RAY_DIFF (true)
+#  endif
+#endif
+
 /* Guiding */
 
 #if defined(__PATH_GUIDING__)
@@ -308,7 +316,9 @@ ccl_device_inline float _surface_shader_bsdf_eval_mis(KernelGlobals kg,
           sum_pdf += weight;
 
           /* See #bsdf_widen_dD for the motivation for this weighted average roughness. */
-          sum_pdf_roughness_squared += weight * bsdf_get_specular_roughness_squared(sc);
+          if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {
+            sum_pdf_roughness_squared += weight * bsdf_get_specular_roughness_squared(sc);
+          }
         }
       }
 
@@ -316,7 +326,13 @@ ccl_device_inline float _surface_shader_bsdf_eval_mis(KernelGlobals kg,
     }
   }
 
-  r_avg_roughness_squared = (sum_pdf > 0.0f) ? sum_pdf_roughness_squared / sum_pdf : 0.0f;
+  if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {
+    r_avg_roughness_squared = (sum_pdf > 0.0f) ? sum_pdf_roughness_squared / sum_pdf : 0.0f;
+  }
+  else {
+    (void)sum_pdf_roughness_squared;
+    r_avg_roughness_squared = 0.0f;
+  }
 
   return (sum_sample_weight > 0.0f) ? sum_pdf / sum_sample_weight : 0.0f;
 }
@@ -999,7 +1015,9 @@ ccl_device int surface_shader_bsdf_sample_closure(KernelGlobals kg,
     bsdf_eval_init(bsdf_eval, sc, *wo, eval * sc->weight);
 
     const float sweight = sc->sample_weight;
-    const float roughness_squared = bsdf_get_specular_roughness_squared(sc);
+    const float roughness_squared = CUDA_SPEC_NEED_RAY_DIFF ?
+                                        bsdf_get_specular_roughness_squared(sc) :
+                                        0.0f;
 
     if (sd->num_closure > 1) {
       const float weight = *pdf * sweight;
@@ -1011,7 +1029,8 @@ ccl_device int surface_shader_bsdf_sample_closure(KernelGlobals kg,
                                            weight,
                                            sweight,
                                            0,
-                                           weight * roughness_squared,
+                                           CUDA_SPEC_NEED_RAY_DIFF ? (weight * roughness_squared) :
+                                                                     0.0f,
                                            r_avg_roughness_squared);
     }
     else {

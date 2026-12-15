@@ -31,6 +31,8 @@ struct CudaSvmSceneScan {
   bool has_dpdu_dpdv = true;
   bool has_non_bump_dpdu_dpdv = true;
   bool shadow_uses_light_path = true;
+  bool has_wireframe = true;
+  bool has_custom_normal = true;
 };
 
 struct CudaSvmJitResult {
@@ -1836,11 +1838,16 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
   bool has_dpdu_dpdv = has_tiled_images || has_hair;
   bool has_non_bump_dpdu_dpdv = has_tiled_images || has_hair;
   bool shadow_uses_light_path = false;
+  bool has_wireframe = false;
+  bool has_custom_normal = ((spec_features & (KERNEL_FEATURE_SUBSURFACE | KERNEL_FEATURE_HAIR)) !=
+                            0);
 
   auto scan_graph = [&](const int start_offset,
                         bool &out_deriv,
                         bool &out_vec_disp,
-                        bool &out_light_path) -> bool {
+                        bool &out_light_path,
+                        bool &out_wireframe,
+                        bool &out_custom_normal) -> bool {
     int pos = start_offset;
     int steps = 0;
     while (true) {
@@ -1859,6 +1866,16 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
       }
       if (svm_jit_is_derivative_node(node_type)) {
         out_deriv = true;
+      }
+      if (node_type == NODE_WIREFRAME) {
+        out_wireframe = true;
+      }
+      if (node_type == NODE_SET_BUMP || node_type == NODE_CLOSURE_SET_NORMAL ||
+          node_type == NODE_NORMAL_MAP || node_type == NODE_BEVEL ||
+          node_type == NODE_SET_DISPLACEMENT || node_type == NODE_DISPLACEMENT ||
+          node_type == NODE_VECTOR_DISPLACEMENT)
+      {
+        out_custom_normal = true;
       }
       if (node_type == NODE_VECTOR_DISPLACEMENT) {
         out_vec_disp = true;
@@ -1879,6 +1896,47 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
             bn.closure_type == CLOSURE_BSDF_HAIR_HUANG_ID)
         {
           out_vec_disp = true;
+        }
+        const int dpos = pos + 1 + (int)(sizeof(SVMNodeClosureBsdf) / sizeof(uint));
+        if (bn.closure_type == CLOSURE_BSDF_PRINCIPLED_ID) {
+          if (dpos + (int)(sizeof(SVMNodePrincipledBsdfData) / sizeof(uint)) > total_words) {
+            return false;
+          }
+          SVMNodePrincipledBsdfData pd;
+          memcpy(&pd, &nodes[dpos], sizeof(pd));
+          float sheen_w = 0.0f;
+          memcpy(&sheen_w, &pd.sheen_weight.bits, sizeof(sheen_w));
+          const bool has_sheen =
+              ((pd.sheen_weight.bits & SVM_INPUT_STACK_OFFSET_MASK) ==
+               SVM_INPUT_STACK_OFFSET_MASK) ||
+              (sheen_w > 0.0f);
+          if (pd.normal_offset != SVM_STACK_INVALID ||
+              pd.coat_normal_offset != SVM_STACK_INVALID || has_sheen)
+          {
+            out_custom_normal = true;
+          }
+        }
+        else if (bn.closure_type == CLOSURE_BSDF_DIFFUSE_ID ||
+                 bn.closure_type == CLOSURE_BSDF_OREN_NAYAR_ID)
+        {
+          if (dpos + (int)(sizeof(SVMNodeDiffuseBsdfData) / sizeof(uint)) > total_words) {
+            return false;
+          }
+          SVMNodeDiffuseBsdfData dd;
+          memcpy(&dd, &nodes[dpos], sizeof(dd));
+          if (dd.normal_offset != SVM_STACK_INVALID) {
+            out_custom_normal = true;
+          }
+        }
+        else if (bn.closure_type == CLOSURE_BSDF_BURLEY_ID ||
+                 bn.closure_type == CLOSURE_BSDF_TRANSLUCENT_ID ||
+                 bn.closure_type == CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID ||
+                 bn.closure_type == CLOSURE_BSDF_SHEEN_ID ||
+                 bn.closure_type == CLOSURE_BSDF_ASHIKHMIN_VELVET_ID ||
+                 bn.closure_type == CLOSURE_BSDF_DIFFUSE_TOON_ID ||
+                 bn.closure_type == CLOSURE_BSDF_DIFFUSE_RAMP_ID)
+        {
+          out_custom_normal = true;
         }
       }
       if (node_type == NODE_LIGHT_PATH) {
@@ -1909,13 +1967,23 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
     bool deriv = false;
     bool vec_disp = false;
     bool light_path = false;
-    if (!scan_graph(jump.offset_surface, deriv, vec_disp, light_path)) {
+    bool wireframe = false;
+    bool custom_normal = is_bump;
+    if (!scan_graph(jump.offset_surface, deriv, vec_disp, light_path, wireframe, custom_normal)) {
       return scan;
     }
     if ((spec_features & KERNEL_FEATURE_VOLUME) != 0) {
       bool vol_deriv = false;
       bool vol_vec_disp = false;
-      if (!scan_graph(jump.offset_volume, vol_deriv, vol_vec_disp, light_path)) {
+      bool vol_wireframe = false;
+      bool vol_custom_normal = false;
+      if (!scan_graph(jump.offset_volume,
+                      vol_deriv,
+                      vol_vec_disp,
+                      light_path,
+                      vol_wireframe,
+                      vol_custom_normal))
+      {
         return scan;
       }
     }
@@ -1932,6 +2000,12 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
       has_dpdu_dpdv = true;
       has_non_bump_dpdu_dpdv = true;
     }
+    if (wireframe) {
+      has_wireframe = true;
+    }
+    if (custom_normal) {
+      has_custom_normal = true;
+    }
     if (is_shadow_or_light && light_path) {
       shadow_uses_light_path = true;
     }
@@ -1942,6 +2016,8 @@ static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
   scan.has_dpdu_dpdv = has_dpdu_dpdv;
   scan.has_non_bump_dpdu_dpdv = has_non_bump_dpdu_dpdv;
   scan.shadow_uses_light_path = shadow_uses_light_path;
+  scan.has_wireframe = has_wireframe;
+  scan.has_custom_normal = has_custom_normal;
   return scan;
 }
 

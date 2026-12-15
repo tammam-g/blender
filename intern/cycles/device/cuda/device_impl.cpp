@@ -1215,6 +1215,16 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   const bool has_lightgroups = (kdata.film.pass_lightgroup != PASS_UNUSED);
   const bool has_volume_scatter_pass = (kdata.film.pass_volume_scatter != PASS_UNUSED);
   const CudaSvmSceneScan svm_scan = cuda_svm_scan_scene(scene, spec_features, has_tiled_images);
+  const bool need_ray_diff =
+      svm_scan.has_du_dv || svm_scan.has_wireframe || has_tiled_images || has_3d_images ||
+      ((spec_features &
+        (KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_SUBSURFACE | KERNEL_FEATURE_MNEE |
+         KERNEL_FEATURE_HAIR | KERNEL_FEATURE_NODE_PRINCIPLED_HAIR | KERNEL_FEATURE_NODE_RAYTRACE |
+         KERNEL_FEATURE_POINTCLOUD | KERNEL_FEATURE_PATH_GUIDING | KERNEL_FEATURE_NODE_PORTAL)) !=
+       0);
+  const bool has_motion_blur = (kdata.cam.shuttertime != -1.0f) ||
+                               ((spec_features & KERNEL_FEATURE_OBJECT_MOTION) != 0);
+  const bool has_custom_normal = svm_scan.has_custom_normal;
 
   bool has_volume_attributes = (scene->dscene.object_flag.data() == nullptr);
   if (!has_volume_attributes) {
@@ -1338,6 +1348,12 @@ void CUDADevice::optimize_for_scene(Scene *scene)
                                   svm_scan.has_non_bump_dpdu_dpdv ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_SHADOW_USES_LIGHT_PATH__ %d\n",
                                   svm_scan.shadow_uses_light_path ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_NEED_RAY_DIFF__ %d\n",
+                                  need_ray_diff ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_MOTION_BLUR__ %d\n",
+                                  has_motion_blur ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_CUSTOM_NORMAL__ %d\n",
+                                  has_custom_normal ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_TRANSPARENT_SHADOWS__ %d\n",
                                   has_transparent_shadows ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_HAS_ADAPTIVE_SAMPLING__ %d\n",
@@ -1683,6 +1699,9 @@ void CUDADevice::optimize_for_scene(Scene *scene)
            << ", dpdu=" << (svm_scan.has_dpdu_dpdv ? 1 : 0) << "/"
            << (svm_scan.has_non_bump_dpdu_dpdv ? 1 : 0)
            << ", shlp=" << (svm_scan.shadow_uses_light_path ? 1 : 0)
+           << ", rdiff=" << (need_ray_diff ? 1 : 0)
+           << ", mblur=" << (has_motion_blur ? 1 : 0)
+           << ", cnorm=" << (has_custom_normal ? 1 : 0)
            << ", tshad=" << (has_transparent_shadows ? 1 : 0)
            << ", split_ggx=" << (split_reflect_ggx ? 1 : 0)
            << ", inline_svm=" << (inline_svm ? 1 : 0) << ", svm_jit=(surf="

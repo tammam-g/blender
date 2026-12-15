@@ -23,6 +23,22 @@
 
 CCL_NAMESPACE_BEGIN
 
+#ifndef CUDA_SPEC_NEED_RAY_DIFF
+#  ifdef __KERNEL_SPEC_NEED_RAY_DIFF__
+#    define CUDA_SPEC_NEED_RAY_DIFF ((__KERNEL_SPEC_NEED_RAY_DIFF__) != 0)
+#  else
+#    define CUDA_SPEC_NEED_RAY_DIFF (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_HAS_MOTION_BLUR
+#  ifdef __KERNEL_SPEC_HAS_MOTION_BLUR__
+#    define CUDA_SPEC_HAS_MOTION_BLUR ((__KERNEL_SPEC_HAS_MOTION_BLUR__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_MOTION_BLUR (true)
+#  endif
+#endif
+
 ccl_device void integrator_shade_background_cache_miss_set_resume_offset(IntegratorState state,
                                                                          const int resume_offset)
 {
@@ -68,9 +84,12 @@ ccl_device Spectrum integrator_eval_background_shader(KernelGlobals kg,
 
   /* Clamp indirect evaluations to the importance map. Camera rays are not affected
    * by the importance map and don't involve NEE, so don't need this. */
-  float ray_dD = INTEGRATOR_STATE(state, ray, dD);
-  if (!(path_visibility & PATH_RAY_VISIBILITY_CAMERA)) {
-    ray_dD = background_light_clamp_dD(kg, ray_dD);
+  float ray_dD = differential_zero_compact();
+  if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {
+    ray_dD = INTEGRATOR_STATE(state, ray, dD);
+    if (!(path_visibility & PATH_RAY_VISIBILITY_CAMERA)) {
+      ray_dD = background_light_clamp_dD(kg, ray_dD);
+    }
   }
 
   PROFILING_INIT_FOR_SHADER(kg, PROFILING_SHADE_LIGHT_SETUP);
@@ -79,7 +98,9 @@ ccl_device Spectrum integrator_eval_background_shader(KernelGlobals kg,
                                INTEGRATOR_STATE(state, ray, P),
                                INTEGRATOR_STATE(state, ray, D),
                                ray_dD,
-                               INTEGRATOR_STATE(state, ray, time));
+                               CUDA_SPEC_HAS_MOTION_BLUR ?
+                                   float(INTEGRATOR_STATE(state, ray, time)) :
+                                   0.5f);
 
   PROFILING_SHADER(emission_sd->object, emission_sd->shader);
   PROFILING_EVENT(PROFILING_SHADE_LIGHT_EVAL);
@@ -170,7 +191,8 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
     KernelGlobals kg, IntegratorState state, ccl_global float *ccl_restrict render_buffer)
 {
   const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
-  const float ray_time = INTEGRATOR_STATE(state, ray, time);
+  const float ray_time = CUDA_SPEC_HAS_MOTION_BLUR ? float(INTEGRATOR_STATE(state, ray, time)) :
+                                                     0.5f;
   const int lamp_offset = integrator_shade_background_cache_miss_get_resume_offset(state);
 
   for (int lamp = lamp_offset; lamp < kernel_data.integrator.num_lights; lamp++) {

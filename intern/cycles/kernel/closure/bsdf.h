@@ -42,6 +42,14 @@ CCL_NAMESPACE_BEGIN
 #  define CUDA_SPEC_SPLIT_REFLECT_GGX (false)
 #endif
 
+#ifndef CUDA_SPEC_HAS_CUSTOM_NORMAL
+#  ifdef __KERNEL_SPEC_HAS_CUSTOM_NORMAL__
+#    define CUDA_SPEC_HAS_CUSTOM_NORMAL ((__KERNEL_SPEC_HAS_CUSTOM_NORMAL__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_CUSTOM_NORMAL (true)
+#  endif
+#endif
+
 /* Returns the square of the roughness of the closure if it has roughness,
  * 0 for singular closures and 1 otherwise. */
 ccl_device_inline float bsdf_get_specular_roughness_squared(const ccl_private ShaderClosure *sc)
@@ -119,9 +127,11 @@ ccl_device_inline float bump_shadowing_term(const ccl_private ShaderData *sd,
   }
 
   /* Smoothing doesn't apply to curve geometry. */
+#ifdef __HAIR__
   if (sd->type & PRIMITIVE_CURVE) {
     return 1.0f;
   }
+#endif
 
   /* In order to avoid artifacts at the shadow terminator when using smooth normals,
    * the BSDF evaluation functions allow for light leaking through the actual geometry
@@ -138,7 +148,7 @@ ccl_device_inline float bump_shadowing_term(const ccl_private ShaderData *sd,
   const float cosNsI = dot(sd->N, I);
   const float cosNsN = dot(sd->N, sc->N);
   const float cosNI = dot(sc->N, I);
-  const bool is_diffuse = CLOSURE_IS_BSDF_DIFFUSE(sc->type);
+  const bool is_diffuse = CUDA_SPEC_HAS_CUSTOM_NORMAL && CLOSURE_IS_BSDF_DIFFUSE(sc->type);
   if (cosNsI * cosNsN * cosNI < 0.0f && (is_eval || is_diffuse)) {
     return 0.0f;
   }
@@ -395,7 +405,9 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
         *eval *= shift_cos_in(cosNO, frequency_multiplier);
       }
     }
-    *eval *= bump_shadowing_term(sd, sc, *wo, false);
+    if constexpr (CUDA_SPEC_HAS_CUSTOM_NORMAL) {
+      *eval *= bump_shadowing_term(sd, sc, *wo, false);
+    }
   }
 
 #ifdef WITH_CYCLES_DEBUG
@@ -636,9 +648,14 @@ ccl_device_inline
   Spectrum eval = zero_spectrum();
   *pdf = 0.f;
 
-  const float bump_shadowing = bump_shadowing_term(sd, sc, wo, true);
-  if (bump_shadowing == 0.0f) {
-    return zero_spectrum();
+  float bump_shadowing = 1.0f;
+  if (CUDA_SPEC_HAS_CUSTOM_NORMAL ||
+      (sc->type != CLOSURE_BSDF_DIFFUSE_ID && sc->type != CLOSURE_BSDF_OREN_NAYAR_ID))
+  {
+    bump_shadowing = bump_shadowing_term(sd, sc, wo, true);
+    if (bump_shadowing == 0.0f) {
+      return zero_spectrum();
+    }
   }
 
   switch (sc->type) {

@@ -66,6 +66,22 @@ CCL_NAMESPACE_BEGIN
 #  endif
 #endif
 
+#ifndef CUDA_SPEC_NEED_RAY_DIFF
+#  ifdef __KERNEL_SPEC_NEED_RAY_DIFF__
+#    define CUDA_SPEC_NEED_RAY_DIFF ((__KERNEL_SPEC_NEED_RAY_DIFF__) != 0)
+#  else
+#    define CUDA_SPEC_NEED_RAY_DIFF (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_HAS_MOTION_BLUR
+#  ifdef __KERNEL_SPEC_HAS_MOTION_BLUR__
+#    define CUDA_SPEC_HAS_MOTION_BLUR ((__KERNEL_SPEC_HAS_MOTION_BLUR__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_MOTION_BLUR (true)
+#  endif
+#endif
+
 ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
                                                            ConstIntegratorState state,
                                                            ccl_private ShaderData *sd)
@@ -74,7 +90,31 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
   integrator_state_read_isect(state, &isect);
 
   Ray ray ccl_optional_struct_init;
+#ifdef __KERNEL_CUDA_SVM_JIT__
+#  if defined(__POINTCLOUD__)
+  if (isect.type & PRIMITIVE_ANY_POINT) {
+    integrator_state_read_ray(state, &ray);
+  }
+  else
+#  endif
+  {
+    ray.D = INTEGRATOR_STATE(state, ray, D);
+#  if defined(__HAIR__)
+    if (isect.type & PRIMITIVE_CURVE) {
+      ray.P = INTEGRATOR_STATE(state, ray, P);
+    }
+#  endif
+    ray.time = CUDA_SPEC_HAS_MOTION_BLUR ? float(INTEGRATOR_STATE(state, ray, time)) : 0.5f;
+#  ifdef __RAY_DIFFERENTIALS__
+    if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {
+      ray.dP = INTEGRATOR_STATE(state, ray, dP);
+      ray.dD = INTEGRATOR_STATE(state, ray, dD);
+    }
+#  endif
+  }
+#else
   integrator_state_read_ray(state, &ray);
+#endif
 
   shader_setup_from_ray(kg, sd, &ray, &isect);
 
@@ -258,7 +298,8 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
                                           const int mnee_vertex_count,
                                           const bool constant_light_shader,
                                           const ccl_private RNGState *ccl_restrict rng_state = nullptr,
-                                          const int cached_bounce = -1)
+                                          const int cached_bounce = -1,
+                                          const ccl_private Spectrum *ccl_restrict cached_throughput = nullptr)
 {
   const DeviceKernel next_kernel = (constant_light_shader) ?
                                        DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW :
@@ -285,14 +326,17 @@ integrate_direct_light_shadow_init_common(KernelGlobals kg,
 #endif
 
   /* Write shadow ray and associated state to global memory. */
-  const bool need_shadow_diff = !constant_light_shader || CUDA_SPEC_TRANSPARENT_SHADOWS ||
-                                ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0) ||
-                                (mnee_vertex_count > 0);
+  const bool need_shadow_diff = CUDA_SPEC_NEED_RAY_DIFF &&
+                                (!constant_light_shader || CUDA_SPEC_TRANSPARENT_SHADOWS ||
+                                 ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0) ||
+                                 (mnee_vertex_count > 0));
   integrator_state_write_shadow_ray(shadow_state, ray, need_shadow_diff);
   integrator_state_write_shadow_ray_self(shadow_state, ray);
 
   /* Copy state from main path to shadow path. */
-  const Spectrum unlit_throughput = INTEGRATOR_STATE(state, path, throughput);
+  const Spectrum unlit_throughput = cached_throughput ?
+                                        *cached_throughput :
+                                        Spectrum(INTEGRATOR_STATE(state, path, throughput));
   const Spectrum throughput = unlit_throughput * bsdf_spectrum;
 
   if (!(kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_TREE)) {
@@ -404,7 +448,8 @@ ccl_device
     ,
     const PathRayVisibility path_visibility,
     const uint32_t path_flag,
-    const uint16_t path_bounce
+    const uint16_t path_bounce,
+    const ccl_private Spectrum *ccl_restrict cached_throughput
 #endif
 )
 {
@@ -523,10 +568,12 @@ ccl_device
 #ifdef __RAY_DIFFERENTIALS__
     /* Widen ray differences, with same logic as forward sampling to ensure
      * both MIS strategies converge to the same result. */
-    if (!is_constant_light_shader || CUDA_SPEC_TRANSPARENT_SHADOWS ||
-        ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0))
-    {
-      ray.dD = bsdf_widen_dD(kg, sd->dI, avg_roughness_squared);
+    if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {
+      if (!is_constant_light_shader || CUDA_SPEC_TRANSPARENT_SHADOWS ||
+          ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0))
+      {
+        ray.dD = bsdf_widen_dD(kg, sd->dI, avg_roughness_squared);
+      }
     }
 #endif
   }
@@ -545,7 +592,12 @@ ccl_device
       mnee_vertex_count,
       is_constant_light_shader,
       rng_state,
-      (int)path_bounce);
+      (int)path_bounce
+#ifdef __KERNEL_CUDA_SVM_JIT__
+      ,
+      cached_throughput
+#endif
+  );
 
   if (is_transmission) {
 #ifdef __VOLUME__
@@ -596,7 +648,9 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     ,
     const PathRayVisibility path_visibility,
     const uint32_t path_flag,
-    const uint16_t path_bounce
+    const uint16_t path_bounce,
+    const ccl_private Spectrum *ccl_restrict cached_throughput,
+    const bool throughput_dirty
 #endif
 )
 {
@@ -611,10 +665,20 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 #ifdef __SUBSURFACE__
   /* BSSRDF closure, we schedule subsurface intersection kernel. */
   if (CLOSURE_IS_BSSRDF(sc->type)) {
+#  ifdef __KERNEL_CUDA_SVM_JIT__
+    if (cached_throughput && throughput_dirty) {
+      INTEGRATOR_STATE_WRITE(state, path, throughput) = *cached_throughput;
+    }
+#  endif
     return subsurface_bounce(kg, state, sd, sc);
   }
 #endif
   if (CLOSURE_IS_RAY_PORTAL(sc->type)) {
+#ifdef __KERNEL_CUDA_SVM_JIT__
+    if (cached_throughput && throughput_dirty) {
+      INTEGRATOR_STATE_WRITE(state, path, throughput) = *cached_throughput;
+    }
+#endif
     return integrate_surface_ray_portal(kg, state, sd, sc);
   }
 
@@ -689,18 +753,29 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     INTEGRATOR_STATE_WRITE(state, ray, tmin) = 0.0f;
     INTEGRATOR_STATE_WRITE(state, ray, tmax) = FLT_MAX;
 #ifdef __RAY_DIFFERENTIALS__
-    INTEGRATOR_STATE_WRITE(state, ray, dP) = differential_make_compact(sd->dP);
+    if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {
+      INTEGRATOR_STATE_WRITE(state, ray, dP) = differential_make_compact(sd->dP);
 
-    /* Widen ray differences, with same logic as NEE sampling to ensure
-     * both MIS strategies converge to the same result. */
-    const float dD = bsdf_widen_dD(kg, sd->dI, bsdf_avg_roughness_squared);
-    INTEGRATOR_STATE_WRITE(state, ray, dD) = dD;
+      /* Widen ray differences, with same logic as NEE sampling to ensure
+       * both MIS strategies converge to the same result. */
+      const float dD = bsdf_widen_dD(kg, sd->dI, bsdf_avg_roughness_squared);
+      INTEGRATOR_STATE_WRITE(state, ray, dD) = dD;
+    }
 #endif
   }
 
   /* Update throughput. */
   const Spectrum bsdf_weight = bsdf_eval_sum(&bsdf_eval) / bsdf_pdf;
+#ifdef __KERNEL_CUDA_SVM_JIT__
+  if (cached_throughput) {
+    INTEGRATOR_STATE_WRITE(state, path, throughput) = (*cached_throughput) * bsdf_weight;
+  }
+  else {
+    INTEGRATOR_STATE_WRITE(state, path, throughput) *= bsdf_weight;
+  }
+#else
   INTEGRATOR_STATE_WRITE(state, path, throughput) *= bsdf_weight;
+#endif
 
   if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_PASSES) {
 #ifdef __KERNEL_CUDA_SVM_JIT__
@@ -717,10 +792,27 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 
   /* Update path state */
   if (!(label & LABEL_TRANSPARENT)) {
-    const float min_ray_pdf = INTEGRATOR_STATE(state, path, min_ray_pdf);
     INTEGRATOR_STATE_WRITE(state, path, mis_ray_pdf) = mis_pdf;
+#ifdef __KERNEL_CUDA_SVM_JIT__
+    if ((kernel_data.kernel_features &
+         (KERNEL_FEATURE_LIGHT_TREE | KERNEL_FEATURE_DENOISING | KERNEL_FEATURE_SHADOW_LINKING)) ||
+        CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_POINT) || CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SPOT))
+    {
+      INTEGRATOR_STATE_WRITE(state, path, mis_origin_n) = sd->N;
+    }
+    if ((kernel_data.integrator.filter_glossy != FLT_MAX) ||
+        (kernel_data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE))
+    {
+      const float min_ray_pdf = INTEGRATOR_STATE(state, path, min_ray_pdf);
+      if (unguided_bsdf_pdf < min_ray_pdf) {
+        INTEGRATOR_STATE_WRITE(state, path, min_ray_pdf) = unguided_bsdf_pdf;
+      }
+    }
+#else
+    const float min_ray_pdf = INTEGRATOR_STATE(state, path, min_ray_pdf);
     INTEGRATOR_STATE_WRITE(state, path, mis_origin_n) = sd->N;
     INTEGRATOR_STATE_WRITE(state, path, min_ray_pdf) = fminf(unguided_bsdf_pdf, min_ray_pdf);
+#endif
 
 #ifdef __LIGHT_LINKING__
     if (kernel_data.kernel_features & KERNEL_FEATURE_LIGHT_LINKING) {
@@ -931,6 +1023,20 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
     /* After shader evaluation, in case of texture cache miss. */
     guiding_record_surface_segment(kg, state, &sd);
 
+#ifdef __KERNEL_CUDA_SVM_JIT__
+    const bool cache_throughput =
+#  if defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) && __KERNEL_SPEC_HAS_TILED_IMAGES__
+        false;
+#  else
+        !(kernel_data.film.pass_flag & PASS_ANY) && !kernel_data.film.cryptomatte_passes &&
+        !(kernel_data.kernel_features &
+          (KERNEL_FEATURE_AO | KERNEL_FEATURE_NODE_PORTAL | KERNEL_FEATURE_PATH_GUIDING |
+           KERNEL_FEATURE_SHADOW_LINKING | KERNEL_FEATURE_MNEE));
+#  endif
+    Spectrum cached_throughput = zero_spectrum();
+    bool throughput_dirty = false;
+#endif
+
 #ifdef __SUBSURFACE__
     if (path_flag & PATH_RAY_SUBSURFACE) {
       /* When coming from inside subsurface scattering, setup a diffuse
@@ -938,6 +1044,11 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
       subsurface_shader_data_setup(kg, &sd);
       path_flag &= ~PATH_RAY_SUBSURFACE;
       INTEGRATOR_STATE_WRITE(state, path, flag) = path_flag;
+#  ifdef __KERNEL_CUDA_SVM_JIT__
+      if (cache_throughput) {
+        cached_throughput = INTEGRATOR_STATE(state, path, throughput);
+      }
+#  endif
     }
     else
 #endif
@@ -960,8 +1071,27 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
        * throughput by the probability at the right moment.
        *
        * Also ensure we don't do it twice for SSS at both the entry and exit point. */
-      if (integrate_surface_terminate(state, path_flag)) {
-        return LABEL_NONE;
+#ifdef __KERNEL_CUDA_SVM_JIT__
+      if (cache_throughput) {
+        const float continuation_probability =
+            (path_flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) ?
+                0.0f :
+                float(INTEGRATOR_STATE(state, path, continuation_probability));
+        if (continuation_probability == 0.0f) {
+          return LABEL_NONE;
+        }
+        cached_throughput = INTEGRATOR_STATE(state, path, throughput);
+        if (continuation_probability != 1.0f) {
+          cached_throughput /= continuation_probability;
+          throughput_dirty = true;
+        }
+      }
+      else
+#endif
+      {
+        if (integrate_surface_terminate(state, path_flag)) {
+          return LABEL_NONE;
+        }
       }
 
       /* Write render passes. */
@@ -1015,7 +1145,8 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
         ,
         path_visibility,
         path_flag,
-        path_bounce
+        path_bounce,
+        cache_throughput ? &cached_throughput : nullptr
 #endif
     );
 #if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
@@ -1043,7 +1174,11 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
                                                                ,
                                                                path_visibility,
                                                                path_flag,
-                                                               path_bounce
+                                                               path_bounce,
+                                                               cache_throughput ?
+                                                                   &cached_throughput :
+                                                                   nullptr,
+                                                               throughput_dirty
 #endif
     );
 #ifdef __VOLUME__
@@ -1129,7 +1264,20 @@ ccl_device_forceinline void integrator_shade_surface(KernelGlobals kg,
   }
 #endif
 
+#ifdef __KERNEL_CUDA_SVM_JIT__
+#  ifdef __SUBSURFACE__
+  if (continue_path_label & LABEL_SUBSURFACE_SCATTER) {
+    integrator_path_next(state, current_kernel, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE);
+  }
+  else
+#  endif
+  {
+    kernel_assert(INTEGRATOR_STATE(state, ray, tmax) != 0.0f);
+    integrator_path_next(state, current_kernel, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+  }
+#else
   integrator_shade_surface_next_kernel<current_kernel>(state);
+#endif
 }
 
 ccl_device_forceinline void integrator_shade_surface_raytrace(

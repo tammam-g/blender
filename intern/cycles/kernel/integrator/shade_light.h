@@ -16,6 +16,22 @@
 
 CCL_NAMESPACE_BEGIN
 
+#ifndef CUDA_SPEC_NEED_RAY_DIFF
+#  ifdef __KERNEL_SPEC_NEED_RAY_DIFF__
+#    define CUDA_SPEC_NEED_RAY_DIFF ((__KERNEL_SPEC_NEED_RAY_DIFF__) != 0)
+#  else
+#    define CUDA_SPEC_NEED_RAY_DIFF (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_HAS_MOTION_BLUR
+#  ifdef __KERNEL_SPEC_HAS_MOTION_BLUR__
+#    define CUDA_SPEC_HAS_MOTION_BLUR ((__KERNEL_SPEC_HAS_MOTION_BLUR__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_MOTION_BLUR (true)
+#  endif
+#endif
+
 ccl_device_inline ShaderEvalResult integrate_light_forward(
     KernelGlobals kg, IntegratorState state, ccl_global float *ccl_restrict render_buffer)
 {
@@ -27,10 +43,14 @@ ccl_device_inline ShaderEvalResult integrate_light_forward(
 
   const float3 ray_P = INTEGRATOR_STATE(state, ray, P);
   const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
-  const float ray_time = INTEGRATOR_STATE(state, ray, time);
+  const float ray_time = CUDA_SPEC_HAS_MOTION_BLUR ? float(INTEGRATOR_STATE(state, ray, time)) :
+                                                     0.5f;
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
-  const float3 N = INTEGRATOR_STATE(state, path, mis_origin_n);
+  const float3 N = (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_POINT) ||
+                    CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SPOT)) ?
+                       float3(INTEGRATOR_STATE(state, path, mis_origin_n)) :
+                       zero_float3();
 
   /* Advance ray to new start distance. */
   INTEGRATOR_STATE_WRITE(state, ray, tmin) = intersection_t_offset(isect.t);
@@ -174,7 +194,8 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
     if (light_type == LIGHT_BACKGROUND) {
       /* Background light. */
 #ifdef __RAY_DIFFERENTIALS__
-      const float ray_dD = background_light_clamp_dD(kg, ray.dD);
+      const float ray_dD = CUDA_SPEC_NEED_RAY_DIFF ? background_light_clamp_dD(kg, ray.dD) :
+                                                     differential_zero_compact();
 #else
       const float ray_dD = 0.0f;
 #endif
