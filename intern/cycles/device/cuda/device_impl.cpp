@@ -1044,13 +1044,106 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   }
 
   bool has_shadow_terminator_shading = (scene->dscene.objects.data() == nullptr);
-  if (!has_shadow_terminator_shading) {
+  bool has_shadow_terminator_geometry = (scene->dscene.objects.data() == nullptr);
+  if (scene->dscene.objects.data() != nullptr) {
     const KernelObject *kobjects = scene->dscene.objects.data();
     const size_t num_kobjects = scene->dscene.objects.size();
     for (size_t i = 0; i < num_kobjects; i++) {
       if (kobjects[i].shadow_terminator_shading_offset != 1.0f) {
         has_shadow_terminator_shading = true;
+      }
+      if (kobjects[i].shadow_terminator_geometry_offset > 0.0f) {
+        has_shadow_terminator_geometry = true;
+      }
+      if (has_shadow_terminator_shading && has_shadow_terminator_geometry) {
         break;
+      }
+    }
+  }
+
+  uint light_type_mask = 0u;
+  if (scene->dscene.lights.size() > 0) {
+    if (scene->dscene.lights.data() == nullptr) {
+      light_type_mask = ~0u;
+    }
+    else {
+      const KernelLight *klights = scene->dscene.lights.data();
+      const size_t num_klights = scene->dscene.lights.size();
+      for (size_t i = 0; i < num_klights; i++) {
+        const uint t = (uint)klights[i].type;
+        if (t < 32u) {
+          light_type_mask |= (1u << t);
+        }
+      }
+    }
+  }
+
+  bool has_mesh_lights = false;
+  bool has_std_lights = false;
+  bool has_light_tree_mesh = false;
+  bool has_light_tree_distant = false;
+  if (kdata.integrator.use_light_tree) {
+    if (scene->dscene.light_tree_emitters.size() > 0) {
+      if (scene->dscene.light_tree_emitters.data() == nullptr) {
+        has_mesh_lights = true;
+        has_std_lights = true;
+        has_light_tree_mesh = true;
+      }
+      else {
+        const KernelLightTreeEmitter *emitters = scene->dscene.light_tree_emitters.data();
+        const size_t num_emitters = scene->dscene.light_tree_emitters.size();
+        for (size_t i = 0; i < num_emitters; i++) {
+          if (emitters[i].light.id < 0) {
+            has_std_lights = true;
+          }
+          else {
+            has_mesh_lights = true;
+            if (emitters[i].object_id == OBJECT_NONE) {
+              has_light_tree_mesh = true;
+            }
+          }
+        }
+      }
+    }
+    if (scene->dscene.light_tree_nodes.size() > 0) {
+      if (scene->dscene.light_tree_nodes.data() == nullptr) {
+        has_light_tree_distant = true;
+      }
+      else {
+        const KernelLightTreeNode *nodes = scene->dscene.light_tree_nodes.data();
+        const size_t num_nodes = scene->dscene.light_tree_nodes.size();
+        for (size_t i = 0; i < num_nodes; i++) {
+          if (nodes[i].type == LIGHT_TREE_DISTANT) {
+            has_light_tree_distant = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  else {
+    const size_t num_dist = (kdata.integrator.num_distribution > 0) ?
+                                (size_t)kdata.integrator.num_distribution :
+                                0;
+    if (num_dist > 0) {
+      if (scene->dscene.light_distribution.data() == nullptr) {
+        has_mesh_lights = true;
+        has_std_lights = true;
+      }
+      else {
+        const KernelLightDistribution *dist = scene->dscene.light_distribution.data();
+        const size_t n = min(num_dist, scene->dscene.light_distribution.size());
+        for (size_t i = 0; i < n; i++) {
+          if (dist[i].prim >= 0) {
+            has_mesh_lights = true;
+          }
+          else {
+            has_std_lights = true;
+          }
+          if (has_mesh_lights && has_std_lights) {
+            break;
+          }
+        }
       }
     }
   }
@@ -1144,6 +1237,17 @@ void CUDADevice::optimize_for_scene(Scene *scene)
                                   has_anisotropic ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_SHADOW_TERMINATOR_SHADING__ %d\n",
                                   has_shadow_terminator_shading ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_SHADOW_TERMINATOR_GEOMETRY__ %d\n",
+                                  has_shadow_terminator_geometry ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_LIGHT_TYPE_MASK__ %uu\n", light_type_mask);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_MESH_LIGHTS__ %d\n",
+                                  has_mesh_lights ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_STD_LIGHTS__ %d\n",
+                                  has_std_lights ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_LIGHT_TREE_MESH__ %d\n",
+                                  has_light_tree_mesh ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_LIGHT_TREE_DISTANT__ %d\n",
+                                  has_light_tree_distant ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_SPLIT_REFLECT_GGX__ %d\n",
                                   split_reflect_ggx ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_NO_LIGHT_PASSES__ %d\n",
@@ -1466,6 +1570,10 @@ void CUDADevice::optimize_for_scene(Scene *scene)
            << ", thin_film=" << (has_thin_film ? 1 : 0)
            << ", aniso=" << (has_anisotropic ? 1 : 0)
            << ", sterm=" << (has_shadow_terminator_shading ? 1 : 0)
+           << "/" << (has_shadow_terminator_geometry ? 1 : 0)
+           << ", lmask=0x" << std::hex << light_type_mask << std::dec
+           << ", mesh_l=" << (has_mesh_lights ? 1 : 0)
+           << ", std_l=" << (has_std_lights ? 1 : 0)
            << ", split_ggx=" << (split_reflect_ggx ? 1 : 0)
            << ", inline_svm=" << (inline_svm ? 1 : 0) << ", svm_jit=(surf="
            << svm_jit.surface_compiled << "/" << svm_jit.surface_total

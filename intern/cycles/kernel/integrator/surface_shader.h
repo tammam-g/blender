@@ -1176,6 +1176,19 @@ ccl_device bool surface_shader_constant_emission(KernelGlobals kg,
                                                  ccl_private Spectrum *eval)
 {
   const int shader_index = shader & SHADER_MASK;
+#ifdef __KERNEL_CUDA__
+  const ccl_global KernelShader *kshader = &kernel_data_fetch(shaders, shader_index);
+  const int shader_flag = __ldg(&kshader->flags);
+
+  if (shader_flag & SD_HAS_CONSTANT_EMISSION) {
+    const float3 emission_rgb = make_float3(__ldg(&kshader->constant_emission[0]),
+                                            __ldg(&kshader->constant_emission[1]),
+                                            __ldg(&kshader->constant_emission[2]));
+    *eval = rgb_to_spectrum(emission_rgb);
+
+    return true;
+  }
+#else
   const int shader_flag = kernel_data_fetch(shaders, shader_index).flags;
 
   if (shader_flag & SD_HAS_CONSTANT_EMISSION) {
@@ -1187,6 +1200,7 @@ ccl_device bool surface_shader_constant_emission(KernelGlobals kg,
 
     return true;
   }
+#endif
 
   return false;
 }

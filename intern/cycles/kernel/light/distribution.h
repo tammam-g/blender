@@ -26,7 +26,11 @@ ccl_device int light_distribution_sample(KernelGlobals kg, const float rand)
     const int half_len = len >> 1;
     const int middle = first + half_len;
 
+#ifdef __KERNEL_CUDA__
+    if (rand < __ldg(&kernel_data_fetch(light_distribution, middle).totarea)) {
+#else
     if (rand < kernel_data_fetch(light_distribution, middle).totarea) {
+#endif
       len = half_len;
     }
     else {

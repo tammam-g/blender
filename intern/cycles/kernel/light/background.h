@@ -26,6 +26,28 @@ ccl_device_forceinline float background_light_clamp_dD(KernelGlobals kg, const f
   return min(dD, kernel_data.background.map_dD);
 }
 
+ccl_device_forceinline float2 background_cdf_fetch_marginal(KernelGlobals kg, const int idx)
+{
+#ifdef __KERNEL_CUDA__
+  const ::float2 v = __ldg(
+      reinterpret_cast<const ::float2 *>(&kernel_data_fetch(light_background_marginal_cdf, idx)));
+  return make_float2(v.x, v.y);
+#else
+  return kernel_data_fetch(light_background_marginal_cdf, idx);
+#endif
+}
+
+ccl_device_forceinline float2 background_cdf_fetch_conditional(KernelGlobals kg, const int idx)
+{
+#ifdef __KERNEL_CUDA__
+  const ::float2 v = __ldg(reinterpret_cast<const ::float2 *>(
+      &kernel_data_fetch(light_background_conditional_cdf, idx)));
+  return make_float2(v.x, v.y);
+#else
+  return kernel_data_fetch(light_background_conditional_cdf, idx);
+#endif
+}
+
 ccl_device float3 background_map_sample(KernelGlobals kg,
                                         const float2 rand,
                                         ccl_private float *pdf)
@@ -45,7 +67,11 @@ ccl_device float3 background_map_sample(KernelGlobals kg,
     const int step = count >> 1;
     const int middle = first + step;
 
+#ifdef __KERNEL_CUDA__
+    if (__ldg(&kernel_data_fetch(light_background_marginal_cdf, middle).y) < rand.y) {
+#else
     if (kernel_data_fetch(light_background_marginal_cdf, middle).y < rand.y) {
+#endif
       first = middle + 1;
       count -= step + 1;
     }
@@ -57,9 +83,9 @@ ccl_device float3 background_map_sample(KernelGlobals kg,
   const int index_v = max(0, first - 1);
   kernel_assert(index_v >= 0 && index_v < res_y);
 
-  const float2 cdf_v = kernel_data_fetch(light_background_marginal_cdf, index_v);
-  const float2 cdf_next_v = kernel_data_fetch(light_background_marginal_cdf, index_v + 1);
-  const float2 cdf_last_v = kernel_data_fetch(light_background_marginal_cdf, res_y);
+  const float2 cdf_v = background_cdf_fetch_marginal(kg, index_v);
+  const float2 cdf_next_v = background_cdf_fetch_marginal(kg, index_v + 1);
+  const float2 cdf_last_v = background_cdf_fetch_marginal(kg, res_y);
 
   /* importance-sampled V direction */
   const float dv = inverse_lerp(cdf_v.y, cdf_next_v.y, rand.y);
@@ -68,12 +94,17 @@ ccl_device float3 background_map_sample(KernelGlobals kg,
   /* This is basically std::lower_bound as used by PBRT. */
   first = 0;
   count = res_x;
+  const int row_offset = index_v * cdf_width;
   while (count > 0) {
     const int step = count >> 1;
     const int middle = first + step;
 
-    if (kernel_data_fetch(light_background_conditional_cdf, index_v * cdf_width + middle).y <
+#ifdef __KERNEL_CUDA__
+    if (__ldg(&kernel_data_fetch(light_background_conditional_cdf, row_offset + middle).y) <
         rand.x)
+#else
+    if (kernel_data_fetch(light_background_conditional_cdf, row_offset + middle).y < rand.x)
+#endif
     {
       first = middle + 1;
       count -= step + 1;
@@ -86,18 +117,24 @@ ccl_device float3 background_map_sample(KernelGlobals kg,
   const int index_u = max(0, first - 1);
   kernel_assert(index_u >= 0 && index_u < res_x);
 
-  const float2 cdf_u = kernel_data_fetch(light_background_conditional_cdf,
-                                         index_v * cdf_width + index_u);
-  const float2 cdf_next_u = kernel_data_fetch(light_background_conditional_cdf,
-                                              index_v * cdf_width + index_u + 1);
-  const float2 cdf_last_u = kernel_data_fetch(light_background_conditional_cdf,
-                                              index_v * cdf_width + res_x);
+  const float2 cdf_u = background_cdf_fetch_conditional(kg, row_offset + index_u);
+  const float2 cdf_next_u = background_cdf_fetch_conditional(kg, row_offset + index_u + 1);
+  const float2 cdf_last_u = background_cdf_fetch_conditional(kg, row_offset + res_x);
 
   /* importance-sampled U direction */
   const float du = inverse_lerp(cdf_u.y, cdf_next_u.y, rand.x);
   const float u = (index_u + du) / res_x;
 
-  /* compute pdf */
+  /* compute pdf and direction using fused sincosf (avoids duplicate sinf(M_PI_F * v)) */
+#ifdef __KERNEL_CUDA__
+  float sin_theta, cos_pi_v;
+  sincosf(M_PI_F * v, &sin_theta, &cos_pi_v);
+  const float denom = (M_2PI_F * M_PI_F * sin_theta) * cdf_last_u.x * cdf_last_v.x;
+  *pdf = (sin_theta == 0.0f || denom == 0.0f) ? 0.0f : (cdf_u.x * cdf_v.x) / denom;
+  float sin_phi, cos_phi;
+  sincosf(-M_2PI_F * u + M_PI_F, &sin_phi, &cos_phi);
+  return make_float3(sin_theta * cos_phi, sin_theta * sin_phi, -cos_pi_v);
+#else
   const float sin_theta = sinf(M_PI_F * v);
   const float denom = (M_2PI_F * M_PI_F * sin_theta) * cdf_last_u.x * cdf_last_v.x;
 
@@ -110,6 +147,7 @@ ccl_device float3 background_map_sample(KernelGlobals kg,
 
   /* compute direction */
   return equirectangular_to_direction(u, v);
+#endif
 }
 
 /* TODO(sergey): Same as above, after the release we should consider using
@@ -132,9 +170,8 @@ ccl_device float background_map_pdf(KernelGlobals kg, const float3 direction)
   const int index_v = clamp(float_to_int(uv.y * res_y), 0, res_y - 1);
 
   /* pdfs in V direction */
-  const float2 cdf_last_u = kernel_data_fetch(light_background_conditional_cdf,
-                                              index_v * cdf_width + res_x);
-  const float2 cdf_last_v = kernel_data_fetch(light_background_marginal_cdf, res_y);
+  const float2 cdf_last_u = background_cdf_fetch_conditional(kg, index_v * cdf_width + res_x);
+  const float2 cdf_last_v = background_cdf_fetch_marginal(kg, res_y);
 
   const float denom = (M_2PI_F * M_PI_F * sin_theta) * cdf_last_u.x * cdf_last_v.x;
 
@@ -143,9 +180,8 @@ ccl_device float background_map_pdf(KernelGlobals kg, const float3 direction)
   }
 
   /* pdfs in U direction */
-  const float2 cdf_u = kernel_data_fetch(light_background_conditional_cdf,
-                                         index_v * cdf_width + index_u);
-  const float2 cdf_v = kernel_data_fetch(light_background_marginal_cdf, index_v);
+  const float2 cdf_u = background_cdf_fetch_conditional(kg, index_v * cdf_width + index_u);
+  const float2 cdf_v = background_cdf_fetch_marginal(kg, index_v);
 
   return (cdf_u.x * cdf_v.x) / denom;
 }

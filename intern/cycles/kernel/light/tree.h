@@ -27,6 +27,42 @@
 
 CCL_NAMESPACE_BEGIN
 
+#ifndef CUDA_SPEC_LIGHT_TYPE_ACTIVE
+#  ifdef __KERNEL_SPEC_LIGHT_TYPE_MASK__
+#    define CUDA_SPEC_LIGHT_TYPE_ACTIVE(t) ((((__KERNEL_SPEC_LIGHT_TYPE_MASK__) >> (uint)(t)) & 1u) != 0u)
+#  else
+#    define CUDA_SPEC_LIGHT_TYPE_ACTIVE(t) (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_HAS_MESH_LIGHTS
+#  ifdef __KERNEL_SPEC_HAS_MESH_LIGHTS__
+#    define CUDA_SPEC_HAS_MESH_LIGHTS ((__KERNEL_SPEC_HAS_MESH_LIGHTS__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_MESH_LIGHTS (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_HAS_STD_LIGHTS
+#  ifdef __KERNEL_SPEC_HAS_STD_LIGHTS__
+#    define CUDA_SPEC_HAS_STD_LIGHTS ((__KERNEL_SPEC_HAS_STD_LIGHTS__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_STD_LIGHTS (true)
+#  endif
+#endif
+
+#ifdef __KERNEL_SPEC_HAS_LIGHT_TREE_MESH__
+#  define CUDA_SPEC_HAS_LIGHT_TREE_MESH ((__KERNEL_SPEC_HAS_LIGHT_TREE_MESH__) != 0)
+#else
+#  define CUDA_SPEC_HAS_LIGHT_TREE_MESH (true)
+#endif
+
+#ifdef __KERNEL_SPEC_HAS_LIGHT_TREE_DISTANT__
+#  define CUDA_SPEC_HAS_LIGHT_TREE_DISTANT ((__KERNEL_SPEC_HAS_LIGHT_TREE_DISTANT__) != 0)
+#else
+#  define CUDA_SPEC_HAS_LIGHT_TREE_DISTANT (true)
+#endif
+
 /* Cosine of the angle subtended by the smallest enclosing sphere of the node bounding box. */
 ccl_device float light_tree_cos_bound_subtended_angle(const KernelBoundingBox bbox,
                                                       const float3 centroid,
@@ -252,55 +288,84 @@ ccl_device bool compute_emitter_centroid_and_dir(KernelGlobals kg,
                                                  ccl_private float3 tri_vertices[3])
 {
   if (is_light(kemitter)) {
-    const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ~(kemitter->light.id));
-    centroid = klight->co;
+    if constexpr (CUDA_SPEC_HAS_STD_LIGHTS) {
+      const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ~(kemitter->light.id));
+      centroid = klight->co;
 
-    switch (klight->type) {
-      case LIGHT_SPOT:
-        dir = klight->spot.dir;
-        break;
-      case LIGHT_POINT:
-        /* Disk-oriented normal. */
-        dir = safe_normalize(P - centroid);
-        break;
-      case LIGHT_AREA:
-        dir = klight->area.dir;
-        break;
-      case LIGHT_BACKGROUND:
-        /* Arbitrary centroid and direction. */
-        centroid = make_float3(0.0f, 0.0f, 1.0f);
-        dir = make_float3(0.0f, 0.0f, -1.0f);
-        break;
-      case LIGHT_SUN:
-        dir = centroid;
-        break;
-      default:
-        return false;
-    }
-  }
-  else {
-    kernel_assert(is_triangle(kemitter));
-    const int object = kemitter->object_id;
-    triangle_vertices(kg, object, kemitter->triangle.id, tri_vertices);
-    centroid = (tri_vertices[0] + tri_vertices[1] + tri_vertices[2]) * (1.0f / 3.0f);
-
-    const bool is_front_only = (kemitter->triangle.emission_sampling == EMISSION_SAMPLING_FRONT);
-    const bool is_back_only = (kemitter->triangle.emission_sampling == EMISSION_SAMPLING_BACK);
-    if (is_front_only || is_back_only) {
-      dir = safe_normalize(cross(tri_vertices[1] - tri_vertices[0],
-                                 tri_vertices[2] - tri_vertices[0]));
-      if (is_back_only) {
-        dir = -dir;
-      }
-      const uint object_flag = kernel_data_fetch(object_flag, object);
-      if ((object_flag & SD_OBJECT_TRANSFORM_APPLIED) && (object_flag & SD_OBJECT_NEGATIVE_SCALE))
-      {
-        dir = -dir;
+      switch (klight->type) {
+        case LIGHT_SPOT:
+          if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SPOT)) {
+            dir = klight->spot.dir;
+            break;
+          }
+          return false;
+        case LIGHT_POINT:
+          if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_POINT)) {
+            /* Disk-oriented normal. */
+            dir = safe_normalize(P - centroid);
+            break;
+          }
+          return false;
+        case LIGHT_AREA:
+          if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_AREA)) {
+            dir = klight->area.dir;
+            break;
+          }
+          return false;
+        case LIGHT_BACKGROUND:
+          if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_BACKGROUND)) {
+            /* Arbitrary centroid and direction. */
+            centroid = make_float3(0.0f, 0.0f, 1.0f);
+            dir = make_float3(0.0f, 0.0f, -1.0f);
+            break;
+          }
+          return false;
+        case LIGHT_SUN:
+          if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SUN)) {
+            dir = centroid;
+            break;
+          }
+          return false;
+        default:
+          return false;
       }
     }
     else {
-      /* Double-sided: any vector in the plane. */
-      dir = safe_normalize(tri_vertices[0] - tri_vertices[1]);
+      return false;
+    }
+  }
+  else {
+    if constexpr (CUDA_SPEC_HAS_MESH_LIGHTS) {
+      kernel_assert(is_triangle(kemitter));
+      const int object = kemitter->object_id;
+      triangle_vertices(kg, object, kemitter->triangle.id, tri_vertices);
+      centroid = (tri_vertices[0] + tri_vertices[1] + tri_vertices[2]) * (1.0f / 3.0f);
+
+      const bool is_front_only = (kemitter->triangle.emission_sampling == EMISSION_SAMPLING_FRONT);
+      const bool is_back_only = (kemitter->triangle.emission_sampling == EMISSION_SAMPLING_BACK);
+      if (is_front_only || is_back_only) {
+        dir = safe_normalize(cross(tri_vertices[1] - tri_vertices[0],
+                                   tri_vertices[2] - tri_vertices[0]));
+        if (is_back_only) {
+          dir = -dir;
+        }
+#ifdef __KERNEL_CUDA__
+        const uint object_flag = __ldg(&kernel_data_fetch(object_flag, object));
+#else
+        const uint object_flag = kernel_data_fetch(object_flag, object);
+#endif
+        if ((object_flag & SD_OBJECT_TRANSFORM_APPLIED) && (object_flag & SD_OBJECT_NEGATIVE_SCALE))
+        {
+          dir = -dir;
+        }
+      }
+      else {
+        /* Double-sided: any vector in the plane. */
+        dir = safe_normalize(tri_vertices[0] - tri_vertices[1]);
+      }
+    }
+    else {
+      return false;
     }
   }
   return true;
@@ -322,7 +387,7 @@ ccl_device void light_tree_node_importance(const float3 P,
   float cos_theta_u;
   float distance;
   float theta_d;
-  if (knode->type == LIGHT_TREE_DISTANT) {
+  if (CUDA_SPEC_HAS_LIGHT_TREE_DISTANT && knode->type == LIGHT_TREE_DISTANT) {
     point_to_centroid = -bcone.axis;
     cos_theta_u = fast_cosf(bcone.theta_o + bcone.theta_e);
     distance = 1.0f;
@@ -424,13 +489,15 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
   const ccl_global KernelLightTreeEmitter *kemitter = &kernel_data_fetch(light_tree_emitters,
                                                                          emitter_index);
 
-  if (is_mesh(kemitter)) {
-    const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes,
-                                                                     kemitter->mesh.node_id);
+  if constexpr (CUDA_SPEC_HAS_LIGHT_TREE_MESH) {
+    if (is_mesh(kemitter)) {
+      const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes,
+                                                                       kemitter->mesh.node_id);
 
-    light_tree_node_importance<in_volume_segment>(
-        P, N_or_D, t, has_transmission, knode, max_importance, min_importance);
-    return;
+      light_tree_node_importance<in_volume_segment>(
+          P, N_or_D, t, has_transmission, knode, max_importance, min_importance);
+      return;
+    }
   }
 
   KernelBoundingCone bcone;
@@ -468,37 +535,62 @@ ccl_device void light_tree_emitter_importance(KernelGlobals kg,
   bool is_visible;
   float energy = kemitter->energy;
   if (is_triangle(kemitter)) {
-    is_visible = triangle_light_tree_parameters<in_volume_segment>(
-        tri_vertices, centroid, P_c, N_or_D, bcone, cos_theta_u, distance, point_to_centroid);
+    if constexpr (CUDA_SPEC_HAS_MESH_LIGHTS) {
+      is_visible = triangle_light_tree_parameters<in_volume_segment>(
+          tri_vertices, centroid, P_c, N_or_D, bcone, cos_theta_u, distance, point_to_centroid);
+    }
+    else {
+      return;
+    }
   }
   else {
-    kernel_assert(is_light(kemitter));
-    const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ~(kemitter->light.id));
-    switch (klight->type) {
-      /* Function templates only modifies cos_theta_u when in_volume_segment = true. */
-      case LIGHT_SPOT:
-        is_visible = spot_light_tree_parameters<in_volume_segment>(
-            klight, centroid, P_c, bcone, cos_theta_u, distance, point_to_centroid, energy);
-        break;
-      case LIGHT_POINT:
-        is_visible = point_light_tree_parameters<in_volume_segment>(
-            klight, centroid, P_c, cos_theta_u, distance, point_to_centroid);
-        bcone.theta_o = 0.0f;
-        break;
-      case LIGHT_AREA:
-        is_visible = area_light_tree_parameters<in_volume_segment>(
-            klight, centroid, P_c, N_or_D, bcone.axis, cos_theta_u, distance, point_to_centroid);
-        break;
-      case LIGHT_BACKGROUND:
-        is_visible = background_light_tree_parameters<in_volume_segment>(
-            centroid, t, cos_theta_u, distance, point_to_centroid, theta_d);
-        break;
-      case LIGHT_SUN:
-        is_visible = sun_light_tree_parameters<in_volume_segment>(
-            centroid, bcone.theta_e, t, cos_theta_u, distance, point_to_centroid, theta_d);
-        break;
-      default:
-        return;
+    if constexpr (CUDA_SPEC_HAS_STD_LIGHTS) {
+      kernel_assert(is_light(kemitter));
+      const ccl_global KernelLight *klight = &kernel_data_fetch(lights, ~(kemitter->light.id));
+      switch (klight->type) {
+        /* Function templates only modifies cos_theta_u when in_volume_segment = true. */
+        case LIGHT_SPOT:
+          if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SPOT)) {
+            is_visible = spot_light_tree_parameters<in_volume_segment>(
+                klight, centroid, P_c, bcone, cos_theta_u, distance, point_to_centroid, energy);
+            break;
+          }
+          return;
+        case LIGHT_POINT:
+          if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_POINT)) {
+            is_visible = point_light_tree_parameters<in_volume_segment>(
+                klight, centroid, P_c, cos_theta_u, distance, point_to_centroid);
+            bcone.theta_o = 0.0f;
+            break;
+          }
+          return;
+        case LIGHT_AREA:
+          if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_AREA)) {
+            is_visible = area_light_tree_parameters<in_volume_segment>(
+                klight, centroid, P_c, N_or_D, bcone.axis, cos_theta_u, distance, point_to_centroid);
+            break;
+          }
+          return;
+        case LIGHT_BACKGROUND:
+          if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_BACKGROUND)) {
+            is_visible = background_light_tree_parameters<in_volume_segment>(
+                centroid, t, cos_theta_u, distance, point_to_centroid, theta_d);
+            break;
+          }
+          return;
+        case LIGHT_SUN:
+          if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SUN)) {
+            is_visible = sun_light_tree_parameters<in_volume_segment>(
+                centroid, bcone.theta_e, t, cos_theta_u, distance, point_to_centroid, theta_d);
+            break;
+          }
+          return;
+        default:
+          return;
+      }
+    }
+    else {
+      return;
     }
   }
 
@@ -684,19 +776,21 @@ ccl_device int light_tree_cluster_select_emitter(KernelGlobals kg,
   *pdf_factor *= 0.5f * (selected_importance[0] / total_importance[0] +
                          selected_importance[1] / total_importance[1]);
 
-  const ccl_global KernelLightTreeEmitter *kemitter = &kernel_data_fetch(light_tree_emitters,
-                                                                         selected_index);
+  if constexpr (CUDA_SPEC_HAS_LIGHT_TREE_MESH) {
+    const ccl_global KernelLightTreeEmitter *kemitter = &kernel_data_fetch(light_tree_emitters,
+                                                                           selected_index);
 
-  if (is_mesh(kemitter)) {
-    /* Transform ray from world to local space. */
-    light_tree_to_local_space<in_volume_segment>(kg, kemitter->mesh.object_id, P, N_or_D, t);
+    if (is_mesh(kemitter)) {
+      /* Transform ray from world to local space. */
+      light_tree_to_local_space<in_volume_segment>(kg, kemitter->mesh.object_id, P, N_or_D, t);
 
-    *node_index = kemitter->mesh.node_id;
-    const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes,
-                                                                     *node_index);
-    if (knode->type == LIGHT_TREE_INSTANCE) {
-      /* Switch to the node with the subtree. */
-      *node_index = knode->instance.reference;
+      *node_index = kemitter->mesh.node_id;
+      const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes,
+                                                                       *node_index);
+      if (knode->type == LIGHT_TREE_INSTANCE) {
+        /* Switch to the node with the subtree. */
+        *node_index = knode->instance.reference;
+      }
     }
   }
 
@@ -954,13 +1048,17 @@ ccl_device float light_tree_pdf(KernelGlobals kg,
                                 const uint emitter_id,
                                 const int object_receiver)
 {
-  if (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER) {
+#ifdef __VOLUME__
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) &&
+      (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER))
+  {
     const float3 D_times_t = N;
     const float3 D = normalize(D_times_t);
     P = P - D_times_t;
     return light_tree_pdf<true>(
         kg, P, D, dt, path_flag, emitter_object, emitter_id, object_receiver);
   }
+#endif
 
   return light_tree_pdf<false>(
       kg, P, N, 0.0f, path_flag, emitter_object, emitter_id, object_receiver);

@@ -20,6 +20,24 @@
 
 CCL_NAMESPACE_BEGIN
 
+#ifdef __KERNEL_SPEC_LIGHT_TYPE_MASK__
+#  define CUDA_SPEC_LIGHT_TYPE_ACTIVE(t) ((((__KERNEL_SPEC_LIGHT_TYPE_MASK__) >> (uint)(t)) & 1u) != 0u)
+#else
+#  define CUDA_SPEC_LIGHT_TYPE_ACTIVE(t) (true)
+#endif
+
+#ifdef __KERNEL_SPEC_HAS_MESH_LIGHTS__
+#  define CUDA_SPEC_HAS_MESH_LIGHTS ((__KERNEL_SPEC_HAS_MESH_LIGHTS__) != 0)
+#else
+#  define CUDA_SPEC_HAS_MESH_LIGHTS (true)
+#endif
+
+#ifdef __KERNEL_SPEC_HAS_STD_LIGHTS__
+#  define CUDA_SPEC_HAS_STD_LIGHTS ((__KERNEL_SPEC_HAS_STD_LIGHTS__) != 0)
+#else
+#  define CUDA_SPEC_HAS_STD_LIGHTS (true)
+#endif
+
 /* Light info. */
 
 ccl_device_inline bool light_select_reached_max_bounces(KernelGlobals kg,
@@ -117,33 +135,58 @@ ccl_device_inline bool light_sample(KernelGlobals kg,
   }
 
   if (type == LIGHT_SUN) {
-    if (!sun_light_sample(klight, rand, ls)) {
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SUN)) {
+      if (!sun_light_sample(klight, rand, ls)) {
+        return false;
+      }
+    }
+    else {
       return false;
     }
   }
   else if (type == LIGHT_BACKGROUND) {
-    /* infinite area light (e.g. light dome or env light) */
-    const float3 D = -background_light_sample(kg, P, rand, &ls->pdf);
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_BACKGROUND)) {
+      /* infinite area light (e.g. light dome or env light) */
+      const float3 D = -background_light_sample(kg, P, rand, &ls->pdf);
 
-    ls->P = D;
-    ls->Ng = D;
-    ls->D = -D;
-    ls->t = FLT_MAX;
-    ls->eval_fac = 1.0f;
+      ls->P = D;
+      ls->Ng = D;
+      ls->D = -D;
+      ls->t = FLT_MAX;
+      ls->eval_fac = 1.0f;
+    }
+    else {
+      return false;
+    }
   }
   else if (type == LIGHT_SPOT) {
-    if (!spot_light_sample<in_volume_segment>(kg, klight, rand, P, N, runtime_flags, ls)) {
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SPOT)) {
+      if (!spot_light_sample<in_volume_segment>(kg, klight, rand, P, N, runtime_flags, ls)) {
+        return false;
+      }
+    }
+    else {
       return false;
     }
   }
   else if (type == LIGHT_POINT) {
-    if (!point_light_sample(klight, rand, P, N, runtime_flags, ls)) {
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_POINT)) {
+      if (!point_light_sample(klight, rand, P, N, runtime_flags, ls)) {
+        return false;
+      }
+    }
+    else {
       return false;
     }
   }
   else {
     /* area light */
-    if (!area_light_sample<in_volume_segment>(klight, rand, P, ls)) {
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_AREA)) {
+      if (!area_light_sample<in_volume_segment>(klight, rand, P, ls)) {
+        return false;
+      }
+    }
+    else {
       return false;
     }
   }
@@ -195,28 +238,38 @@ ccl_device bool light_sample(KernelGlobals kg,
   }
 
   if (prim >= 0) {
-    /* Mesh light. */
+    if constexpr (CUDA_SPEC_HAS_MESH_LIGHTS) {
+      /* Mesh light. */
 
-    /* Exclude synthetic meshes from shadow catcher pass. */
-    if ((path_flag & PATH_RAY_SHADOW_CATCHER_PASS) &&
-        !(kernel_data_fetch(object_flag, object_id) & SD_OBJECT_SHADOW_CATCHER))
-    {
+      /* Exclude synthetic meshes from shadow catcher pass. */
+      if ((path_flag & PATH_RAY_SHADOW_CATCHER_PASS) &&
+          !(kernel_data_fetch(object_flag, object_id) & SD_OBJECT_SHADOW_CATCHER))
+      {
+        return false;
+      }
+
+      if (!triangle_light_sample<in_volume_segment>(kg, prim, object_id, rand, time, ls, P)) {
+        return false;
+      }
+      ls->shader |= visibility_flag;
+    }
+    else {
       return false;
     }
-
-    if (!triangle_light_sample<in_volume_segment>(kg, prim, object_id, rand, time, ls, P)) {
-      return false;
-    }
-    ls->shader |= visibility_flag;
   }
   else {
-    const int light = ~prim;
+    if constexpr (CUDA_SPEC_HAS_STD_LIGHTS) {
+      const int light = ~prim;
 
-    if (UNLIKELY(light_select_reached_max_bounces(kg, light, bounce))) {
-      return false;
+      if (UNLIKELY(light_select_reached_max_bounces(kg, light, bounce))) {
+        return false;
+      }
+
+      if (!light_sample<in_volume_segment>(kg, light, rand, P, N, runtime_flags, path_flag, ls)) {
+        return false;
+      }
     }
-
-    if (!light_sample<in_volume_segment>(kg, light, rand, P, N, runtime_flags, path_flag, ls)) {
+    else {
       return false;
     }
   }
@@ -445,13 +498,19 @@ light_eval_from_intersection(KernelGlobals kg,
   const LightType type = (LightType)klight->type;
 
   if (type == LIGHT_SPOT) {
-    return spot_light_eval_from_intersection(kg, klight, ray_P, ray_D, isect->t, N, path_flag);
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SPOT)) {
+      return spot_light_eval_from_intersection(kg, klight, ray_P, ray_D, isect->t, N, path_flag);
+    }
   }
   if (type == LIGHT_POINT) {
-    return point_light_eval_from_intersection(klight, ray_P, ray_D, isect->t, N, path_flag);
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_POINT)) {
+      return point_light_eval_from_intersection(klight, ray_P, ray_D, isect->t, N, path_flag);
+    }
   }
   if (type == LIGHT_AREA) {
-    return area_light_eval_from_intersection(klight, ray_P, ray_D, isect->t);
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_AREA)) {
+      return area_light_eval_from_intersection(klight, ray_P, ray_D, isect->t);
+    }
   }
 
   kernel_assert(!"Invalid lamp type in light_eval_from_intersection");
@@ -469,21 +528,29 @@ ccl_device void light_normal_uv_from_position(KernelGlobals kg,
   const LightType type = (LightType)klight->type;
 
   if (type == LIGHT_SPOT) {
-    Ng = (klight->spot.is_sphere) ? normalize(P - klight->co) : -D;
-    const float3 local_ray = spot_light_to_local(kg, klight, -D);
-    uv = spot_light_uv(local_ray, klight->spot.half_cot_half_spot_angle);
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SPOT)) {
+      Ng = (klight->spot.is_sphere) ? normalize(P - klight->co) : -D;
+      const float3 local_ray = spot_light_to_local(kg, klight, -D);
+      uv = spot_light_uv(local_ray, klight->spot.half_cot_half_spot_angle);
+    }
   }
   else if (type == LIGHT_POINT) {
-    Ng = (klight->spot.is_sphere) ? normalize(P - klight->co) : -D;
-    uv = point_light_uv(kg, klight, Ng);
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_POINT)) {
+      Ng = (klight->spot.is_sphere) ? normalize(P - klight->co) : -D;
+      uv = point_light_uv(kg, klight, Ng);
+    }
   }
   else if (type == LIGHT_AREA) {
-    Ng = klight->area.dir;
-    uv = area_light_uv(klight, P);
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_AREA)) {
+      Ng = klight->area.dir;
+      uv = area_light_uv(klight, P);
+    }
   }
   else if (type == LIGHT_SUN) {
-    Ng = -D;
-    uv = sun_light_uv(kg, klight, D);
+    if constexpr (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_SUN)) {
+      Ng = -D;
+      uv = sun_light_uv(kg, klight, D);
+    }
   }
   else {
     kernel_assert(0);

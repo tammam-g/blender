@@ -20,6 +20,12 @@
 
 CCL_NAMESPACE_BEGIN
 
+#ifdef __KERNEL_SPEC_SHADOW_TERMINATOR_GEOMETRY__
+#  define CUDA_SPEC_SHADOW_TERMINATOR_GEOMETRY ((__KERNEL_SPEC_SHADOW_TERMINATOR_GEOMETRY__) != 0)
+#else
+#  define CUDA_SPEC_SHADOW_TERMINATOR_GEOMETRY (true)
+#endif
+
 /* Evaluate constant factors for a direct light sample. */
 ccl_device bool light_sample_shader_eval_nee_constant(KernelGlobals kg,
                                                       const int shader_id,
@@ -32,8 +38,13 @@ ccl_device bool light_sample_shader_eval_nee_constant(KernelGlobals kg,
 
   if (is_light) {
     const ccl_global KernelLight *klight = &kernel_data_fetch(lights, prim);
+#ifdef __KERNEL_CUDA__
+    eval *= rgb_to_spectrum(make_float3(
+        __ldg(&klight->strength[0]), __ldg(&klight->strength[1]), __ldg(&klight->strength[2])));
+#else
     eval *= rgb_to_spectrum(
         make_float3(klight->strength[0], klight->strength[1], klight->strength[2]));
+#endif
   }
 
   return is_constant;
@@ -229,32 +240,39 @@ ccl_device_inline float3 shadow_ray_offset(KernelGlobals kg,
 {
   float3 P = sd->P;
 
-  if ((sd->type & PRIMITIVE_TRIANGLE) && (sd->shader & SHADER_SMOOTH_NORMAL)) {
-    const float offset_cutoff =
-        kernel_data_fetch(objects, sd->object).shadow_terminator_geometry_offset;
-    /* Do ray offset (heavy stuff) only for close to be terminated triangles:
-     * offset_cutoff = 0.1f means that 10-20% of rays will be affected. Also
-     * make a smooth transition near the threshold. */
-    if (offset_cutoff > 0.0f) {
-      float NL = dot(sd->N, L);
-      const bool transmit = (NL < 0.0f);
-      if (NL < 0) {
-        NL = -NL;
-      }
+  if constexpr (CUDA_SPEC_SHADOW_TERMINATOR_GEOMETRY) {
+    if ((sd->type & PRIMITIVE_TRIANGLE) && (sd->shader & SHADER_SMOOTH_NORMAL)) {
+#ifdef __KERNEL_CUDA__
+      const float offset_cutoff = __ldg(
+          &kernel_data_fetch(objects, sd->object).shadow_terminator_geometry_offset);
+#else
+      const float offset_cutoff =
+          kernel_data_fetch(objects, sd->object).shadow_terminator_geometry_offset;
+#endif
+      /* Do ray offset (heavy stuff) only for close to be terminated triangles:
+       * offset_cutoff = 0.1f means that 10-20% of rays will be affected. Also
+       * make a smooth transition near the threshold. */
+      if (offset_cutoff > 0.0f) {
+        float NL = dot(sd->N, L);
+        const bool transmit = (NL < 0.0f);
+        if (NL < 0) {
+          NL = -NL;
+        }
 
-      const float3 Ng = (transmit ? -sd->Ng : sd->Ng);
-      const float NgL = dot(Ng, L);
+        const float3 Ng = (transmit ? -sd->Ng : sd->Ng);
+        const float NgL = dot(Ng, L);
 
-      const float offset_amount = (NL < offset_cutoff) ?
-                                      clamp(2.0f - (NgL + NL) / offset_cutoff, 0.0f, 1.0f) :
-                                      clamp(1.0f - NgL / offset_cutoff, 0.0f, 1.0f);
+        const float offset_amount = (NL < offset_cutoff) ?
+                                        clamp(2.0f - (NgL + NL) / offset_cutoff, 0.0f, 1.0f) :
+                                        clamp(1.0f - NgL / offset_cutoff, 0.0f, 1.0f);
 
-      if (offset_amount > 0.0f) {
-        P += shadow_ray_smooth_surface_offset(kg, sd, Ng) * offset_amount;
+        if (offset_amount > 0.0f) {
+          P += shadow_ray_smooth_surface_offset(kg, sd, Ng) * offset_amount;
 
-        /* Only skip self intersections if light direction and geometric normal point in the same
-         * direction, otherwise we're meant to hit this surface. */
-        *r_skip_self = (NgL > 0.0f);
+          /* Only skip self intersections if light direction and geometric normal point in the same
+           * direction, otherwise we're meant to hit this surface. */
+          *r_skip_self = (NgL > 0.0f);
+        }
       }
     }
   }
@@ -495,10 +513,17 @@ ccl_device_inline float light_sample_mis_weight_forward_surface(
     const float dt = INTEGRATOR_STATE(state, ray, previous_dt);
     const float3 N = INTEGRATOR_STATE(state, path, mis_origin_n);
 
+#ifdef __KERNEL_CUDA__
+    const uint lookup_offset = __ldg(&kernel_data_fetch(object_lookup_offset, sd->object));
+    const uint prim_offset = __ldg(&kernel_data_fetch(object_prim_offset, sd->object));
+    const uint triangle = __ldg(
+        &kernel_data_fetch(triangle_to_tree, sd->prim - prim_offset + lookup_offset));
+#else
     const uint lookup_offset = kernel_data_fetch(object_lookup_offset, sd->object);
     const uint prim_offset = kernel_data_fetch(object_prim_offset, sd->object);
     const uint triangle = kernel_data_fetch(triangle_to_tree,
                                             sd->prim - prim_offset + lookup_offset);
+#endif
 
     pdf *= light_tree_pdf(kg,
                           ray_P,
