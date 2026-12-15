@@ -161,8 +161,8 @@ ccl_device ShaderEvalResult integrate_light_nee(KernelGlobals kg, IntegratorShad
   float3 eval = zero_spectrum();
   bool is_background = false;
 
-  /* Setup shader data */
-  ShaderDataCausticsStorage emission_sd_storage;
+  /* Setup shader data (light NEE sets PATH_RAY_EMISSION -> max_closures = 0). */
+  ShaderDataTinyStorage emission_sd_storage;
   ccl_private ShaderData *emission_sd = AS_SHADER_DATA(&emission_sd_storage);
 
   PROFILING_INIT_FOR_SHADER(kg, PROFILING_SHADE_LIGHT_SETUP);
