@@ -36,7 +36,11 @@ ccl_device_inline AttributeDescriptor attribute_not_found()
 
 ccl_device_inline uint object_attribute_map_offset(KernelGlobals kg, const int object)
 {
+#ifdef __KERNEL_CUDA__
+  return __ldg(&kernel_data_fetch(objects, object).attribute_map_offset);
+#else
   return kernel_data_fetch(objects, object).attribute_map_offset;
+#endif
 }
 
 ccl_device bool find_attr_offset(const ccl_global AttributeMap *attributes_map,
@@ -44,6 +48,25 @@ ccl_device bool find_attr_offset(const ccl_global AttributeMap *attributes_map,
                                  const uint64_t id)
 {
   /* For SVM, find attribute by unique id. */
+#ifdef __KERNEL_CUDA__
+  while (true) {
+    const uint64_t map_id = __ldg(
+        reinterpret_cast<const unsigned long long *>(&attributes_map[attr_offset].id));
+    if (map_id == id) {
+      return true;
+    }
+    if (UNLIKELY(map_id == ATTR_STD_NONE)) {
+      if (UNLIKELY(__ldg(&attributes_map[attr_offset].element) == 0)) {
+        return false;
+      }
+      /* Chain jump to a different part of the table. */
+      attr_offset = __ldg(&attributes_map[attr_offset].offset);
+    }
+    else {
+      attr_offset += ATTR_PRIM_TYPES;
+    }
+  }
+#else
   AttributeMap attr_map = attributes_map[attr_offset];
 
   while (attr_map.id != id) {
@@ -61,6 +84,7 @@ ccl_device bool find_attr_offset(const ccl_global AttributeMap *attributes_map,
   }
 
   return true;
+#endif
 }
 
 ccl_device_inline AttributeDescriptor find_attribute(const ccl_global AttributeMap *attributes_map,
@@ -72,6 +96,23 @@ ccl_device_inline AttributeDescriptor find_attribute(const ccl_global AttributeM
     return attribute_not_found();
   }
 
+#ifdef __KERNEL_CUDA__
+  const uint16_t map_element = __ldg(&attributes_map[attr_offset].element);
+  const int map_offset = __ldg(&attributes_map[attr_offset].offset);
+  const uint8_t map_type = __ldg(&attributes_map[attr_offset].type);
+
+  AttributeDescriptor desc;
+  desc.element = (AttributeElement)map_element;
+
+  if (prim == PRIM_NONE &&
+      !(desc.element & (ATTR_ELEMENT_MESH | ATTR_ELEMENT_VOXEL | ATTR_ELEMENT_OBJECT)))
+  {
+    return attribute_not_found();
+  }
+
+  desc.offset = (map_element == ATTR_ELEMENT_NONE) ? (int)ATTR_STD_NOT_FOUND : map_offset;
+  desc.type = (NodeAttributeType)map_type;
+#else
   const AttributeMap attr_map = attributes_map[attr_offset];
 
   AttributeDescriptor desc;
@@ -87,6 +128,7 @@ ccl_device_inline AttributeDescriptor find_attribute(const ccl_global AttributeM
   desc.offset = (attr_map.element == ATTR_ELEMENT_NONE) ? (int)ATTR_STD_NOT_FOUND :
                                                           attr_map.offset;
   desc.type = (NodeAttributeType)attr_map.type;
+#endif
 
   return desc;
 }
@@ -119,14 +161,22 @@ ccl_device_template_spec float attribute_data_fetch(KernelGlobals kg,
                                                     AttributeElement /*element*/,
                                                     int offset)
 {
+#ifdef __KERNEL_CUDA__
+  return __ldg(&kernel_data_fetch(attributes_float, offset));
+#else
   return kernel_data_fetch(attributes_float, offset);
+#endif
 }
 
 ccl_device_template_spec float2 attribute_data_fetch(KernelGlobals kg,
                                                      AttributeElement /*element*/,
                                                      int offset)
 {
+#ifdef __KERNEL_CUDA__
+  return __ldg(&kernel_data_fetch(attributes_float2, offset));
+#else
   return kernel_data_fetch(attributes_float2, offset);
+#endif
 }
 
 ccl_device_template_spec float3 attribute_data_fetch(KernelGlobals kg,
@@ -134,10 +184,20 @@ ccl_device_template_spec float3 attribute_data_fetch(KernelGlobals kg,
                                                      int offset)
 {
   if (element & ATTR_ELEMENT_IS_NORMAL) {
+#ifdef __KERNEL_CUDA__
+    packed_normal normal;
+    normal.value = __ldg(&kernel_data_fetch(attributes_normal, offset).value);
+#else
     const packed_normal normal = kernel_data_fetch(attributes_normal, offset);
+#endif
     return normal.decode();
   }
+#ifdef __KERNEL_CUDA__
+  const ccl_global packed_float3 *p = &kernel_data_fetch(attributes_float3, offset);
+  return make_float3(__ldg(&p->x), __ldg(&p->y), __ldg(&p->z));
+#else
   return kernel_data_fetch(attributes_float3, offset);
+#endif
 }
 
 ccl_device_template_spec float4 attribute_data_fetch(KernelGlobals kg,
@@ -145,16 +205,30 @@ ccl_device_template_spec float4 attribute_data_fetch(KernelGlobals kg,
                                                      int offset)
 {
   if (element & ATTR_ELEMENT_IS_BYTE) {
+#ifdef __KERNEL_CUDA__
+    const float4 rec709 = color_srgb_to_linear_v4(
+        color_uchar4_to_float4(__ldg(&kernel_data_fetch(attributes_uchar4, offset))));
+#else
     const float4 rec709 = color_srgb_to_linear_v4(
         color_uchar4_to_float4(kernel_data_fetch(attributes_uchar4, offset)));
+#endif
     return make_float4(rec709_to_rgb(kg, make_float3(rec709)), rec709.w);
   }
+#ifdef __KERNEL_CUDA__
+  return __ldg(&kernel_data_fetch(attributes_float4, offset));
+#else
   return kernel_data_fetch(attributes_float4, offset);
+#endif
 }
 
 ccl_device_inline float3 attribute_data_fetch_normal(KernelGlobals kg, int offset)
 {
+#ifdef __KERNEL_CUDA__
+  packed_normal normal;
+  normal.value = __ldg(&kernel_data_fetch(attributes_normal, offset).value);
+#else
   const packed_normal normal = kernel_data_fetch(attributes_normal, offset);
+#endif
   return normal.decode();
 }
 

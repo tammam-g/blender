@@ -102,11 +102,25 @@ ccl_device_inline void triangle_vertices(KernelGlobals kg,
                                          const int prim,
                                          float3 P[3])
 {
+#ifdef __KERNEL_CUDA__
+  const int position_offset = __ldg(&kernel_data_fetch(objects, object).position_offset);
+  const ccl_global packed_uint3 *vi = &kernel_data_fetch(tri_vindex, prim);
+  const uint i0 = __ldg(&vi->x);
+  const uint i1 = __ldg(&vi->y);
+  const uint i2 = __ldg(&vi->z);
+  const ccl_global packed_float3 *v0 = &kernel_data_fetch(tri_verts, position_offset + i0);
+  const ccl_global packed_float3 *v1 = &kernel_data_fetch(tri_verts, position_offset + i1);
+  const ccl_global packed_float3 *v2 = &kernel_data_fetch(tri_verts, position_offset + i2);
+  P[0] = make_float3(__ldg(&v0->x), __ldg(&v0->y), __ldg(&v0->z));
+  P[1] = make_float3(__ldg(&v1->x), __ldg(&v1->y), __ldg(&v1->z));
+  P[2] = make_float3(__ldg(&v2->x), __ldg(&v2->y), __ldg(&v2->z));
+#else
   const int position_offset = kernel_data_fetch(objects, object).position_offset;
   const uint3 tri_vindex = kernel_data_fetch(tri_vindex, prim);
   P[0] = kernel_data_fetch(tri_verts, position_offset + tri_vindex.x);
   P[1] = kernel_data_fetch(tri_verts, position_offset + tri_vindex.y);
   P[2] = kernel_data_fetch(tri_verts, position_offset + tri_vindex.z);
+#endif
 }
 
 /* Triangle vertex locations and vertex normals */

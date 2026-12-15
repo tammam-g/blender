@@ -60,7 +60,11 @@ ccl_device_inline
   sd->ray_length = isect->t;
   sd->type = isect->type;
   sd->object = isect->object;
+#ifdef __KERNEL_CUDA__
+  sd->object_flag = __ldg(&kernel_data_fetch(object_flag, sd->object));
+#else
   sd->object_flag = kernel_data_fetch(object_flag, sd->object);
+#endif
   sd->prim = isect->prim;
   sd->runtime_flag = 0;
   sd->shader_flag = 0;
@@ -112,7 +116,11 @@ ccl_device_inline
     }
   }
 
+#ifdef __KERNEL_CUDA__
+  sd->shader_flag = __ldg(&kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags);
+#else
   sd->shader_flag = kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags;
+#endif
 
   /* backfacing test */
   const bool backfacing = (dot(sd->Ng, sd->wi) < 0.0f);
@@ -177,7 +185,11 @@ ccl_device_inline void shader_setup_from_sample(KernelGlobals kg,
   sd->time = time;
   sd->ray_length = t;
   sd->runtime_flag = 0;
+#ifdef __KERNEL_CUDA__
+  sd->shader_flag = __ldg(&kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags);
+#else
   sd->shader_flag = kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags;
+#endif
   sd->object_flag = 0;
   if (sd->object != OBJECT_NONE) {
     sd->object_flag |= kernel_data_fetch(object_flag, sd->object);
@@ -324,7 +336,11 @@ ccl_device void shader_setup_from_curve(KernelGlobals kg,
   /* Shader */
   sd->shader = kernel_data_fetch(curves, prim).shader_id;
   sd->runtime_flag = 0;
+#ifdef __KERNEL_CUDA__
+  sd->shader_flag = __ldg(&kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags);
+#else
   sd->shader_flag = kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags;
+#endif
 
   /* Object */
   sd->object = object;
@@ -404,7 +420,11 @@ ccl_device_inline void shader_setup_from_background(KernelGlobals kg,
   sd->wi = -ray_D;
   sd->shader = kernel_data.background.surface_shader;
   sd->runtime_flag = 0;
+#ifdef __KERNEL_CUDA__
+  sd->shader_flag = __ldg(&kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags);
+#else
   sd->shader_flag = kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags;
+#endif
   sd->object_flag = 0;
   sd->time = ray_time;
   sd->ray_length = FLT_MAX;

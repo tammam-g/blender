@@ -34,10 +34,21 @@ ccl_device_inline Transform object_fetch_transform(KernelGlobals kg,
                                                    const int object,
                                                    enum ObjectTransform type)
 {
+#ifdef __KERNEL_CUDA__
+  const ccl_global Transform *p = (type == OBJECT_INVERSE_TRANSFORM) ?
+                                      &kernel_data_fetch(objects, object).itfm :
+                                      &kernel_data_fetch(objects, object).tfm;
+  Transform t;
+  t.x = __ldg(&p->x);
+  t.y = __ldg(&p->y);
+  t.z = __ldg(&p->z);
+  return t;
+#else
   if (type == OBJECT_INVERSE_TRANSFORM) {
     return kernel_data_fetch(objects, object).itfm;
   }
   return kernel_data_fetch(objects, object).tfm;
+#endif
 }
 
 /* Object to world space transformation for motion vectors */

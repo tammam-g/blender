@@ -46,6 +46,35 @@ ccl_device_forceinline float sobol_burley(uint rev_bit_index,
      * dimensions for padding, and dimension 0 is reused the most. */
     result = reverse_integer_bits(rev_bit_index);
   }
+  else if (dimension == 1) {
+    /* Bit-exact branchless GF(2) Pascal-triangle butterfly for Sobol dimension 1
+     * (replaces divergent loop + constant-cache replays). */
+    uint x = reverse_integer_bits(rev_bit_index);
+    x ^= (x >> 1) & 0x55555555u;
+    x ^= (x >> 2) & 0x33333333u;
+    x ^= (x >> 4) & 0x0f0f0f0fu;
+    x ^= (x >> 8) & 0x00ff00ffu;
+    x ^= (x >> 16);
+    result = x;
+  }
+  else if (dimension == 2) {
+    /* Bit-exact branchless GF(2) butterfly for Sobol dimension 2 (T2 = T1 * P). */
+    uint x = reverse_integer_bits(rev_bit_index);
+    x ^= (x >> 8) & 0x00ff0000u;
+    x ^= (x >> 8) & 0x0000ff00u;
+    x ^= (x >> 4) & 0x0f000f00u;
+    x ^= (x >> 4) & 0x00f000f0u;
+    x ^= (x >> 2) & 0x30303030u;
+    x ^= (x >> 2) & 0x0c0c0c0cu;
+    x ^= (x >> 1) & 0x44444444u;
+    x ^= (x >> 1) & 0x22222222u;
+    x ^= (x >> 1) & 0x55555555u;
+    x ^= (x >> 2) & 0x33333333u;
+    x ^= (x >> 4) & 0x0f0f0f0fu;
+    x ^= (x >> 8) & 0x00ff00ffu;
+    x ^= (x >> 16);
+    result = x;
+  }
   else {
     uint i = 0;
     while (rev_bit_index != 0) {

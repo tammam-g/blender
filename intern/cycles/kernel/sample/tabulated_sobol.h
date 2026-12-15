@@ -30,7 +30,7 @@ ccl_device uint tabulated_sobol_shuffled_sample_index(KernelGlobals kg,
                                                        hash_wang_seeded_uint(dimension, seed));
   sample = (sample & ~sample_mask) | (sample_shuffled & sample_mask);
 
-  return ((pattern_i * sample_count) + sample) % (sample_count * NUM_TAB_SOBOL_PATTERNS);
+  return ((pattern_i * sample_count) + sample) & (sample_count * NUM_TAB_SOBOL_PATTERNS - 1);
 }
 
 ccl_device float tabulated_sobol_sample_1D(KernelGlobals kg,
@@ -48,7 +48,11 @@ ccl_device float tabulated_sobol_sample_1D(KernelGlobals kg,
 
   /* Fetch the sample. */
   const uint index = tabulated_sobol_shuffled_sample_index(kg, sample, dimension, seed);
+#ifdef __KERNEL_CUDA__
+  float x = __ldg(&kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS));
+#else
   float x = kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS);
+#endif
 
   /* Do limited Cranley-Patterson rotation when using scrambling distance. */
   if (kernel_data.integrator.scrambling_distance < 1.0f) {
@@ -76,8 +80,15 @@ ccl_device float2 tabulated_sobol_sample_2D(KernelGlobals kg,
 
   /* Fetch the sample. */
   const uint index = tabulated_sobol_shuffled_sample_index(kg, sample, dimension, seed);
+#ifdef __KERNEL_CUDA__
+  const float2 s = __ldg(reinterpret_cast<const float2 *>(
+      &kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS)));
+  float x = s.x;
+  float y = s.y;
+#else
   float x = kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS);
   float y = kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS + 1);
+#endif
 
   /* Do limited Cranley-Patterson rotation when using scrambling distance. */
   if (kernel_data.integrator.scrambling_distance < 1.0f) {
@@ -109,9 +120,17 @@ ccl_device float3 tabulated_sobol_sample_3D(KernelGlobals kg,
 
   /* Fetch the sample. */
   const uint index = tabulated_sobol_shuffled_sample_index(kg, sample, dimension, seed);
+#ifdef __KERNEL_CUDA__
+  const float4 s = __ldg(reinterpret_cast<const float4 *>(
+      &kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS)));
+  float x = s.x;
+  float y = s.y;
+  float z = s.z;
+#else
   float x = kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS);
   float y = kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS + 1);
   float z = kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS + 2);
+#endif
 
   /* Do limited Cranley-Patterson rotation when using scrambling distance. */
   if (kernel_data.integrator.scrambling_distance < 1.0f) {
@@ -147,10 +166,19 @@ ccl_device float4 tabulated_sobol_sample_4D(KernelGlobals kg,
 
   /* Fetch the sample. */
   const uint index = tabulated_sobol_shuffled_sample_index(kg, sample, dimension, seed);
+#ifdef __KERNEL_CUDA__
+  const float4 s = __ldg(reinterpret_cast<const float4 *>(
+      &kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS)));
+  float x = s.x;
+  float y = s.y;
+  float z = s.z;
+  float w = s.w;
+#else
   float x = kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS);
   float y = kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS + 1);
   float z = kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS + 2);
   float w = kernel_data_fetch(sample_pattern_lut, index * NUM_TAB_SOBOL_DIMENSIONS + 3);
+#endif
 
   /* Do limited Cranley-Patterson rotation when using scrambling distance. */
   if (kernel_data.integrator.scrambling_distance < 1.0f) {

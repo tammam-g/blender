@@ -283,6 +283,23 @@ ccl_device_inline float3 triangle_point_from_uv_and_verts(KernelGlobals kg,
 
 ccl_device_inline void triangle_shader_setup(KernelGlobals kg, ccl_private ShaderData *sd)
 {
+#ifdef __KERNEL_CUDA__
+  sd->shader = __ldg(&kernel_data_fetch(tri_shader, sd->prim));
+
+  /* Fetch object offsets, triangle vertex indices, and vertices once for P, Ng, N, and dPdu/v. */
+  const int position_offset = __ldg(&kernel_data_fetch(objects, sd->object).position_offset);
+  const ccl_global packed_uint3 *vi = &kernel_data_fetch(tri_vindex, sd->prim);
+  const uint3 tri_vindex = make_uint3(__ldg(&vi->x), __ldg(&vi->y), __ldg(&vi->z));
+  const ccl_global packed_float3 *vp0 = &kernel_data_fetch(tri_verts,
+                                                           position_offset + tri_vindex.x);
+  const ccl_global packed_float3 *vp1 = &kernel_data_fetch(tri_verts,
+                                                           position_offset + tri_vindex.y);
+  const ccl_global packed_float3 *vp2 = &kernel_data_fetch(tri_verts,
+                                                           position_offset + tri_vindex.z);
+  const float3 v0 = make_float3(__ldg(&vp0->x), __ldg(&vp0->y), __ldg(&vp0->z));
+  const float3 v1 = make_float3(__ldg(&vp1->x), __ldg(&vp1->y), __ldg(&vp1->z));
+  const float3 v2 = make_float3(__ldg(&vp2->x), __ldg(&vp2->y), __ldg(&vp2->z));
+#else
   sd->shader = kernel_data_fetch(tri_shader, sd->prim);
 
   /* Fetch object offsets, triangle vertex indices, and vertices once for P, Ng, N, and dPdu/v. */
@@ -291,6 +308,7 @@ ccl_device_inline void triangle_shader_setup(KernelGlobals kg, ccl_private Shade
   const float3 v0 = kernel_data_fetch(tri_verts, position_offset + tri_vindex.x);
   const float3 v1 = kernel_data_fetch(tri_verts, position_offset + tri_vindex.y);
   const float3 v2 = kernel_data_fetch(tri_verts, position_offset + tri_vindex.z);
+#endif
 
   const float3 e1 = v1 - v0;
   const float3 e2 = v2 - v0;
@@ -306,7 +324,12 @@ ccl_device_inline void triangle_shader_setup(KernelGlobals kg, ccl_private Shade
 
   /* Smooth normal (reuses already-fetched tri_vindex). */
   if (sd->shader & SHADER_SMOOTH_NORMAL) {
+#ifdef __KERNEL_CUDA__
+    const int normal_offset = __ldg(
+        &kernel_data_fetch(objects, sd->object).mesh_volume.normal_offset);
+#else
     const int normal_offset = kernel_data_fetch(objects, sd->object).mesh_volume.normal_offset;
+#endif
     int i0, i1, i2;
     if (sd->object_flag & SD_OBJECT_HAS_CORNER_NORMALS) {
       i0 = sd->prim * 3 + 0;
