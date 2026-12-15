@@ -31,6 +31,10 @@ class CUDADevice : public GPUDevice {
   CUdevice cuDevice;
   CUcontext cuContext;
   CUmodule cuModule;
+  CUmodule cuModuleSpecialized = nullptr;
+  bool specialized_active_ = false;
+  string specialized_cache_key_;
+  KernelData specialized_kernel_data_ = {};
   bool integrated_gpu = false;
   int pitch_alignment;
   int max_shared_mem_bytes = 0;
@@ -66,6 +70,7 @@ class CUDADevice : public GPUDevice {
   void preload_kernels() override;
   void wait_preload_kernels();
   bool load_kernels(uint64_t kernel_features) override;
+  void optimize_for_scene(Scene *scene) override;
   void reserve_local_memory(uint64_t kernel_features);
 
   /* All memory types. */

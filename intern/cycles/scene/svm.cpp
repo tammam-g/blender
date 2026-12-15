@@ -37,7 +37,8 @@ SVMShaderManager::~SVMShaderManager() = default;
 void SVMShaderManager::device_update_shader(Scene *scene,
                                             Shader *shader,
                                             Progress &progress,
-                                            array<int> *svm_nodes)
+                                            array<int> *svm_nodes,
+                                            int *peak_stack_usage)
 {
   if (progress.get_cancel()) {
     return;
@@ -48,6 +49,9 @@ void SVMShaderManager::device_update_shader(Scene *scene,
   SVMCompiler compiler(scene, progress);
   compiler.background = (shader == scene->background->get_shader(scene));
   compiler.compile(shader, *svm_nodes, 0, &summary);
+  if (peak_stack_usage) {
+    *peak_stack_usage = summary.peak_stack_usage;
+  }
 
   LOG_DEBUG << "Compilation summary:\n"
             << "Shader name: " << shader->name << "\n"
@@ -81,12 +85,20 @@ void SVMShaderManager::device_update_specific(Device *device,
   /* Build all shaders. */
   TaskPool task_pool;
   vector<array<int>> shader_svm_nodes(num_shaders);
+  vector<int> shader_peak_stack(num_shaders, 0);
   for (int i = 0; i < num_shaders; i++) {
-    task_pool.push([this, scene, &progress, &shader_svm_nodes, i] {
-      device_update_shader(scene, scene->shaders[i], progress, &shader_svm_nodes[i]);
+    task_pool.push([this, scene, &progress, &shader_svm_nodes, &shader_peak_stack, i] {
+      device_update_shader(
+          scene, scene->shaders[i], progress, &shader_svm_nodes[i], &shader_peak_stack[i]);
     });
   }
   task_pool.wait_work();
+
+  int max_stack = 0;
+  for (int i = 0; i < num_shaders; i++) {
+    max_stack = max(max_stack, shader_peak_stack[i]);
+  }
+  max_svm_stack_usage_ = clamp(max_stack, 1, SVM_STACK_SIZE);
 
   if (progress.get_cancel()) {
     return;

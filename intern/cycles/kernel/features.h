@@ -215,6 +215,12 @@ CCL_NAMESPACE_BEGIN
 #  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_GSPLATS)
 #    undef __GSPLATS__
 #  endif
+#  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_LIGHT_TREE)
+#    undef __LIGHT_TREE__
+#  endif
+#  if !(__KERNEL_FEATURES__ & KERNEL_FEATURE_NODE_RAYTRACE)
+#    undef __SHADER_RAYTRACE__
+#  endif
 #endif
 
 #ifdef WITH_CYCLES_DEBUG_NAN

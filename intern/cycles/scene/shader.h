@@ -233,8 +233,15 @@ class ShaderManager {
     return scene_linear_interop_id;
   }
 
+  int get_max_svm_stack_usage() const
+  {
+    return max_svm_stack_usage_;
+  }
+
  protected:
   ShaderManager();
+
+  int max_svm_stack_usage_ = 255;
 
   uint32_t update_flags;
 

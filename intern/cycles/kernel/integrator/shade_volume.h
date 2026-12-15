@@ -1775,7 +1775,10 @@ ccl_device_forceinline void volume_integrate_homogeneous(KernelGlobals kg,
   /* Single scattering albedo. */
   const Spectrum albedo = safe_divide_color(coeff.sigma_s, coeff.sigma_t);
   /* Multiple scattering albedo. */
-  vstate.albedo = albedo * (1.0f - transmittance) * throughput;
+  const Spectrum ms_albedo = albedo * (1.0f - transmittance) * throughput;
+#  ifdef __DENOISING_FEATURES__
+  vstate.albedo = ms_albedo;
+#  endif
 
   /* Indirect scatter. */
   {
@@ -1783,7 +1786,7 @@ ccl_device_forceinline void volume_integrate_homogeneous(KernelGlobals kg,
      * scatter. */
     Spectrum channel_pdf;
     const int channel = volume_sample_channel(
-        vstate.albedo + transmittance, throughput, &rchannel, &channel_pdf);
+        ms_albedo + transmittance, throughput, &rchannel, &channel_pdf);
 
     const Spectrum scatter_prob = volume_scatter_probability_homogeneous(
         kg, state, render_buffer, ray_length, coeff, vstate);
@@ -1823,7 +1826,7 @@ ccl_device_forceinline void volume_integrate_homogeneous(KernelGlobals kg,
   volume_shader_copy_phases(&result.direct_phases, sd);
 
   Spectrum channel_pdf;
-  const int channel = volume_sample_channel(vstate.albedo, throughput, &rchannel, &channel_pdf);
+  const int channel = volume_sample_channel(ms_albedo, throughput, &rchannel, &channel_pdf);
 
   if (vstate.direct_sample_method == VOLUME_SAMPLE_DISTANCE) {
     const float sigma = volume_channel_get(coeff.sigma_t, channel);

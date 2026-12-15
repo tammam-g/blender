@@ -90,12 +90,25 @@
 CCL_NAMESPACE_BEGIN
 
 #ifdef __KERNEL_USE_DATA_CONSTANTS__
-#  define SVM_CASE(node) \
-    case node: \
-      if (!kernel_data_svm_usage_##node) \
-        break;
+#  ifdef __KERNEL_CUDA__
+#    define SVM_CASE(node) \
+      case node: \
+        if constexpr (!kernel_data_svm_usage_##node) \
+          break;
+#  else
+#    define SVM_CASE(node) \
+      case node: \
+        if (!kernel_data_svm_usage_##node) \
+          break;
+#  endif
 #else
 #  define SVM_CASE(node) case node:
+#endif
+
+#ifndef __SVM_EVAL_STACK_SIZE__
+#  define SVM_EVAL_STACK_SIZE SVM_STACK_SIZE
+#else
+#  define SVM_EVAL_STACK_SIZE __SVM_EVAL_STACK_SIZE__
 #endif
 
 /* Main Interpreter Loop */
@@ -110,9 +123,9 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
 #ifdef __KERNEL_ONEAPI__
   /* On Intel GPUs, for large structs in private memory, an alignment of 64 gives the best
    * performance. */
-  ccl_align(64) float stack[SVM_STACK_SIZE];
+  ccl_align(64) float stack[SVM_EVAL_STACK_SIZE];
 #else
-  float stack[SVM_STACK_SIZE];
+  float stack[SVM_EVAL_STACK_SIZE];
 #endif
   /* Initialize to silence (false positive?) warning about uninitialized use on Windows. */
   Spectrum closure_weight = zero_spectrum();

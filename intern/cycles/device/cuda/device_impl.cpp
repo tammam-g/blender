@@ -4,6 +4,7 @@
 
 #ifdef WITH_CUDA
 
+#  include <cmath>
 #  include <cstdio>
 #  include <cstdlib>
 #  include <cstring>
@@ -15,6 +16,11 @@
 #  endif
 
 #  include "device/cuda/device_impl.h"
+
+#  include "scene/scene.h"
+#  include "scene/shader.h"
+#  include "scene/shader_graph.h"
+#  include "scene/shader_nodes.h"
 
 #  include "util/debug.h"
 #  include "util/log.h"
@@ -29,6 +35,8 @@
 
 #  ifdef _WIN32
 #    include "util/windows.h"
+#  elif !defined(__APPLE__)
+#    include <dlfcn.h>
 #  endif
 
 #  include "kernel/device/cuda/globals.h"
@@ -162,6 +170,10 @@ CUDADevice::~CUDADevice()
     if (pinned_d2h_stream_) {
       cuStreamDestroy(pinned_d2h_stream_);
       pinned_d2h_stream_ = nullptr;
+    }
+    if (cuModuleSpecialized) {
+      cuda_assert(cuModuleUnload(cuModuleSpecialized));
+      cuModuleSpecialized = nullptr;
     }
   }
   if (cuModule) {
@@ -601,6 +613,600 @@ bool CUDADevice::load_kernels(const uint64_t kernel_features)
   return (result == CUDA_SUCCESS);
 }
 
+namespace {
+
+static string cuda_spec_format_float(const float v)
+{
+  if (std::isfinite(v)) {
+    return string_printf("%af", (double)v);
+  }
+  uint32_t bits = 0;
+  memcpy(&bits, &v, sizeof(bits));
+  return string_printf("__int_as_float(0x%08xu)", bits);
+}
+
+static void cuda_spec_emit_const(string &out, const char *parent, const char *name, const int v)
+{
+  out += string_printf("static constexpr int kernel_data_%s_%s = %d;\n", parent, name, v);
+}
+
+static void cuda_spec_emit_const(string &out, const char *parent, const char *name, const float v)
+{
+  if (std::isfinite(v)) {
+    out += string_printf(
+        "static constexpr float kernel_data_%s_%s = %af;\n", parent, name, (double)v);
+  }
+  else {
+    out += string_printf("#define kernel_data_%s_%s (%s)\n",
+                         parent,
+                         name,
+                         cuda_spec_format_float(v).c_str());
+  }
+}
+
+static void cuda_spec_emit_const(string &out,
+                                 const char *parent,
+                                 const char *name,
+                                 const float2 &v)
+{
+  out += string_printf("#define kernel_data_%s_%s make_float2(%s, %s)\n",
+                       parent,
+                       name,
+                       cuda_spec_format_float(v.x).c_str(),
+                       cuda_spec_format_float(v.y).c_str());
+}
+
+static void cuda_spec_emit_const(string &out,
+                                 const char *parent,
+                                 const char *name,
+                                 const float4 &v)
+{
+  out += string_printf("#define kernel_data_%s_%s make_float4(%s, %s, %s, %s)\n",
+                       parent,
+                       name,
+                       cuda_spec_format_float(v.x).c_str(),
+                       cuda_spec_format_float(v.y).c_str(),
+                       cuda_spec_format_float(v.z).c_str(),
+                       cuda_spec_format_float(v.w).c_str());
+}
+
+static bool cuda_spec_data_matches(const KernelData &a, const KernelData &b)
+{
+  if (a.kernel_features != b.kernel_features) {
+    return false;
+  }
+
+  bool next_member_is_specialized = true;
+#  define KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE next_member_is_specialized = false;
+#  define KERNEL_STRUCT_MEMBER(parent, _type, name) \
+    if (next_member_is_specialized) { \
+      if (memcmp(&a.parent.name, &b.parent.name, sizeof(a.parent.name)) != 0) { \
+        return false; \
+      } \
+    } \
+    else { \
+      next_member_is_specialized = true; \
+    }
+#  include "kernel/data_template.h"
+#  undef KERNEL_STRUCT_MEMBER
+#  undef KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+
+  return true;
+}
+
+static uint64_t cuda_spec_closure_bit(const ClosureType id)
+{
+  return (uint(id) < 64u) ? (1ULL << uint64_t(id)) : 0ULL;
+}
+
+static bool cuda_spec_float_socket_gt(ShaderNode *node, const char *socket_name, const float thresh)
+{
+  ShaderInput *in = node->input(socket_name);
+  if (!in) {
+    return true;
+  }
+  return (in->link != nullptr) || (node->get_float(in->socket_type) > thresh);
+}
+
+static bool cuda_spec_float_socket_lt(ShaderNode *node, const char *socket_name, const float thresh)
+{
+  ShaderInput *in = node->input(socket_name);
+  if (!in) {
+    return true;
+  }
+  return (in->link != nullptr) || (node->get_float(in->socket_type) < thresh);
+}
+
+static bool cuda_spec_int_socket_nonzero(ShaderNode *node, const char *socket_name)
+{
+  ShaderInput *in = node->input(socket_name);
+  if (!in) {
+    return true;
+  }
+  return (in->link != nullptr) || (node->get_int(in->socket_type) != 0);
+}
+
+static int cuda_spec_env_int(const char *name, const int default_val)
+{
+  const char *val = getenv(name);
+  if (!val || val[0] == '\0') {
+    return default_val;
+  }
+  const int parsed = atoi(val);
+  return (parsed > 0) ? parsed : default_val;
+}
+
+static const string &cuda_spec_get_template_source()
+{
+  static thread_mutex template_mutex;
+  static string cached_template;
+
+  thread_scoped_lock lock(template_mutex);
+  if (!cached_template.empty()) {
+    return cached_template;
+  }
+
+  string source = "\n#include \"kernel/device/cuda/kernel_specialized.cu\"\n";
+  source = path_source_replace_includes(source, path_get("source"));
+
+#  define KERNEL_STRUCT_BEGIN(name, parent) \
+    string_replace_same_length(source, "kernel_data." #parent ".", "kernel_data_" #parent "_");
+
+  bool next_member_is_specialized = true;
+#  define KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE next_member_is_specialized = false;
+#  define KERNEL_STRUCT_MEMBER(parent, _type, name) \
+    if (!next_member_is_specialized) { \
+      string_replace( \
+          source, "kernel_data_" #parent "_" #name, "kernel_data." #parent ".__unused_" #name); \
+      next_member_is_specialized = true; \
+    }
+#  include "kernel/data_template.h"
+#  undef KERNEL_STRUCT_MEMBER
+#  undef KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+#  undef KERNEL_STRUCT_BEGIN
+
+  string_replace_same_length(source, "kernel_data.kernel_features", "kernel_data_kernel_features");
+
+  cached_template = std::move(source);
+  return cached_template;
+}
+
+}  // namespace
+
+void CUDADevice::optimize_for_scene(Scene *scene)
+{
+  wait_preload_kernels();
+  if (!cuModule || have_error() || !scene) {
+    return;
+  }
+
+  const char *spec_env = getenv("CYCLES_CUDA_SPECIALIZE");
+  if (spec_env && strcmp(spec_env, "0") == 0) {
+    return;
+  }
+
+  const KernelData &kdata = scene->dscene.data;
+  if (kdata.kernel_features & KERNEL_FEATURE_OSL_SHADING) {
+    return;
+  }
+
+  const double start_time = time_dt();
+
+  /* Analyze active closures and tight surface closure bound across scene shaders. */
+  uint64_t spec_features = kdata.kernel_features;
+  if (!kdata.integrator.use_light_tree) {
+    spec_features &= ~uint64_t(KERNEL_FEATURE_LIGHT_TREE);
+  }
+  uint64_t closure_mask = cuda_spec_closure_bit(CLOSURE_BSDF_DIFFUSE_ID);
+  int max_surface_closures = CAUSTICS_MAX_CLOSURE;
+
+  for (Shader *shader : scene->shaders) {
+    if (!shader || !shader->has_surface) {
+      continue;
+    }
+    if (!shader->graph) {
+      closure_mask = ~uint64_t(0);
+      max_surface_closures = MAX_CLOSURE;
+      continue;
+    }
+    int surface_slots = 0;
+    for (ShaderNode *node : shader->graph->nodes) {
+      const ClosureType ct = node->get_closure_type();
+      if (ct == CLOSURE_NONE_ID || CLOSURE_IS_VOLUME(ct)) {
+        continue;
+      }
+
+      closure_mask |= cuda_spec_closure_bit(ct);
+
+      if (CLOSURE_IS_BSSRDF(ct)) {
+        surface_slots += 3;
+        closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_DIFFUSE_ID);
+      }
+      else if (CLOSURE_IS_PRINCIPLED(ct)) {
+        closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_DIFFUSE_ID) |
+                        cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_GGX_ID);
+        surface_slots += 3; /* specular (2) + diffuse (1) */
+
+        if (cuda_spec_float_socket_gt(node, "Diffuse Roughness", 1e-4f)) {
+          closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_OREN_NAYAR_ID);
+        }
+        if (cuda_spec_float_socket_lt(node, "Alpha", 1.0f)) {
+          surface_slots += 1;
+          closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_TRANSPARENT_ID);
+        }
+        if (cuda_spec_float_socket_gt(node, "Sheen Weight", CLOSURE_WEIGHT_CUTOFF)) {
+          surface_slots += 1;
+          closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_SHEEN_ID);
+        }
+        if (cuda_spec_float_socket_gt(node, "Coat Weight", CLOSURE_WEIGHT_CUTOFF)) {
+          surface_slots += 2;
+        }
+        if (cuda_spec_float_socket_gt(node, "Metallic", CLOSURE_WEIGHT_CUTOFF)) {
+          surface_slots += 2;
+        }
+        const bool thin_wall = cuda_spec_int_socket_nonzero(node, "Thin Wall");
+        if (cuda_spec_float_socket_gt(node, "Transmission Weight", CLOSURE_WEIGHT_CUTOFF)) {
+          surface_slots += thin_wall ? 3 : 2;
+          closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID);
+          if (thin_wall) {
+            closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID);
+          }
+        }
+        if ((spec_features & KERNEL_FEATURE_SUBSURFACE) &&
+            cuda_spec_float_socket_gt(node, "Subsurface Weight", CLOSURE_WEIGHT_CUTOFF))
+        {
+          surface_slots += 3;
+          closure_mask |= cuda_spec_closure_bit(CLOSURE_BSSRDF_BURLEY_ID) |
+                          cuda_spec_closure_bit(CLOSURE_BSSRDF_RANDOM_WALK_ID) |
+                          cuda_spec_closure_bit(CLOSURE_BSSRDF_RANDOM_WALK_LEGACY_ID) |
+                          cuda_spec_closure_bit(CLOSURE_BSSRDF_RANDOM_WALK_SKIN_ID);
+          if (thin_wall) {
+            closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_TRANSLUCENT_ID) |
+                            cuda_spec_closure_bit(CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID);
+          }
+        }
+      }
+      else if (CLOSURE_IS_BSDF_MULTISCATTER(ct)) {
+        surface_slots += 2;
+        if (ct == CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID) {
+          closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_GGX_ID);
+        }
+        else if (ct == CLOSURE_BSDF_MICROFACET_MULTI_GGX_GLASS_ID) {
+          closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID);
+        }
+      }
+      else if (ct == CLOSURE_BSDF_PHYSICAL_CONDUCTOR || ct == CLOSURE_BSDF_F82_CONDUCTOR) {
+        surface_slots += 2;
+        closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_GGX_ID) |
+                        cuda_spec_closure_bit(CLOSURE_BSDF_MICROFACET_BECKMANN_ID);
+      }
+      else if (ct == CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID ||
+               ct == CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID || ct == CLOSURE_BSDF_HAIR_CHIANG_ID ||
+               ct == CLOSURE_BSDF_HAIR_HUANG_ID)
+      {
+        surface_slots += 2;
+      }
+      else if (ct == CLOSURE_BSDF_DIFFUSE_ID) {
+        surface_slots += 1;
+        closure_mask |= cuda_spec_closure_bit(CLOSURE_BSDF_OREN_NAYAR_ID);
+      }
+      else {
+        surface_slots += 1;
+      }
+    }
+    max_surface_closures = max(max_surface_closures, surface_slots);
+  }
+
+  const int spec_max_closures = clamp(
+      (int)align_up((size_t)max(max_surface_closures, CAUSTICS_MAX_CLOSURE), 4),
+      CAUSTICS_MAX_CLOSURE,
+      MAX_CLOSURE);
+
+  const int raw_svm_stack = scene->shader_manager ?
+                                scene->shader_manager->get_max_svm_stack_usage() :
+                                SVM_STACK_SIZE;
+  const int spec_svm_stack = clamp(
+      (int)align_up((size_t)max(raw_svm_stack, 16), 8), 16, SVM_STACK_SIZE);
+
+  const int surface_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_SURFACE_THREADS", 384);
+  const int surface_min_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_SURFACE_MIN_BLOCKS", 1);
+  const int other_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_OTHER_THREADS", 256);
+  const int other_min_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_OTHER_MIN_BLOCKS", 2);
+  const char *inline_env = getenv("CYCLES_CUDA_SPEC_INLINE_SVM");
+  const bool inline_svm = !(inline_env != nullptr && strcmp(inline_env, "0") == 0);
+
+  string global_defines;
+  global_defines += string_printf("#define __KERNEL_FEATURES__ %lluULL\n",
+                                  (unsigned long long)spec_features);
+  global_defines += string_printf("#define __MAX_CLOSURE__ %d\n", spec_max_closures);
+  global_defines += string_printf("#define __SVM_EVAL_STACK_SIZE__ %d\n", spec_svm_stack);
+  global_defines += string_printf("#define __KERNEL_CLOSURE_MASK__ %lluULL\n",
+                                  (unsigned long long)closure_mask);
+  global_defines += "#define __KERNEL_USE_DATA_CONSTANTS__\n";
+  global_defines += string_printf("#define GPU_SPEC_SURFACE_BLOCK_THREADS %d\n", surface_blk);
+  global_defines += string_printf("#define GPU_SPEC_SURFACE_MIN_BLOCKS %d\n", surface_min_blk);
+  global_defines += string_printf("#define GPU_SPEC_OTHER_BLOCK_THREADS %d\n", other_blk);
+  global_defines += string_printf("#define GPU_SPEC_OTHER_MIN_BLOCKS %d\n", other_min_blk);
+  if (inline_svm) {
+    global_defines += "#define __KERNEL_CUDA_INLINE_SVM__\n";
+  }
+#  ifdef WITH_NANOVDB
+  if (spec_features & KERNEL_FEATURE_VOLUME) {
+    global_defines += "#define WITH_NANOVDB\n";
+  }
+#  endif
+#  ifdef WITH_CYCLES_DEBUG
+  global_defines += "#define WITH_CYCLES_DEBUG\n";
+#  endif
+
+  string const_defs;
+  const_defs.reserve(8192);
+  const_defs += string_printf("static constexpr uint64_t kernel_data_kernel_features = %lluULL;\n",
+                              (unsigned long long)kdata.kernel_features);
+  {
+    bool next_member_is_specialized = true;
+#  define KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE next_member_is_specialized = false;
+#  define KERNEL_STRUCT_MEMBER(parent, _type, name) \
+    if (next_member_is_specialized) { \
+      cuda_spec_emit_const(const_defs, #parent, #name, kdata.parent.name); \
+    } \
+    else { \
+      next_member_is_specialized = true; \
+    }
+#  include "kernel/data_template.h"
+#  undef KERNEL_STRUCT_MEMBER
+#  undef KERNEL_STRUCT_MEMBER_DONT_SPECIALIZE
+  }
+
+  int major = 0, minor = 0;
+  cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cuDevId);
+  cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cuDevId);
+  int driver_version = 0;
+  cuDriverGetVersion(&driver_version);
+
+  const double hash_start = time_dt();
+  const string source_md5 = path_files_md5_hash(path_join(path_get("source"), "kernel"));
+  const double hash_time = time_dt() - hash_start;
+
+  MD5Hash md5;
+  md5.append("cuda_spec_v1");
+  md5.append(string_printf("sm_%d%d_drv_%d", major, minor, driver_version));
+  md5.append(source_md5);
+  md5.append(global_defines);
+  md5.append(const_defs);
+  const string cache_key = md5.get_hex();
+
+  if (specialized_active_ && cuModuleSpecialized && specialized_cache_key_ == cache_key) {
+    specialized_kernel_data_ = kdata;
+    return;
+  }
+
+  const string cubin_file = string_printf(
+      "cycles_cuda_spec_sm_%d%d_%s.cubin", major, minor, cache_key.c_str());
+  const string cubin_path = path_cache_get(path_join("kernels", cubin_file));
+
+  vector<uint8_t> cubin_bytes;
+  bool from_cache = false;
+  if (path_exists(cubin_path) && path_read_binary(cubin_path, cubin_bytes) && !cubin_bytes.empty())
+  {
+    from_cache = true;
+  }
+  else {
+#  ifdef WITH_CUDA_DYNLOAD
+    static thread_mutex nvrtc_init_mutex;
+    static bool nvrtc_initialized = false;
+    static bool nvrtc_available = false;
+    {
+      thread_scoped_lock lock(nvrtc_init_mutex);
+      if (!nvrtc_initialized) {
+        nvrtc_initialized = true;
+        nvrtc_available = (cuewInit(CUEW_INIT_NVRTC) == CUEW_SUCCESS) &&
+                          (nvrtcCreateProgram != nullptr) && (nvrtcCompileProgram != nullptr) &&
+                          (nvrtcGetPTXSize != nullptr) && (nvrtcGetPTX != nullptr);
+#    if !defined(_WIN32) && !defined(__APPLE__)
+        if (nvrtc_available) {
+          /* Preload libnvrtc-builtins.so from the same directory as libnvrtc.so so
+           * nvrtcCompileProgram works even when LD_LIBRARY_PATH omits CUDA's lib64 dir. */
+          Dl_info dli;
+          if (dladdr((void *)nvrtcCompileProgram, &dli) && dli.dli_fname) {
+            const string builtins_path = path_join(path_dirname(dli.dli_fname),
+                                                   "libnvrtc-builtins.so");
+            dlopen(builtins_path.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+          }
+        }
+#    endif
+      }
+    }
+    if (!nvrtc_available) {
+      LOG_INFO << "CUDA specialization skipped: NVRTC library not available.";
+      return;
+    }
+#  endif
+
+    const double compile_start = time_dt();
+    const string &tmpl = cuda_spec_get_template_source();
+    const string marker = "/* __CUDA_SPEC_CONSTANTS__ */";
+    const size_t marker_pos = tmpl.find(marker);
+    if (marker_pos == string::npos) {
+      LOG_WARNING << "CUDA specialization: marker not found in kernel_specialized.cu.";
+      return;
+    }
+
+    string full_source;
+    full_source.reserve(global_defines.size() + tmpl.size() + const_defs.size() + 64);
+    full_source += global_defines;
+    full_source.append(tmpl, 0, marker_pos);
+    full_source += const_defs;
+    full_source.append(tmpl, marker_pos + marker.size(), string::npos);
+
+    nvrtcProgram prog = nullptr;
+    nvrtcResult nres = nvrtcCreateProgram(
+        &prog, full_source.c_str(), "kernel_specialized.cu", 0, nullptr, nullptr);
+    if (nres != NVRTC_SUCCESS || !prog) {
+      LOG_WARNING << "CUDA specialization: nvrtcCreateProgram failed ("
+                  << nvrtcGetErrorString(nres) << ")";
+      return;
+    }
+
+    const string arch_opt = string_printf("--gpu-architecture=compute_%d%d", major, minor);
+    const char *options[] = {
+        "-std=c++17",
+        "-default-device",
+        arch_opt.c_str(),
+        "--use_fast_math",
+        "-DNVCC",
+        "-DCCL_NAMESPACE_BEGIN=",
+        "-DCCL_NAMESPACE_END=",
+    };
+
+    nres = nvrtcCompileProgram(prog, sizeof(options) / sizeof(options[0]), options);
+    if (nres != NVRTC_SUCCESS) {
+      size_t log_size = 0;
+      nvrtcGetProgramLogSize(prog, &log_size);
+      string log_str(log_size, '\0');
+      if (log_size > 1) {
+        nvrtcGetProgramLog(prog, log_str.data());
+      }
+      LOG_WARNING << "CUDA specialization: nvrtcCompileProgram failed ("
+                  << nvrtcGetErrorString(nres) << "):\n"
+                  << log_str;
+      nvrtcDestroyProgram(&prog);
+      return;
+    }
+
+    size_t ptx_size = 0;
+    nres = nvrtcGetPTXSize(prog, &ptx_size);
+    if (nres != NVRTC_SUCCESS || ptx_size == 0) {
+      nvrtcDestroyProgram(&prog);
+      return;
+    }
+    string ptx(ptx_size, '\0');
+    nres = nvrtcGetPTX(prog, ptx.data());
+    nvrtcDestroyProgram(&prog);
+    if (nres != NVRTC_SUCCESS) {
+      return;
+    }
+
+    const double ptx_time = time_dt() - compile_start;
+
+    /* Link PTX to native cubin via CUDA driver JIT so we can cache cubin on disk. */
+    CUDAContextScope scope(this);
+    char jit_err[8192] = {};
+    CUjit_option jit_opts[3] = {
+        CU_JIT_OPTIMIZATION_LEVEL,
+        CU_JIT_ERROR_LOG_BUFFER,
+        CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+    };
+    void *jit_vals[3] = {
+        (void *)(uintptr_t)4,
+        (void *)jit_err,
+        (void *)(uintptr_t)sizeof(jit_err),
+    };
+
+    CUlinkState link_state = nullptr;
+    CUresult lres = cuLinkCreate(3, jit_opts, jit_vals, &link_state);
+    if (lres != CUDA_SUCCESS) {
+      LOG_WARNING << "CUDA specialization: cuLinkCreate failed (" << cuewErrorString(lres) << ")";
+      return;
+    }
+
+    lres = cuLinkAddData(link_state,
+                         CU_JIT_INPUT_PTX,
+                         (void *)ptx.data(),
+                         ptx.size(),
+                         "kernel_specialized.ptx",
+                         0,
+                         nullptr,
+                         nullptr);
+    void *linked_cubin = nullptr;
+    size_t linked_size = 0;
+    if (lres == CUDA_SUCCESS) {
+      lres = cuLinkComplete(link_state, &linked_cubin, &linked_size);
+    }
+    if (lres != CUDA_SUCCESS || !linked_cubin || linked_size == 0) {
+      LOG_WARNING << "CUDA specialization: cuLink failed (" << cuewErrorString(lres) << "): "
+                  << jit_err;
+      cuLinkDestroy(link_state);
+      return;
+    }
+
+    cubin_bytes.resize(linked_size);
+    memcpy(cubin_bytes.data(), linked_cubin, linked_size);
+    cuLinkDestroy(link_state);
+
+    /* Atomically save cubin to cache. */
+    path_create_directories(cubin_path);
+    const string tmp_path = cubin_path +
+                            string_printf(".tmp.%llu", (unsigned long long)(time_dt() * 1e6));
+    if (path_write_binary(tmp_path, cubin_bytes)) {
+      if (rename(tmp_path.c_str(), cubin_path.c_str()) != 0) {
+        path_remove(tmp_path);
+      }
+    }
+
+    LOG_INFO << "CUDA specialized shading cubin compiled in " << std::fixed << std::setprecision(3)
+             << (time_dt() - compile_start) << "s (NVRTC=" << ptx_time
+             << "s, ptxas=" << (time_dt() - compile_start - ptx_time) << "s, size="
+             << string_human_readable_size(cubin_bytes.size()) << ")";
+  }
+
+  /* Load specialized module and mirror kernel_params from generic cuModule. */
+  CUDAContextScope scope(this);
+  CUmodule new_module = nullptr;
+  CUresult mres = cuModuleLoadData(&new_module, cubin_bytes.data());
+  if (mres != CUDA_SUCCESS || !new_module) {
+    LOG_WARNING << "CUDA specialization: cuModuleLoadData failed (" << cuewErrorString(mres)
+                << ")";
+    return;
+  }
+
+  CUdeviceptr generic_params = 0, spec_params = 0;
+  size_t generic_bytes = 0, spec_bytes = 0;
+  if (cuModuleGetGlobal(&generic_params, &generic_bytes, cuModule, "kernel_params") !=
+          CUDA_SUCCESS ||
+      cuModuleGetGlobal(&spec_params, &spec_bytes, new_module, "kernel_params") != CUDA_SUCCESS ||
+      generic_bytes != spec_bytes)
+  {
+    LOG_WARNING << "CUDA specialization: kernel_params mismatch (generic=" << generic_bytes
+                << ", spec=" << spec_bytes << ")";
+    cuModuleUnload(new_module);
+    return;
+  }
+
+  if (cuMemcpyDtoD(spec_params, generic_params, generic_bytes) != CUDA_SUCCESS) {
+    cuModuleUnload(new_module);
+    return;
+  }
+
+  kernels.restore_generic();
+  if (cuModuleSpecialized) {
+    cuModuleUnload(cuModuleSpecialized);
+    cuModuleSpecialized = nullptr;
+  }
+
+  cuModuleSpecialized = new_module;
+  specialized_cache_key_ = cache_key;
+  specialized_kernel_data_ = kdata;
+  specialized_active_ = true;
+
+  const DeviceKernel spec_kernels[] = {
+      DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE,
+      DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE,
+      DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD,
+      DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW,
+      DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND,
+  };
+  for (DeviceKernel k : spec_kernels) {
+    kernels.override_kernel(this, cuModuleSpecialized, k);
+  }
+
+  LOG_INFO << "CUDA specialized shading kernels active (" << (from_cache ? "cached" : "compiled")
+           << ", total=" << std::fixed << std::setprecision(3) << (time_dt() - start_time)
+           << "s, hash=" << hash_time << "s, max_closures=" << spec_max_closures
+           << ", svm_stack=" << spec_svm_stack << ", closure_mask=0x" << std::hex << closure_mask
+           << std::dec << ", inline_svm=" << (inline_svm ? 1 : 0) << ")";
+}
+
 void CUDADevice::reserve_local_memory(const uint64_t kernel_features)
 {
   /* Together with CU_CTX_LMEM_RESIZE_TO_MAX, this reserves local memory
@@ -984,13 +1590,32 @@ void CUDADevice::const_copy_to(const char *name, void *host, const size_t size)
   if (strcmp(name, "data") == 0) {
     /* We need this value for shared memory size when launching integrator_sort_bucket_pass
      * and integrator_sort_write_pass kernels. */
-    scene_max_shaders_ = static_cast<const KernelData *>(host)->max_shaders;
+    const KernelData *new_data = static_cast<const KernelData *>(host);
+    scene_max_shaders_ = new_data->max_shaders;
+
+    if (specialized_active_ && cuModuleSpecialized &&
+        !cuda_spec_data_matches(*new_data, specialized_kernel_data_))
+    {
+      kernels.restore_generic();
+      specialized_active_ = false;
+    }
   }
+
+  CUdeviceptr spec_mem = 0;
+  size_t spec_bytes = 0;
+  const bool mirror_spec =
+      (specialized_active_ && cuModuleSpecialized &&
+       cuModuleGetGlobal(&spec_mem, &spec_bytes, cuModuleSpecialized, "kernel_params") ==
+           CUDA_SUCCESS &&
+       spec_bytes == bytes);
 
   /* Update data storage pointers in launch parameters. */
 #  define KERNEL_DATA_ARRAY(data_type, data_name) \
     if (strcmp(name, #data_name) == 0) { \
       cuda_assert(cuMemcpyHtoD(mem + offsetof(KernelParamsCUDA, data_name), host, size)); \
+      if (mirror_spec) { \
+        cuda_assert(cuMemcpyHtoD(spec_mem + offsetof(KernelParamsCUDA, data_name), host, size)); \
+      } \
       return; \
     }
   KERNEL_DATA_ARRAY(KernelData, data)

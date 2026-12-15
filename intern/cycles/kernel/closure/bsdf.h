@@ -24,6 +24,12 @@
 
 CCL_NAMESPACE_BEGIN
 
+#ifdef __KERNEL_CLOSURE_MASK__
+#  define BSDF_CLOSURE_ACTIVE(id) ((((__KERNEL_CLOSURE_MASK__) >> (uint)(id)) & 1ULL) != 0ULL)
+#else
+#  define BSDF_CLOSURE_ACTIVE(id) (true)
+#endif
+
 /* Returns the square of the roughness of the closure if it has roughness,
  * 0 for singular closures and 1 otherwise. */
 ccl_device_inline float bsdf_get_specular_roughness_squared(const ccl_private ShaderClosure *sc)
@@ -190,18 +196,24 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
 
   switch (sc->type) {
     case CLOSURE_BSDF_DIFFUSE_ID:
-      label = bsdf_diffuse_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
-      *sampled_roughness = one_float2();
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_DIFFUSE_ID)) {
+        label = bsdf_diffuse_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+        *sampled_roughness = one_float2();
+        *eta = 1.0f;
+      }
       break;
 #if defined(__SVM__) || defined(__OSL__)
     case CLOSURE_BSDF_OREN_NAYAR_ID:
-      label = bsdf_oren_nayar_sample(
-          sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_OREN_NAYAR_ID)) {
+        label = bsdf_oren_nayar_sample(
+            sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
+      }
       break;
     case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
-      label = bsdf_rough_translucent_sample(
-          sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID)) {
+        label = bsdf_rough_translucent_sample(
+            sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness, eta);
+      }
       break;
 #  ifdef __OSL__
     case CLOSURE_BSDF_BURLEY_ID:
@@ -220,14 +232,18 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
       break;
 #  endif
     case CLOSURE_BSDF_TRANSLUCENT_ID:
-      label = bsdf_translucent_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
-      *sampled_roughness = one_float2();
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_TRANSLUCENT_ID)) {
+        label = bsdf_translucent_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+        *sampled_roughness = one_float2();
+        *eta = 1.0f;
+      }
       break;
     case CLOSURE_BSDF_TRANSPARENT_ID:
-      label = bsdf_transparent_sample(sc, Ng, sd->wi, eval, wo, pdf);
-      *sampled_roughness = zero_float2();
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_TRANSPARENT_ID)) {
+        label = bsdf_transparent_sample(sc, Ng, sd->wi, eval, wo, pdf);
+        *sampled_roughness = zero_float2();
+        *eta = 1.0f;
+      }
       break;
     case CLOSURE_BSDF_RAY_PORTAL_ID:
       /* ray portals are not handled by the BSDF code, we should never get here */
@@ -236,64 +252,94 @@ ccl_device_inline int bsdf_sample(KernelGlobals kg,
     case CLOSURE_BSDF_MICROFACET_GGX_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
-      label = bsdf_microfacet_ggx_sample(
-          kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID))
+      {
+        label = bsdf_microfacet_ggx_sample(
+            kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+      }
       break;
     case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
-      label = bsdf_thin_glass_transmission_sample(
-          kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)) {
+        label = bsdf_thin_glass_transmission_sample(
+            kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+      }
       break;
     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
-      label = bsdf_microfacet_beckmann_sample(
-          kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID))
+      {
+        label = bsdf_microfacet_beckmann_sample(
+            kg, sc, Ng, sd->wi, rand, eval, wo, pdf, sampled_roughness, eta);
+      }
       break;
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
-      label = bsdf_ashikhmin_shirley_sample(
-          sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)) {
+        label = bsdf_ashikhmin_shirley_sample(
+            sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
+        *eta = 1.0f;
+      }
       break;
     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
-      label = bsdf_ashikhmin_velvet_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
-      *sampled_roughness = one_float2();
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)) {
+        label = bsdf_ashikhmin_velvet_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+        *sampled_roughness = one_float2();
+        *eta = 1.0f;
+      }
       break;
     case CLOSURE_BSDF_DIFFUSE_TOON_ID:
-      label = bsdf_diffuse_toon_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
-      *sampled_roughness = one_float2();
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_DIFFUSE_TOON_ID)) {
+        label = bsdf_diffuse_toon_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+        *sampled_roughness = one_float2();
+        *eta = 1.0f;
+      }
       break;
     case CLOSURE_BSDF_GLOSSY_TOON_ID:
-      label = bsdf_glossy_toon_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
-      // double check if this is valid
-      *sampled_roughness = one_float2();
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_GLOSSY_TOON_ID)) {
+        label = bsdf_glossy_toon_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+        // double check if this is valid
+        *sampled_roughness = one_float2();
+        *eta = 1.0f;
+      }
       break;
     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
-      label = bsdf_hair_reflection_sample(
-          sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_HAIR_REFLECTION_ID)) {
+        label = bsdf_hair_reflection_sample(
+            sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
+        *eta = 1.0f;
+      }
       break;
     case CLOSURE_BSDF_HAIR_TRANSMISSION_ID:
-      label = bsdf_hair_transmission_sample(
-          sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_HAIR_TRANSMISSION_ID)) {
+        label = bsdf_hair_transmission_sample(
+            sc, Ng, sd->wi, rand_xy, eval, wo, pdf, sampled_roughness);
+        *eta = 1.0f;
+      }
       break;
 #  ifdef __PRINCIPLED_HAIR__
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
-      label = bsdf_hair_chiang_sample(kg, sc, sd, rand, eval, wo, pdf, sampled_roughness);
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_HAIR_CHIANG_ID)) {
+        label = bsdf_hair_chiang_sample(kg, sc, sd, rand, eval, wo, pdf, sampled_roughness);
+        *eta = 1.0f;
+      }
       break;
     case CLOSURE_BSDF_HAIR_HUANG_ID:
-      label = bsdf_hair_huang_sample(kg, sc, sd, rand, eval, wo, pdf, sampled_roughness);
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_HAIR_HUANG_ID)) {
+        label = bsdf_hair_huang_sample(kg, sc, sd, rand, eval, wo, pdf, sampled_roughness);
+        *eta = 1.0f;
+      }
       break;
 #  endif
     case CLOSURE_BSDF_SHEEN_ID:
-      label = bsdf_sheen_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
-      *sampled_roughness = one_float2();
-      *eta = 1.0f;
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_SHEEN_ID)) {
+        label = bsdf_sheen_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+        *sampled_roughness = one_float2();
+        *eta = 1.0f;
+      }
       break;
 #endif
     default:
@@ -567,14 +613,20 @@ ccl_device_inline
 
   switch (sc->type) {
     case CLOSURE_BSDF_DIFFUSE_ID:
-      eval = bsdf_diffuse_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_DIFFUSE_ID)) {
+        eval = bsdf_diffuse_eval(sc, sd->wi, wo, pdf);
+      }
       break;
 #if defined(__SVM__) || defined(__OSL__)
     case CLOSURE_BSDF_OREN_NAYAR_ID:
-      eval = bsdf_oren_nayar_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_OREN_NAYAR_ID)) {
+        eval = bsdf_oren_nayar_eval(sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID:
-      eval = bsdf_rough_translucent_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_ROUGH_TRANSLUCENT_ID)) {
+        eval = bsdf_rough_translucent_eval(sc, sd->wi, wo, pdf);
+      }
       break;
 #  ifdef __OSL__
     case CLOSURE_BSDF_BURLEY_ID:
@@ -588,55 +640,91 @@ ccl_device_inline
       break;
 #  endif
     case CLOSURE_BSDF_TRANSLUCENT_ID:
-      eval = bsdf_translucent_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_TRANSLUCENT_ID)) {
+        eval = bsdf_translucent_eval(sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_TRANSPARENT_ID:
-      eval = bsdf_transparent_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_TRANSPARENT_ID)) {
+        eval = bsdf_transparent_eval(sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_RAY_PORTAL_ID:
-      eval = bsdf_ray_portal_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_RAY_PORTAL_ID)) {
+        eval = bsdf_ray_portal_eval(sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_MICROFACET_GGX_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID:
-      eval = bsdf_microfacet_ggx_eval(kg, sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID))
+      {
+        eval = bsdf_microfacet_ggx_eval(kg, sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
-      eval = bsdf_thin_glass_transmission_eval(kg, sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)) {
+        eval = bsdf_thin_glass_transmission_eval(kg, sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_MICROFACET_BECKMANN_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID:
     case CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID:
-      eval = bsdf_microfacet_beckmann_eval(kg, sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_REFRACTION_ID) ||
+                    BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_MICROFACET_BECKMANN_GLASS_ID))
+      {
+        eval = bsdf_microfacet_beckmann_eval(kg, sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID:
-      eval = bsdf_ashikhmin_shirley_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_ASHIKHMIN_SHIRLEY_ID)) {
+        eval = bsdf_ashikhmin_shirley_eval(sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
-      eval = bsdf_ashikhmin_velvet_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)) {
+        eval = bsdf_ashikhmin_velvet_eval(sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_DIFFUSE_TOON_ID:
-      eval = bsdf_diffuse_toon_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_DIFFUSE_TOON_ID)) {
+        eval = bsdf_diffuse_toon_eval(sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_GLOSSY_TOON_ID:
-      eval = bsdf_glossy_toon_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_GLOSSY_TOON_ID)) {
+        eval = bsdf_glossy_toon_eval(sc, sd->wi, wo, pdf);
+      }
       break;
 #  ifdef __PRINCIPLED_HAIR__
     case CLOSURE_BSDF_HAIR_CHIANG_ID:
-      eval = bsdf_hair_chiang_eval(kg, sd, sc, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_HAIR_CHIANG_ID)) {
+        eval = bsdf_hair_chiang_eval(kg, sd, sc, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_HAIR_HUANG_ID:
-      eval = bsdf_hair_huang_eval(kg, sd, sc, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_HAIR_HUANG_ID)) {
+        eval = bsdf_hair_huang_eval(kg, sd, sc, wo, pdf);
+      }
       break;
 #  endif
     case CLOSURE_BSDF_HAIR_REFLECTION_ID:
-      eval = bsdf_hair_reflection_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_HAIR_REFLECTION_ID)) {
+        eval = bsdf_hair_reflection_eval(sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_HAIR_TRANSMISSION_ID:
-      eval = bsdf_hair_transmission_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_HAIR_TRANSMISSION_ID)) {
+        eval = bsdf_hair_transmission_eval(sc, sd->wi, wo, pdf);
+      }
       break;
     case CLOSURE_BSDF_SHEEN_ID:
-      eval = bsdf_sheen_eval(sc, sd->wi, wo, pdf);
+      if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_SHEEN_ID)) {
+        eval = bsdf_sheen_eval(sc, sd->wi, wo, pdf);
+      }
       break;
 #endif
     default:

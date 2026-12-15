@@ -210,6 +210,13 @@ ccl_device_inline float3 attribute_data_interpolate_normals(KernelGlobals kg,
 
 #ifdef __KERNEL_METAL__
 template<typename U, typename V> using attribute_data_type_is_same = metal::is_same<U, V>;
+#elif defined(__CUDACC_RTC__)
+template<typename U, typename V> struct attribute_data_type_is_same {
+  static constexpr bool value = false;
+};
+template<typename U> struct attribute_data_type_is_same<U, U> {
+  static constexpr bool value = true;
+};
 #else
 template<typename U, typename V> using attribute_data_type_is_same = std::is_same<U, V>;
 #endif

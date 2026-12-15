@@ -31,11 +31,14 @@ class CUDADeviceKernel {
 class CUDADeviceKernels {
  public:
   void load(CUDADevice *device);
+  bool override_kernel(CUDADevice *device, CUmodule module, DeviceKernel kernel);
+  void restore_generic();
   const CUDADeviceKernel &get(DeviceKernel kernel) const;
   bool available(DeviceKernel kernel) const;
 
  protected:
   CUDADeviceKernel kernels_[DEVICE_KERNEL_NUM];
+  CUDADeviceKernel generic_kernels_[DEVICE_KERNEL_NUM];
   bool loaded = false;
 };
 

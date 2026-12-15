@@ -16,8 +16,36 @@
 /* Manual definitions so we can compile without CUDA toolkit. */
 
 #ifdef __CUDACC_RTC__
+#  define __KERNEL_64_BIT__
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
 typedef unsigned int uint32_t;
+typedef long long int64_t;
 typedef unsigned long long uint64_t;
+#  ifndef FLT_MIN
+#    define FLT_MIN 1.175494350822287507969e-38f
+#  endif
+#  ifndef FLT_MAX
+#    define FLT_MAX 340282346638528859811704183484516925440.0f
+#  endif
+#  ifndef FLT_EPSILON
+#    define FLT_EPSILON 1.192092896e-07F
+#  endif
+#  ifndef DBL_MAX
+#    define DBL_MAX 1.7976931348623157e+308
+#  endif
+#  ifndef INT_MAX
+#    define INT_MAX 2147483647
+#  endif
+#  ifndef INT_MIN
+#    define INT_MIN (-2147483647 - 1)
+#  endif
+#  ifndef UINT_MAX
+#    define UINT_MAX 4294967295u
+#  endif
 #else
 #  include <stdint.h>
 #endif
@@ -34,7 +62,11 @@ typedef unsigned long long uint64_t;
 #define ccl_device_extern extern "C" __device__
 #define ccl_device_inline __device__ __inline__
 #define ccl_device_forceinline __device__ __forceinline__
-#define ccl_device_noinline __device__ __noinline__
+#ifdef __KERNEL_CUDA_INLINE_SVM__
+#  define ccl_device_noinline __device__ __inline__
+#else
+#  define ccl_device_noinline __device__ __noinline__
+#endif
 #define ccl_device_noinline_cpu ccl_device
 #define ccl_device_inline_method ccl_device
 #define ccl_device_template_spec template<> ccl_device_inline

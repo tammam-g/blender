@@ -185,20 +185,25 @@ ccl_device
     }
   }
   else IF_KERNEL_NODES_FEATURE (EMISSION) {
-    if (mix_weight == 0.0f || type != CLOSURE_BSDF_PRINCIPLED_ID) {
-      /* Only principled BSDF can have emission. */
+    if constexpr (BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_PRINCIPLED_ID)) {
+      if (mix_weight == 0.0f || type != CLOSURE_BSDF_PRINCIPLED_ID) {
+        /* Only principled BSDF can have emission. */
+        return svm_node_closure_bsdf_skip(offset, type);
+      }
+
+      const ccl_global SVMNodePrincipledBsdfData &data = svm_node_get<SVMNodePrincipledBsdfData>(
+          kg, &offset);
+
+      float3 N = stack_load_float3_default(stack, data.normal_offset, sd->N);
+      N = safe_normalize_fallback(N, sd->N);
+
+      principled_bsdf_emission(kg, sd, stack, data, N, ray_visibility, path_flag, mix_weight);
+
+      return offset;
+    }
+    else {
       return svm_node_closure_bsdf_skip(offset, type);
     }
-
-    const ccl_global SVMNodePrincipledBsdfData &data = svm_node_get<SVMNodePrincipledBsdfData>(
-        kg, &offset);
-
-    float3 N = stack_load_float3_default(stack, data.normal_offset, sd->N);
-    N = safe_normalize_fallback(N, sd->N);
-
-    principled_bsdf_emission(kg, sd, stack, data, N, ray_visibility, path_flag, mix_weight);
-
-    return offset;
   }
   else {
     return svm_node_closure_bsdf_skip(offset, type);
@@ -208,6 +213,10 @@ ccl_device
   const Spectrum white = one_spectrum();
   switch (type) {
     case CLOSURE_BSDF_PRINCIPLED_ID: {
+      if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_PRINCIPLED_ID)) {
+        offset += sizeof(SVMNodePrincipledBsdfData) / sizeof(uint);
+        break;
+      }
       const ccl_global SVMNodePrincipledBsdfData &data = svm_node_get<SVMNodePrincipledBsdfData>(
           kg, &offset);
 
@@ -493,6 +502,12 @@ ccl_device
     }
     case CLOSURE_BSDF_PHYSICAL_CONDUCTOR:
     case CLOSURE_BSDF_F82_CONDUCTOR: {
+      if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_PHYSICAL_CONDUCTOR) &&
+                    !BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_F82_CONDUCTOR))
+      {
+        offset += sizeof(SVMNodeMetallicBsdfData) / sizeof(uint);
+        break;
+      }
       const ccl_global SVMNodeMetallicBsdfData &cdata = svm_node_get<SVMNodeMetallicBsdfData>(
           kg, &offset);
 
@@ -585,6 +600,10 @@ ccl_device
       break;
     }
     case CLOSURE_BSDF_RAY_PORTAL_ID: {
+      if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_RAY_PORTAL_ID)) {
+        offset += sizeof(SVMNodeRayPortalBsdfData) / sizeof(uint);
+        break;
+      }
       const ccl_global SVMNodeRayPortalBsdfData &bsdf_data =
           svm_node_get<SVMNodeRayPortalBsdfData>(kg, &offset);
       const Spectrum weight = closure_weight * mix_weight;
@@ -793,6 +812,10 @@ ccl_device
       break;
     }
     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID: {
+      if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_ASHIKHMIN_VELVET_ID)) {
+        offset += sizeof(SVMNodeSimpleBsdfData) / sizeof(uint);
+        break;
+      }
       const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
           kg, &offset);
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
@@ -811,6 +834,10 @@ ccl_device
       break;
     }
     case CLOSURE_BSDF_SHEEN_ID: {
+      if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_SHEEN_ID)) {
+        offset += sizeof(SVMNodeSimpleBsdfData) / sizeof(uint);
+        break;
+      }
       const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
           kg, &offset);
       float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
@@ -823,6 +850,12 @@ ccl_device
     }
     case CLOSURE_BSDF_GLOSSY_TOON_ID:
     case CLOSURE_BSDF_DIFFUSE_TOON_ID: {
+      if constexpr (!BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_GLOSSY_TOON_ID) &&
+                    !BSDF_CLOSURE_ACTIVE(CLOSURE_BSDF_DIFFUSE_TOON_ID))
+      {
+        offset += sizeof(SVMNodeToonBsdfData) / sizeof(uint);
+        break;
+      }
       const ccl_global SVMNodeToonBsdfData &bsdf_data = svm_node_get<SVMNodeToonBsdfData>(kg,
                                                                                           &offset);
 

@@ -12,6 +12,7 @@ set(INC_SYS
 
 set(SRC_KERNEL_DEVICE_CUDA
   kernel.cu
+  kernel_specialized.cu
 )
 
 set(SRC_KERNEL_DEVICE_CUDA_HEADERS

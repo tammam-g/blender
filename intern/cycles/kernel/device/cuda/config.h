@@ -37,8 +37,12 @@
 #  define GPU_THREAD_MAX_REGISTERS 255
 
 /* tunable parameters */
-#  define GPU_KERNEL_BLOCK_NUM_THREADS 384
-#  define GPU_KERNEL_MAX_REGISTERS 168
+#  ifndef GPU_KERNEL_BLOCK_NUM_THREADS
+#    define GPU_KERNEL_BLOCK_NUM_THREADS 384
+#  endif
+#  ifndef GPU_KERNEL_MAX_REGISTERS
+#    define GPU_KERNEL_MAX_REGISTERS 168
+#  endif
 
 /* unknown architecture */
 #else

@@ -1272,7 +1272,8 @@ ccl_device void surface_shader_eval(KernelGlobals kg,
     max_closures = 0;
   }
   else {
-    max_closures = use_caustics_storage ? CAUSTICS_MAX_CLOSURE : kernel_data.max_closures;
+    max_closures = use_caustics_storage ? CAUSTICS_MAX_CLOSURE :
+                                          min((int)kernel_data.max_closures, MAX_CLOSURE);
   }
 
   sd->num_closure = 0;

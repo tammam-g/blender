@@ -1,0 +1,127 @@
+/* SPDX-FileCopyrightText: 2011-2026 Blender Foundation
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/* Scene-specialized CUDA shading kernel entry points (compiled via NVRTC). */
+
+#ifdef __CUDA_ARCH__
+
+#  include "kernel/device/cuda/compat.h"
+#  include "kernel/device/cuda/config.h"
+#  include "kernel/device/cuda/globals.h"
+
+/* __CUDA_SPEC_CONSTANTS__ */
+
+#  include "kernel/device/gpu/image.h"
+
+#  include "kernel/sample/lcg.h"
+#  include "kernel/tables.h"
+
+#  include "kernel/integrator/state.h"
+#  include "kernel/integrator/state_flow.h"
+#  include "kernel/integrator/state_util.h"
+
+/* Include unconditionally before any #ifdef-guarded headers (e.g. __SHADER_RAYTRACE__ in svm.h)
+ * so path_source_replace_includes does not #pragma-once swallow them inside disabled branches. */
+#  include "util/math_intersect.h"
+#  include "kernel/bvh/bvh.h"
+#  include "kernel/geom/shader_data.h"
+#  include "kernel/integrator/path_state.h"
+
+#  include "kernel/integrator/shade_background.h"
+#  include "kernel/integrator/shade_light.h"
+#  include "kernel/integrator/shade_shadow.h"
+#  include "kernel/integrator/shade_surface.h"
+
+#  ifndef GPU_SPEC_SURFACE_BLOCK_THREADS
+#    define GPU_SPEC_SURFACE_BLOCK_THREADS 384
+#  endif
+#  ifndef GPU_SPEC_SURFACE_MIN_BLOCKS
+#    define GPU_SPEC_SURFACE_MIN_BLOCKS 1
+#  endif
+#  ifndef GPU_SPEC_OTHER_BLOCK_THREADS
+#    define GPU_SPEC_OTHER_BLOCK_THREADS 256
+#  endif
+#  ifndef GPU_SPEC_OTHER_MIN_BLOCKS
+#    define GPU_SPEC_OTHER_MIN_BLOCKS 2
+#  endif
+
+#  define ccl_gpu_spec_kernel(block_threads, min_blocks) \
+    extern "C" __global__ void __launch_bounds__(block_threads, min_blocks)
+
+ccl_gpu_spec_kernel(GPU_SPEC_OTHER_BLOCK_THREADS, GPU_SPEC_OTHER_MIN_BLOCKS)
+    ccl_gpu_kernel_signature(integrator_shade_background,
+                             const ccl_global int *path_index_array,
+                             ccl_global float *render_buffer,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+    ccl_gpu_kernel_call(integrator_shade_background(nullptr, state, render_buffer));
+  }
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_spec_kernel(GPU_SPEC_OTHER_BLOCK_THREADS, GPU_SPEC_OTHER_MIN_BLOCKS)
+    ccl_gpu_kernel_signature(integrator_shade_light_nee,
+                             const ccl_global int *path_index_array,
+                             ccl_global float *render_buffer,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+    ccl_gpu_kernel_call(integrator_shade_light_nee(nullptr, state, render_buffer));
+  }
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_spec_kernel(GPU_SPEC_OTHER_BLOCK_THREADS, GPU_SPEC_OTHER_MIN_BLOCKS)
+    ccl_gpu_kernel_signature(integrator_shade_light_forward,
+                             const ccl_global int *path_index_array,
+                             ccl_global float *render_buffer,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+    ccl_gpu_kernel_call(integrator_shade_light_forward(nullptr, state, render_buffer));
+  }
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_spec_kernel(GPU_SPEC_OTHER_BLOCK_THREADS, GPU_SPEC_OTHER_MIN_BLOCKS)
+    ccl_gpu_kernel_signature(integrator_shade_shadow,
+                             const ccl_global int *path_index_array,
+                             ccl_global float *render_buffer,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+    ccl_gpu_kernel_call(integrator_shade_shadow(nullptr, state, render_buffer));
+  }
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_spec_kernel(GPU_SPEC_SURFACE_BLOCK_THREADS, GPU_SPEC_SURFACE_MIN_BLOCKS)
+    ccl_gpu_kernel_signature(integrator_shade_surface,
+                             const ccl_global int *path_index_array,
+                             ccl_global float *render_buffer,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+    ccl_gpu_kernel_call(integrator_shade_surface(nullptr, state, render_buffer));
+  }
+}
+ccl_gpu_kernel_postfix
+
+#endif

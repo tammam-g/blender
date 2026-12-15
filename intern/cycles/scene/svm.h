@@ -41,7 +41,8 @@ class SVMShaderManager : public ShaderManager {
   void device_update_shader(Scene *scene,
                             Shader *shader,
                             Progress &progress,
-                            array<int> *svm_nodes);
+                            array<int> *svm_nodes,
+                            int *peak_stack_usage);
 };
 
 /* Graph Compiler */

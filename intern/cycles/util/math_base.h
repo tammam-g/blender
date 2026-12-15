@@ -16,7 +16,7 @@
 #  include <hip/hip_vector_types.h>
 #endif
 
-#if !defined(__KERNEL_METAL__)
+#if !defined(__KERNEL_METAL__) && !defined(__CUDACC_RTC__)
 #  include <cfloat>  // IWYU pragma: export
 #  include <cmath>   // IWYU pragma: export
 #endif
