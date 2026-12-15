@@ -104,7 +104,7 @@ class ImageTexture {
  public:
   std::atomic<int> users = 0;
   enum { SINGLE, UDIM } type = SINGLE;
-  bool need_load = true;
+  std::atomic<bool> need_load = true;
 };
 
 /* Image Single
@@ -121,7 +121,7 @@ class ImageSingle : public ImageTexture {
   ImageMetaData metadata;
   unique_ptr<ImageLoader> loader;
 
-  bool need_metadata = true;
+  std::atomic<bool> need_metadata = true;
   bool builtin = false;
 
   /* Number of top mip levels in the image file to discard. */
@@ -162,6 +162,8 @@ class ImageManager {
   ImageHandle add_image(vector<unique_ptr<ImageLoader>> &&loaders, const ImageParams &params);
 
   void device_preload_sync_start(Device *device, Scene *scene, Progress &progress);
+  void wait_sync_preload_tasks();
+  bool has_unstarted_builtin_images() const;
   void device_preload_sync_wait(Scene *scene);
 
   void device_preload_start(Device *device, Scene *scene, Progress &progress);
@@ -219,7 +221,9 @@ class ImageManager {
 
   unique_ptr<TaskPool> preload_pool_;
   unique_ptr<TaskPool> sync_preload_pool_;
+  thread_mutex sync_preload_join_mutex_;
   vector<SyncPreloadResult> sync_preload_results_;
+  unordered_set<size_t> sync_preload_ids_;
 
   ImageSingle *add_image_texture(unique_ptr<ImageLoader> &&loader,
                                  const ImageParams &params,

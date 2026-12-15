@@ -11,6 +11,9 @@
 #include "scene/image_oiio.h"
 #include "scene/image_vdb.h"
 #include "scene/scene.h"
+#include "scene/shader.h"
+#include "scene/shader_graph.h"
+#include "scene/shader_nodes.h"
 #include "scene/stats.h"
 
 #include "util/colorspace.h"
@@ -250,12 +253,12 @@ bool ImageManager::set_animation_frame_update(const int frame)
 
 void ImageManager::load_image_metadata(ImageSingle *img, Progress &progress)
 {
-  if (!img->need_metadata) {
+  if (!img->need_metadata.load(std::memory_order_acquire)) {
     return;
   }
 
   const thread_scoped_lock image_lock(img->mutex);
-  if (!img->need_metadata) {
+  if (!img->need_metadata.load(std::memory_order_relaxed)) {
     return;
   }
 
@@ -289,7 +292,7 @@ void ImageManager::load_image_metadata(ImageSingle *img, Progress &progress)
 
     /* Load again next update if cancelled, tx generation might be incomplete. */
     if (!metadata_incomplete) {
-      img->need_metadata = false;
+      img->need_metadata.store(false, std::memory_order_release);
     }
   });
 }
@@ -532,7 +535,7 @@ void ImageManager::device_load_image(Device *device,
 
   /* Cleanup memory in image loader. */
   img->loader->cleanup();
-  img->need_load = false;
+  img->need_load.store(false, std::memory_order_release);
 }
 
 void ImageManager::device_load_tiled_descriptors(Scene *scene)
@@ -647,42 +650,87 @@ void ImageManager::device_update_udims(Device * /*device*/, Scene *scene)
 void ImageManager::device_preload_sync_start(Device *device, Scene *scene, Progress &progress)
 {
   device_preload_sync_wait(scene);
-  if (!need_update() || device == nullptr || scene == nullptr) {
+  if (device == nullptr || scene == nullptr) {
     return;
   }
 
-  vector<std::pair<size_t, ImageSingle *>> builtin_tasks;
-  vector<ImageSingle *> ext_meta_tasks;
-  {
-    const thread_scoped_lock lock(images_mutex);
-    for (auto [image_texture_id, img] : images.enumerate()) {
-      if (!img || img->users == 0) {
-        continue;
+  /* Pre-register reachable non-UDIM external texture nodes now (right after sync_shaders())
+   * so external OIIO header reads and full CPU pixel decoding overlap with sync_objects_and_motion()
+   * and GeometryManager instead of blocking ShaderManager::device_update() and ImageManager. */
+  for (Shader *shader : scene->shaders) {
+    if (!shader || !shader->graph) {
+      continue;
+    }
+    ShaderNode *output = shader->graph->output();
+    if (!output) {
+      continue;
+    }
+    unordered_set<ShaderNode *> visited;
+    vector<ShaderNode *> stack;
+    stack.push_back(output);
+    visited.insert(output);
+    while (!stack.empty()) {
+      ShaderNode *node = stack.back();
+      stack.pop_back();
+      if (node->type == ImageTextureNode::get_node_type()) {
+        auto *img_node = static_cast<ImageTextureNode *>(node);
+        if (img_node->handle.empty() && img_node->get_tiles().empty() &&
+            !img_node->get_filename().empty())
+        {
+          img_node->handle = add_image(img_node->get_filename().string(),
+                                       img_node->image_params());
+        }
       }
-      if (img->builtin && img->need_load) {
-        builtin_tasks.emplace_back(image_texture_id, img);
+      else if (node->type == EnvironmentTextureNode::get_node_type()) {
+        auto *env_node = static_cast<EnvironmentTextureNode *>(node);
+        if (env_node->handle.empty() && !env_node->get_filename().empty()) {
+          env_node->handle = add_image(env_node->get_filename().string(),
+                                       env_node->image_params());
+        }
       }
-      else if (!img->builtin && img->need_metadata) {
-        ext_meta_tasks.push_back(img);
+      for (ShaderInput *in : node->inputs) {
+        if (in->link && in->link->parent && visited.insert(in->link->parent).second) {
+          stack.push_back(in->link->parent);
+        }
       }
     }
   }
 
-  if (builtin_tasks.empty() && ext_meta_tasks.empty()) {
+  if (!need_update()) {
     return;
   }
 
-  sync_preload_results_.assign(builtin_tasks.size(), SyncPreloadResult{});
+  vector<std::pair<size_t, ImageSingle *>> preload_tasks;
+  {
+    const thread_scoped_lock lock(images_mutex);
+    for (auto [image_texture_id, img] : images.enumerate()) {
+      if (!img || img->users == 0 || !img->need_load || !img->loader ||
+          img->loader->is_vdb_loader())
+      {
+        continue;
+      }
+      preload_tasks.emplace_back(image_texture_id, img);
+      sync_preload_ids_.insert(image_texture_id);
+    }
+  }
+
+  if (preload_tasks.empty()) {
+    return;
+  }
+
+  sync_preload_results_.assign(preload_tasks.size(), SyncPreloadResult{});
   const float texture_resolution_param = scene->params.texture_resolution;
   const int texture_limit = scene->params.texture_limit;
 
   sync_preload_pool_ = make_unique<TaskPool>();
 
-  /* Start packed/builtin image decode first so large packed textures overlap with
-   * sync_objects_and_motion() without touching scene->dscene or images vector. */
-  for (size_t idx = 0; idx < builtin_tasks.size(); ++idx) {
-    const size_t image_texture_id = builtin_tasks[idx].first;
-    ImageSingle *img = builtin_tasks[idx].second;
+  /* Decode both packed/builtin and external OIIO images into host ImageCache buffers in
+   * parallel with sync_objects_and_motion() and GeometryManager::device_update().
+   * Worker threads only write into their dedicated sync_preload_results_[idx] slots and never
+   * touch scene->dscene or invoke GPU calls. */
+  for (size_t idx = 0; idx < preload_tasks.size(); ++idx) {
+    const size_t image_texture_id = preload_tasks[idx].first;
+    ImageSingle *img = preload_tasks[idx].second;
     sync_preload_pool_->push([this,
                               device,
                               img,
@@ -709,11 +757,12 @@ void ImageManager::device_preload_sync_start(Device *device, Scene *scene, Progr
       tex.transform_3d = img->metadata.transform_3d;
       tex.average_color = img->metadata.average_color;
 
+      int miplevel_offset = 0;
+      device_image *vdb_memory = nullptr;
       int max_dim = std::max(img->metadata.width, img->metadata.height);
       if (use_texture_cache && img->metadata.has_tiles_and_mipmaps && img->metadata.tile_size) {
-        img->miplevel_offset = 0;
         while (texture_limit > 0 && max_dim > texture_limit) {
-          img->miplevel_offset++;
+          miplevel_offset++;
           tex.width = std::max(1, tex.width / 2);
           tex.height = std::max(1, tex.height / 2);
           max_dim /= 2;
@@ -726,37 +775,52 @@ void ImageManager::device_preload_sync_start(Device *device, Scene *scene, Progr
           texture_resolution = std::min(texture_resolution,
                                         float(texture_limit) / float(max_dim));
         }
-        img->vdb_memory = image_cache.load_image_full(
+        vdb_memory = image_cache.load_image_full(
             *device, *img->loader, img->metadata, texture_resolution, tex);
       }
 
-      img->loader->cleanup();
-      img->need_load = false;
+      {
+        const thread_scoped_lock image_lock(img->mutex);
+        img->miplevel_offset = miplevel_offset;
+        img->vdb_memory = vdb_memory;
+        img->loader->cleanup();
+        img->need_load.store(false, std::memory_order_release);
+      }
       sync_preload_results_[idx].id = image_texture_id;
       sync_preload_results_[idx].tex = tex;
       sync_preload_results_[idx].valid = true;
     });
   }
+}
 
-  /* Overlap external OIIO header/metadata loading with sync_objects_and_motion() so
-   * ShaderManager::device_update() hits cached metadata instead of opening files serially. */
-  for (ImageSingle *img : ext_meta_tasks) {
-    sync_preload_pool_->push([this, img, &progress] {
-      if (progress.get_cancel()) {
-        return;
-      }
-      load_image_metadata(img, progress);
-    });
+void ImageManager::wait_sync_preload_tasks()
+{
+  const thread_scoped_lock lock(sync_preload_join_mutex_);
+  if (sync_preload_pool_) {
+    sync_preload_pool_->wait_work();
+    sync_preload_pool_.reset();
   }
+}
+
+bool ImageManager::has_unstarted_builtin_images() const
+{
+  for (auto [image_texture_id, img] : images.enumerate()) {
+    if (img && img->users > 0 && img->builtin &&
+        !sync_preload_ids_.contains(image_texture_id) && img->need_load)
+    {
+      return true;
+    }
+  }
+  return false;
 }
 
 void ImageManager::device_preload_sync_wait(Scene *scene)
 {
-  if (!sync_preload_pool_) {
-    return;
+  const thread_scoped_lock lock(sync_preload_join_mutex_);
+  if (sync_preload_pool_) {
+    sync_preload_pool_->wait_work();
+    sync_preload_pool_.reset();
   }
-  sync_preload_pool_->wait_work();
-  sync_preload_pool_.reset();
 
   if (scene != nullptr && !sync_preload_results_.empty()) {
     device_resize_image_textures(scene);
@@ -772,22 +836,21 @@ void ImageManager::device_preload_sync_wait(Scene *scene)
     }
   }
   sync_preload_results_.clear();
+  sync_preload_ids_.clear();
 }
 
 void ImageManager::device_preload_start(Device *device, Scene *scene, Progress &progress)
 {
-  device_preload_sync_wait(scene);
-
   if (!need_update()) {
     return;
   }
 
   device_preload_wait();
 
-  /* Check whether any images actually still need CPU loading before touching state. */
+  /* Check whether any images not already being decoded by sync_preload_pool_ need loading. */
   bool any_to_load = false;
-  for (ImageSingle *img : images) {
-    if (img && img->users > 0 && img->need_load) {
+  for (auto [image_texture_id, img] : images.enumerate()) {
+    if (img && img->users > 0 && !sync_preload_ids_.contains(image_texture_id) && img->need_load) {
       any_to_load = true;
       break;
     }
@@ -808,6 +871,9 @@ void ImageManager::device_preload_start(Device *device, Scene *scene, Progress &
 
   preload_pool_ = make_unique<TaskPool>();
   for (auto [image_texture_id, img] : images.enumerate()) {
+    if (sync_preload_ids_.contains(image_texture_id)) {
+      continue;
+    }
     if (img && img->users == 0) {
       device_free_image(scene, image_texture_id);
     }
@@ -829,8 +895,8 @@ void ImageManager::device_preload_wait()
 
 void ImageManager::device_update(Device *device, Scene *scene, Progress &progress)
 {
-  device_preload_sync_wait(scene);
   device_preload_wait();
+  device_preload_sync_wait(scene);
 
   if (!need_update()) {
     return;
@@ -885,8 +951,8 @@ void ImageManager::device_load_images(Device *device,
                                       Progress &progress,
                                       const set<const ImageSingle *> &images)
 {
-  device_preload_sync_wait(scene);
   device_preload_wait();
+  device_preload_sync_wait(scene);
 
   /* Set mip bias for tiled images based on texture resolution. */
   KernelImage *kimage = &scene->dscene.data.image;

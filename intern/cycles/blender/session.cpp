@@ -419,13 +419,18 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
       sync->free_data_after_sync(*b_depsgraph);
     }
 
-    builtin_images_load();
+    const bool defer_builtin_preload =
+        (!b_v3d && background && num_views == 1 &&
+         !session->scene->image_manager->has_unstarted_builtin_images());
+    if (!defer_builtin_preload) {
+      builtin_images_load();
 
-    /* Attempt to free all data which is held by Blender side, since at this
-     * point we know that we've got everything to render current view layer.
-     */
-    if (can_free_cache) {
-      free_blender_memory_if_possible();
+      /* Attempt to free all data which is held by Blender side, since at this
+       * point we know that we've got everything to render current view layer.
+       */
+      if (can_free_cache) {
+        free_blender_memory_if_possible();
+      }
     }
 
     /* Make sure all views have different noise patterns. - hardcoded value just to make it
@@ -455,6 +460,15 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
     }
 
     session->start();
+    if (defer_builtin_preload) {
+      /* Wait for background builtin image decoding to finish reading Blender datablocks
+       * before freeing Blender depsgraph memory on the main thread, while the session thread
+       * runs kernel load, shader compile, and geometry/BVH updates in parallel. */
+      session->scene->image_manager->wait_sync_preload_tasks();
+      if (can_free_cache) {
+        free_blender_memory_if_possible();
+      }
+    }
     session->wait();
 
     if ((b_engine.flag & blender::RE_ENGINE_PREVIEW) == 0 && background && print_render_stats) {

@@ -3,9 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include <algorithm>
+#include <cstring>
+#include <mutex>
+
+#include "BLI_listbase.hh"
 
 #include "DNA_image_types.h"
+#include "DNA_packedFile_types.h"
 
+#include "IMB_colormanagement.hh"
+#include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
 
 #include "BKE_image.hh"
@@ -50,6 +57,85 @@ bool BlenderImageLoader::load_metadata(ImageMetaData &metadata,
 {
   bool is_float = false;
   bool is_data = false;
+
+  /* Fast header-only metadata peek for packed single-view images so shader compilation
+   * does not block waiting for full pixel decompression during overlapped sync.
+   * All reads of b_image fields and packedfile buffers are guarded by cache_mutex so
+   * parallel workers sharing the same blender::Image cannot race BKE_image_acquire_ibuf. */
+  if (!BKE_image_has_loaded_ibuf(b_image)) {
+    blender::ImBuf *peek_ibuf = nullptr;
+    blender::ColorManagedColorspaceSettings cs_copy{};
+    bool cs_unchanged = false;
+    {
+      std::scoped_lock cache_lock(b_image->runtime->cache_mutex);
+      if ((b_image->source == blender::IMA_SRC_FILE || b_image->source == blender::IMA_SRC_TILED) &&
+          (b_image->flag & blender::IMA_USE_VIEWS) == 0 && b_image->views.is_empty() &&
+          b_image->autosave_packedfiles.is_empty() && !b_image->packedfiles.is_empty() &&
+          b_image->packedfiles.count() == b_image->tiles.count())
+      {
+        const blender::ImageTile *tile = BKE_image_get_tile(b_image, b_iuser.tile);
+        const int target_tile_number = (b_iuser.tile != 0) ? b_iuser.tile :
+                                                             (tile ? tile->tile_number : 1001);
+        for (const blender::ImagePackedFile &imapf : b_image->packedfiles) {
+          if (imapf.view == 0 &&
+              (imapf.tile_number == target_tile_number ||
+               (b_image->source == blender::IMA_SRC_FILE && imapf.tile_number == 0)) &&
+              imapf.packedfile != nullptr && imapf.packedfile->data != nullptr &&
+              imapf.packedfile->size > 16)
+          {
+            cs_copy = b_image->colorspace_settings;
+            peek_ibuf = blender::IMB_load_image_from_memory(
+                static_cast<const uchar *>(imapf.packedfile->data),
+                size_t(imapf.packedfile->size),
+                blender::ImBufFlags::Test | blender::ImBufFlags::MultiLayer |
+                    blender::ImBufFlags::NoColorspaceConvert,
+                "<packed data>",
+                nullptr,
+                &cs_copy);
+            cs_unchanged = (cs_copy.name[0] != '\0' &&
+                            strcmp(cs_copy.name, b_image->colorspace_settings.name) == 0);
+            break;
+          }
+        }
+      }
+    }
+
+    if (peek_ibuf != nullptr) {
+      const bool is_exr_single = (peek_ibuf->ftype == blender::IMB_FTYPE_OPENEXR) &&
+                                 !blender::flag_is_set(peek_ibuf->flags,
+                                                       blender::ImBufFlags::MultiLayer);
+      const bool is_supported_type = (peek_ibuf->ftype == blender::IMB_FTYPE_PNG ||
+                                      peek_ibuf->ftype == blender::IMB_FTYPE_JPG ||
+                                      peek_ibuf->ftype == blender::IMB_FTYPE_TGA ||
+                                      peek_ibuf->ftype == blender::IMB_FTYPE_BMP ||
+#ifdef WITH_IMAGE_WEBP
+                                      peek_ibuf->ftype == blender::IMB_FTYPE_WEBP ||
+#endif
+                                      is_exr_single);
+      const bool supported_fast = is_supported_type && peek_ibuf->x > 0 && peek_ibuf->y > 0 &&
+                                  cs_unchanged;
+      if (supported_fast) {
+        is_float = is_exr_single || ((peek_ibuf->ftype == blender::IMB_FTYPE_PNG) &&
+                                     ((peek_ibuf->foptions.flag & PNG_16BIT) != 0));
+        is_data = blender::IMB_colormanagement_space_name_is_data(cs_copy.name);
+        metadata.width = peek_ibuf->x;
+        metadata.height = peek_ibuf->y;
+        metadata.channels = 4;
+        metadata.is_unassociated_alpha = !is_float;
+        if (is_float) {
+          metadata.type = IMAGE_DATA_TYPE_FLOAT4;
+          metadata.colorspace = (is_data) ? u_colorspace_data : u_colorspace_scene_linear;
+        }
+        else {
+          metadata.type = IMAGE_DATA_TYPE_BYTE4;
+          metadata.colorspace = (is_data) ? u_colorspace_data : ustring(cs_copy.name);
+        }
+        blender::IMB_freeImBuf(peek_ibuf);
+        return true;
+      }
+      blender::IMB_freeImBuf(peek_ibuf);
+    }
+  }
 
   {
     void *lock;
@@ -231,8 +317,11 @@ bool BlenderImageLoader::load_pixels(const ImageMetaData &metadata, void *out_pi
   blender::ImBuf *ibuf = BKE_image_acquire_ibuf(b_image, &b_iuser, &lock);
 
   /* Image changed since we requested metadata, assume we'll get a signal to reload it later. */
+  const bool meta_is_float = (metadata.type == IMAGE_DATA_TYPE_FLOAT ||
+                              metadata.type == IMAGE_DATA_TYPE_FLOAT4);
   const bool mismatch = (ibuf == nullptr || ibuf->x != metadata.width ||
-                         ibuf->y != metadata.height);
+                         ibuf->y != metadata.height ||
+                         (ibuf->float_data() != nullptr) != meta_is_float);
 
   if (!mismatch) {
     if (metadata.type == IMAGE_DATA_TYPE_FLOAT || metadata.type == IMAGE_DATA_TYPE_FLOAT4) {
