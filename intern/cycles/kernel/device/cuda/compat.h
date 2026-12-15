@@ -73,6 +73,13 @@ typedef unsigned long long uint64_t;
 #else
 #  define ccl_device_spec_noinline ccl_device
 #endif
+#ifdef __KERNEL_CUDA_SVM_JIT__
+#  define ccl_device_jit_node_inline __device__ __forceinline__
+#  define ccl_device_jit_forceinline __device__ __forceinline__
+#else
+#  define ccl_device_jit_node_inline ccl_device_noinline
+#  define ccl_device_jit_forceinline ccl_device
+#endif
 #define ccl_device_noinline_cpu ccl_device
 #define ccl_device_inline_method ccl_device
 #define ccl_device_template_spec template<> ccl_device_inline

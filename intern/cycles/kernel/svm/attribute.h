@@ -226,7 +226,7 @@ svm_node_attr_surface_eval(KernelGlobals kg,
 }
 
 /* Surface attribute node. */
-ccl_device_noinline void svm_node_attr_surface(KernelGlobals kg,
+ccl_device_jit_node_inline void svm_node_attr_surface(KernelGlobals kg,
                                                ccl_private ShaderData *sd,
                                                ccl_private float *ccl_restrict stack,
                                                const ccl_global SVMNodeAttr &ccl_restrict node)
@@ -242,7 +242,7 @@ ccl_device_noinline void svm_node_attr_surface(KernelGlobals kg,
 /* Evaluate surface attributes with derivatives and optional bump offset.
  * Used for derivative tracking and bump mapping. */
 
-ccl_device_noinline void svm_node_attr_derivative(KernelGlobals kg,
+ccl_device_jit_node_inline void svm_node_attr_derivative(KernelGlobals kg,
                                                   ccl_private ShaderData *sd,
                                                   ccl_private float *ccl_restrict stack,
                                                   const ccl_global SVMNodeAttr &ccl_restrict node)

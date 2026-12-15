@@ -306,7 +306,12 @@ ccl_device float3 svm_mix_clamp(const float3 col)
   return saturate(col);
 }
 
-ccl_device_noinline_cpu float3 svm_mix(NodeMix type,
+#ifdef __KERNEL_CUDA_SVM_JIT__
+ccl_device_forceinline
+#else
+ccl_device_noinline_cpu
+#endif
+    float3 svm_mix(NodeMix type,
                                        const float t,
                                        const float3 c1,
                                        const float3 c2)
@@ -357,7 +362,12 @@ ccl_device_noinline_cpu float3 svm_mix(NodeMix type,
   return make_float3(0.0f, 0.0f, 0.0f);
 }
 
-ccl_device_noinline_cpu float3 svm_mix_clamped_factor(NodeMix type,
+#ifdef __KERNEL_CUDA_SVM_JIT__
+ccl_device_forceinline
+#else
+ccl_device_noinline_cpu
+#endif
+    float3 svm_mix_clamped_factor(NodeMix type,
                                                       const float t,
                                                       const float3 c1,
                                                       const float3 c2)

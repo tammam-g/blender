@@ -10,7 +10,7 @@
 
 CCL_NAMESPACE_BEGIN
 
-ccl_device_noinline void svm_node_math(ccl_private float *ccl_restrict stack,
+ccl_device_jit_node_inline void svm_node_math(ccl_private float *ccl_restrict stack,
                                        const ccl_global SVMNodeMath &ccl_restrict node)
 {
   const float a = stack_load(stack, node.value1);
@@ -22,7 +22,7 @@ ccl_device_noinline void svm_node_math(ccl_private float *ccl_restrict stack,
 }
 
 template<typename Float3Type>
-ccl_device_noinline void svm_node_vector_math(
+ccl_device_jit_node_inline void svm_node_vector_math(
     ccl_private float *ccl_restrict stack, const ccl_global SVMNodeVectorMath &ccl_restrict node)
 {
   using FloatType = dual_scalar_t<Float3Type>;

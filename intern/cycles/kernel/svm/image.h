@@ -61,7 +61,7 @@ ccl_device_inline auto svm_node_tex_image_mapping(const Float3Type co, const uin
 }
 
 template<class Float3Type>
-ccl_device_noinline void svm_node_tex_image(KernelGlobals kg,
+ccl_device_jit_node_inline void svm_node_tex_image(KernelGlobals kg,
                                             ccl_private ShaderData *sd,
                                             ccl_private float *ccl_restrict stack,
                                             const ccl_global SVMNodeTexImage &ccl_restrict node)
@@ -197,7 +197,7 @@ ccl_device_inline auto svm_node_tex_environment_projection(Float3Type co, const 
 }
 
 template<class Float3Type>
-ccl_device_noinline void svm_node_tex_environment(
+ccl_device_jit_node_inline void svm_node_tex_environment(
     KernelGlobals kg,
     ccl_private ShaderData *sd,
     ccl_private float *ccl_restrict stack,

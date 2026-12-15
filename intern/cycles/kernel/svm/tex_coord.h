@@ -181,7 +181,7 @@ ccl_device_noinline
   return data;
 }
 
-ccl_device_noinline int svm_node_tex_coord(KernelGlobals kg,
+ccl_device_jit_node_inline int svm_node_tex_coord(KernelGlobals kg,
                                            ccl_private ShaderData *sd,
                                            const PathRayVisibility path_visibility,
                                            ccl_private float *ccl_restrict stack,
@@ -203,7 +203,7 @@ ccl_device_inline int svm_node_tex_coord_skip(const ccl_global SVMNodeTexCoord &
   return offset;
 }
 
-ccl_device_noinline int svm_node_tex_coord_derivative(
+ccl_device_jit_node_inline int svm_node_tex_coord_derivative(
     KernelGlobals kg,
     ccl_private ShaderData *sd,
     const PathRayVisibility path_visibility,
@@ -354,7 +354,7 @@ ccl_device_spec_noinline float3 svm_normal_map_eval(KernelGlobals kg,
   return N;
 }
 
-ccl_device_noinline void svm_node_normal_map(KernelGlobals kg,
+ccl_device_jit_node_inline void svm_node_normal_map(KernelGlobals kg,
                                              ccl_private ShaderData *sd,
                                              ccl_private float *ccl_restrict stack,
                                              const ccl_global SVMNodeNormalMap &ccl_restrict node)
@@ -449,7 +449,7 @@ ccl_device_spec_noinline Float3Type svm_tangent_eval(KernelGlobals kg,
 }
 
 template<typename Float3Type>
-ccl_device_noinline void svm_node_tangent(KernelGlobals kg,
+ccl_device_jit_node_inline void svm_node_tangent(KernelGlobals kg,
                                           ccl_private ShaderData *sd,
                                           ccl_private float *stack,
                                           const ccl_global SVMNodeTangent &ccl_restrict node)

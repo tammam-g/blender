@@ -13,7 +13,7 @@
 CCL_NAMESPACE_BEGIN
 
 template<class Float3Type, class FloatType>
-ccl_device void svm_vector_math(ccl_private FloatType *value,
+ccl_device_jit_forceinline void svm_vector_math(ccl_private FloatType *value,
                                 ccl_private Float3Type *vector,
                                 NodeVectorMathType type,
                                 const Float3Type a,
@@ -118,7 +118,7 @@ ccl_device void svm_vector_math(ccl_private FloatType *value,
   }
 }
 
-ccl_device float svm_math(NodeMathType type, const float a, float b, const float c)
+ccl_device_jit_forceinline float svm_math(NodeMathType type, const float a, float b, const float c)
 {
   switch (type) {
     case NODE_MATH_ADD:

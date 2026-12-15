@@ -57,7 +57,7 @@ ccl_device_spec_noinline SvmBumpSavedState svm_enter_bump_eval_setup(KernelGloba
   return saved;
 }
 
-ccl_device_noinline void svm_node_enter_bump_eval(KernelGlobals kg,
+ccl_device_jit_node_inline void svm_node_enter_bump_eval(KernelGlobals kg,
                                                   ccl_private ShaderData *sd,
                                                   ccl_private float *stack,
                                                   const ccl_global SVMNodeEnterBumpEval &node)
@@ -75,7 +75,7 @@ ccl_device_noinline void svm_node_enter_bump_eval(KernelGlobals kg,
   }
 }
 
-ccl_device_noinline void svm_node_leave_bump_eval(ccl_private ShaderData *sd,
+ccl_device_jit_node_inline void svm_node_leave_bump_eval(ccl_private ShaderData *sd,
                                                   ccl_private float *stack,
                                                   const ccl_global SVMNodeLeaveBumpEval &node)
 {

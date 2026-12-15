@@ -18,7 +18,7 @@ CCL_NAMESPACE_BEGIN
 /* Geometry Node */
 
 template<typename Float3Type>
-ccl_device_inline Float3Type svm_node_geometry_eval(KernelGlobals kg,
+ccl_device_jit_forceinline Float3Type svm_node_geometry_eval(KernelGlobals kg,
                                                     ccl_private ShaderData *sd,
                                                     const NodeGeometry type)
 {
@@ -57,7 +57,7 @@ ccl_device_inline Float3Type svm_node_geometry_eval(KernelGlobals kg,
 }
 
 template<typename Float3Type>
-ccl_device_noinline void svm_node_geometry(KernelGlobals kg,
+ccl_device_jit_node_inline void svm_node_geometry(KernelGlobals kg,
                                            ccl_private ShaderData *sd,
                                            ccl_private float *ccl_restrict stack,
                                            const ccl_global SVMNodeGeometry &ccl_restrict node)

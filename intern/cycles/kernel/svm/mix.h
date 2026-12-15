@@ -12,7 +12,7 @@ CCL_NAMESPACE_BEGIN
 
 /* Node */
 
-ccl_device_noinline void svm_node_mix(ccl_private float *ccl_restrict stack,
+ccl_device_jit_node_inline void svm_node_mix(ccl_private float *ccl_restrict stack,
                                       const ccl_global SVMNodeMix &ccl_restrict node)
 {
   const float fac = stack_load(stack, node.fac);
@@ -23,7 +23,7 @@ ccl_device_noinline void svm_node_mix(ccl_private float *ccl_restrict stack,
   stack_store_float3(stack, node.result_offset, result);
 }
 
-ccl_device_noinline void svm_node_mix_color(ccl_private float *ccl_restrict stack,
+ccl_device_jit_node_inline void svm_node_mix_color(ccl_private float *ccl_restrict stack,
                                             const ccl_global SVMNodeMixColor &ccl_restrict node)
 {
   float t = stack_load(stack, node.fac);
