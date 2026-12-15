@@ -1106,12 +1106,16 @@ void CUDADevice::optimize_for_scene(Scene *scene)
                                     svm_jit_parametric);
   }
   const bool use_svm_jit = !svm_jit.code.empty();
+  const bool outlined_noinline = use_svm_jit &&
+                                 (svm_jit.surface_unique > svm_jit.surface_inlined);
 
   const char *split_ggx_env = getenv("CYCLES_CUDA_SPEC_SPLIT_REFLECT_GGX");
   const bool split_reflect_ggx = !(split_ggx_env != nullptr && strcmp(split_ggx_env, "0") == 0);
   const char *sep_closures_env = getenv("CYCLES_CUDA_SPEC_SEPARATE_CLOSURES");
-  const bool separate_closures = !(sep_closures_env != nullptr &&
-                                   strcmp(sep_closures_env, "0") == 0);
+  const bool separate_closures =
+      (sep_closures_env != nullptr && sep_closures_env[0] != '\0') ?
+          (strcmp(sep_closures_env, "0") != 0) :
+          !outlined_noinline;
   const bool has_large_closure =
       has_anisotropic ||
       ((closure_mask & cuda_spec_closure_bit(CLOSURE_BSDF_SHEEN_ID)) != 0ULL) ||
@@ -1166,8 +1170,6 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   if (use_svm_jit) {
     global_defines += "#define __KERNEL_CUDA_SVM_JIT__\n";
   }
-  const bool outlined_noinline = use_svm_jit &&
-                                 (svm_jit.surface_unique > svm_jit.surface_inlined);
   global_defines += string_printf("#define __KERNEL_SPEC_OUTLINED_NOINLINE__ %d\n",
                                   outlined_noinline ? 1 : 0);
 #  ifdef WITH_NANOVDB
