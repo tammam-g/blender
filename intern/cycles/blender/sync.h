@@ -28,6 +28,7 @@ class Background;
 class BlenderObjectCulling;
 class BlenderViewportParameters;
 class Camera;
+class Device;
 class Film;
 class Hair;
 class Light;
@@ -68,7 +69,8 @@ class BlenderSync {
                  blender::RegionView3D *b_rv3d,
                  const int width,
                  const int height,
-                 const DeviceInfo &denoise_device_info);
+                 const DeviceInfo &denoise_device_info,
+                 Device *preload_device = nullptr);
   void sync_view_layer(blender::ViewLayer &b_view_layer);
   void sync_render_passes(blender::RenderLayer &b_rlay, blender::ViewLayer &b_view_layer);
   void sync_integrator(blender::ViewLayer &b_view_layer,

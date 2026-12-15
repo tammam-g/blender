@@ -161,6 +161,9 @@ class ImageManager {
                         const bool builtin = true);
   ImageHandle add_image(vector<unique_ptr<ImageLoader>> &&loaders, const ImageParams &params);
 
+  void device_preload_sync_start(Device *device, Scene *scene, Progress &progress);
+  void device_preload_sync_wait(Scene *scene);
+
   void device_preload_start(Device *device, Scene *scene, Progress &progress);
   void device_preload_wait();
 
@@ -208,7 +211,15 @@ class ImageManager {
   std::atomic<int> load_failure_num = 0;
   std::atomic<int> tx_failure_num = 0;
 
+  struct SyncPreloadResult {
+    size_t id = 0;
+    KernelImageTexture tex = {};
+    bool valid = false;
+  };
+
   unique_ptr<TaskPool> preload_pool_;
+  unique_ptr<TaskPool> sync_preload_pool_;
+  vector<SyncPreloadResult> sync_preload_results_;
 
   ImageSingle *add_image_texture(unique_ptr<ImageLoader> &&loader,
                                  const ImageParams &params,

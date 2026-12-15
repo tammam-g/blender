@@ -302,7 +302,8 @@ void BlenderSync::sync_data(blender::RenderData &b_render,
                             blender::RegionView3D *b_rv3d,
                             const int width,
                             const int height,
-                            const DeviceInfo &denoise_device_info)
+                            const DeviceInfo &denoise_device_info,
+                            Device *preload_device)
 {
   /* For auto refresh images. */
   ImageManager *image_manager = scene->image_manager.get();
@@ -333,6 +334,10 @@ void BlenderSync::sync_data(blender::RenderData &b_render,
   sync_film(b_view_layer, b_screen, b_v3d);
   sync_shaders(b_depsgraph, b_screen, b_v3d, auto_refresh_update, frame_update);
   sync_images();
+
+  if (preload_device != nullptr && background) {
+    image_manager->device_preload_sync_start(preload_device, scene, progress);
+  }
 
   geometry_synced.clear(); /* use for objects and motion sync */
 

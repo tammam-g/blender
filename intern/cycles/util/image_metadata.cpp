@@ -614,10 +614,12 @@ static void conform_pixels_to_metadata_type(const ImageMetaData &metadata,
           StorageType *pixel = pixels + j * out_y_stride;
           for (int64_t i = 0; i < width; i++, pixel += 4) {
             const StorageType alpha = pixel[3];
-            pixel[0] = util_image_multiply_native(pixel[0], alpha);
-            pixel[1] = util_image_multiply_native(pixel[1], alpha);
-            pixel[2] = util_image_multiply_native(pixel[2], alpha);
-            pixel[3] = one;
+            if (alpha != one) {
+              pixel[0] = util_image_multiply_native(pixel[0], alpha);
+              pixel[1] = util_image_multiply_native(pixel[1], alpha);
+              pixel[2] = util_image_multiply_native(pixel[2], alpha);
+              pixel[3] = one;
+            }
           }
         }
       };
@@ -636,9 +638,11 @@ static void conform_pixels_to_metadata_type(const ImageMetaData &metadata,
           StorageType *pixel = pixels + j * out_y_stride;
           for (int64_t i = 0; i < width; i++, pixel += 4) {
             const StorageType alpha = pixel[3];
-            pixel[0] = util_image_multiply_native(pixel[0], alpha);
-            pixel[1] = util_image_multiply_native(pixel[1], alpha);
-            pixel[2] = util_image_multiply_native(pixel[2], alpha);
+            if (alpha != one) {
+              pixel[0] = util_image_multiply_native(pixel[0], alpha);
+              pixel[1] = util_image_multiply_native(pixel[1], alpha);
+              pixel[2] = util_image_multiply_native(pixel[2], alpha);
+            }
           }
         }
       };

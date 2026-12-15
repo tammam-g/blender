@@ -224,6 +224,7 @@ ImageManager::ImageManager(const DeviceInfo & /*info*/, const SceneParams &param
 
 ImageManager::~ImageManager()
 {
+  device_preload_sync_wait(nullptr);
   device_preload_wait();
   for (ImageSingle *img : images) {
     assert(!img);
@@ -643,8 +644,140 @@ void ImageManager::device_update_udims(Device * /*device*/, Scene *scene)
   }
 }
 
+void ImageManager::device_preload_sync_start(Device *device, Scene *scene, Progress &progress)
+{
+  device_preload_sync_wait(scene);
+  if (!need_update() || device == nullptr || scene == nullptr) {
+    return;
+  }
+
+  vector<std::pair<size_t, ImageSingle *>> builtin_tasks;
+  vector<ImageSingle *> ext_meta_tasks;
+  {
+    const thread_scoped_lock lock(images_mutex);
+    for (auto [image_texture_id, img] : images.enumerate()) {
+      if (!img || img->users == 0) {
+        continue;
+      }
+      if (img->builtin && img->need_load) {
+        builtin_tasks.emplace_back(image_texture_id, img);
+      }
+      else if (!img->builtin && img->need_metadata) {
+        ext_meta_tasks.push_back(img);
+      }
+    }
+  }
+
+  if (builtin_tasks.empty() && ext_meta_tasks.empty()) {
+    return;
+  }
+
+  sync_preload_results_.assign(builtin_tasks.size(), SyncPreloadResult{});
+  const float texture_resolution_param = scene->params.texture_resolution;
+  const int texture_limit = scene->params.texture_limit;
+
+  sync_preload_pool_ = make_unique<TaskPool>();
+
+  /* Start packed/builtin image decode first so large packed textures overlap with
+   * sync_objects_and_motion() without touching scene->dscene or images vector. */
+  for (size_t idx = 0; idx < builtin_tasks.size(); ++idx) {
+    const size_t image_texture_id = builtin_tasks[idx].first;
+    ImageSingle *img = builtin_tasks[idx].second;
+    sync_preload_pool_->push([this,
+                              device,
+                              img,
+                              idx,
+                              image_texture_id,
+                              texture_resolution_param,
+                              texture_limit,
+                              &progress] {
+      if (progress.get_cancel()) {
+        return;
+      }
+      progress.set_status("Updating Images", "Loading " + img->loader->name());
+      load_image_metadata(img, progress);
+      if (progress.get_cancel()) {
+        return;
+      }
+
+      KernelImageTexture tex;
+      tex.width = img->metadata.width;
+      tex.height = img->metadata.height;
+      tex.interpolation = img->params.interpolation;
+      tex.extension = img->params.extension;
+      tex.use_transform_3d = img->metadata.use_transform_3d;
+      tex.transform_3d = img->metadata.transform_3d;
+      tex.average_color = img->metadata.average_color;
+
+      int max_dim = std::max(img->metadata.width, img->metadata.height);
+      if (use_texture_cache && img->metadata.has_tiles_and_mipmaps && img->metadata.tile_size) {
+        img->miplevel_offset = 0;
+        while (texture_limit > 0 && max_dim > texture_limit) {
+          img->miplevel_offset++;
+          tex.width = std::max(1, tex.width / 2);
+          tex.height = std::max(1, tex.height / 2);
+          max_dim /= 2;
+        }
+        image_cache.load_image_tiled(img->metadata, tex);
+      }
+      else {
+        float texture_resolution = texture_resolution_param;
+        if (texture_limit > 0 && max_dim > texture_limit) {
+          texture_resolution = std::min(texture_resolution,
+                                        float(texture_limit) / float(max_dim));
+        }
+        img->vdb_memory = image_cache.load_image_full(
+            *device, *img->loader, img->metadata, texture_resolution, tex);
+      }
+
+      img->loader->cleanup();
+      img->need_load = false;
+      sync_preload_results_[idx].id = image_texture_id;
+      sync_preload_results_[idx].tex = tex;
+      sync_preload_results_[idx].valid = true;
+    });
+  }
+
+  /* Overlap external OIIO header/metadata loading with sync_objects_and_motion() so
+   * ShaderManager::device_update() hits cached metadata instead of opening files serially. */
+  for (ImageSingle *img : ext_meta_tasks) {
+    sync_preload_pool_->push([this, img, &progress] {
+      if (progress.get_cancel()) {
+        return;
+      }
+      load_image_metadata(img, progress);
+    });
+  }
+}
+
+void ImageManager::device_preload_sync_wait(Scene *scene)
+{
+  if (!sync_preload_pool_) {
+    return;
+  }
+  sync_preload_pool_->wait_work();
+  sync_preload_pool_.reset();
+
+  if (scene != nullptr && !sync_preload_results_.empty()) {
+    device_resize_image_textures(scene);
+    bool any_written = false;
+    for (const SyncPreloadResult &res : sync_preload_results_) {
+      if (res.valid && res.id < scene->dscene.image_textures.size()) {
+        scene->dscene.image_textures[res.id] = res.tex;
+        any_written = true;
+      }
+    }
+    if (any_written) {
+      scene->dscene.image_textures.tag_modified();
+    }
+  }
+  sync_preload_results_.clear();
+}
+
 void ImageManager::device_preload_start(Device *device, Scene *scene, Progress &progress)
 {
+  device_preload_sync_wait(scene);
+
   if (!need_update()) {
     return;
   }
@@ -696,6 +829,7 @@ void ImageManager::device_preload_wait()
 
 void ImageManager::device_update(Device *device, Scene *scene, Progress &progress)
 {
+  device_preload_sync_wait(scene);
   device_preload_wait();
 
   if (!need_update()) {
@@ -751,6 +885,7 @@ void ImageManager::device_load_images(Device *device,
                                       Progress &progress,
                                       const set<const ImageSingle *> &images)
 {
+  device_preload_sync_wait(scene);
   device_preload_wait();
 
   /* Set mip bias for tiled images based on texture resolution. */
@@ -788,6 +923,8 @@ void ImageManager::device_load_images(Device *device,
 
 void ImageManager::device_load_builtin(Device *device, Scene *scene, Progress &progress)
 {
+  device_preload_sync_wait(scene);
+
   /* Load only builtin images, Blender needs this to load evaluated
    * scene data from depsgraph before it is freed. */
   if (!need_update()) {
@@ -812,6 +949,7 @@ void ImageManager::device_load_builtin(Device *device, Scene *scene, Progress &p
 
 void ImageManager::device_free_builtin(Scene *scene)
 {
+  device_preload_sync_wait(scene);
   image_udims.clear();
   for (auto [image_texture_id, img] : images.enumerate()) {
     if (img && img->builtin) {
@@ -822,6 +960,7 @@ void ImageManager::device_free_builtin(Scene *scene)
 
 void ImageManager::device_free(Scene *scene)
 {
+  device_preload_sync_wait(scene);
   device_preload_wait();
   image_udims.clear();
   for (auto [image_texture_id, img] : images.enumerate()) {

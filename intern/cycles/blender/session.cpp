@@ -408,7 +408,8 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
                     b_rv3d,
                     width,
                     height,
-                    session_params.denoise_device);
+                    session_params.denoise_device,
+                    b_v3d ? nullptr : session->device.get());
 
     /* At the moment we only free if we are not doing multi-view
      * (or if we are rendering the last view). See #58142/D4239 for discussion.
