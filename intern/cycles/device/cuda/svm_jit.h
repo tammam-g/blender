@@ -34,10 +34,12 @@ struct CudaSvmJitResult {
   int light_compiled = 0;
   int shadow_compiled = 0;
   int background_compiled = 0;
+  int volume_compiled = 0;
   bool surface_complete = false;
   bool light_complete = false;
   bool shadow_complete = false;
   bool background_complete = false;
+  bool volume_complete = false;
 };
 
 namespace {
@@ -839,6 +841,7 @@ static int svm_jit_node_size_words(const int *nodes,
     case NODE_VOLUME_COEFFICIENTS:
       return fixed(sizeof(SVMNodeVolumeCoefficients));
     case NODE_PRINCIPLED_VOLUME:
+      is_heavy = true;
       return fixed(sizeof(SVMNodePrincipledVolume));
     case NODE_MATH:
       return fixed(sizeof(SVMNodeMath));
@@ -1027,6 +1030,7 @@ static int svm_jit_node_size_words(const int *nodes,
 static bool svm_jit_compile_shader_body(const int *nodes,
                                         const int total_words,
                                         const int start_offset,
+                                        const ShaderType shader_type,
                                         const int stack_size,
                                         const uint64_t spec_features,
                                         const int max_nodes,
@@ -1129,8 +1133,11 @@ static bool svm_jit_compile_shader_body(const int *nodes,
                                  data_pos + head_w - start_offset,
                                  dwords,
                                  parametric ? dkinds : nullptr);
-        body += "  svm_node_closure_bsdf_const<node_feature_mask, SHADER_TYPE_SURFACE>("
-                "kg, sd, stack, closure_weight, _bn, _dn, path_visibility, path_flag);\n";
+        body += (shader_type == SHADER_TYPE_VOLUME) ?
+                    "  svm_node_closure_bsdf_const<node_feature_mask, SHADER_TYPE_VOLUME>("
+                    "kg, sd, stack, closure_weight, _bn, _dn, path_visibility, path_flag);\n" :
+                    "  svm_node_closure_bsdf_const<node_feature_mask, SHADER_TYPE_SURFACE>("
+                    "kg, sd, stack, closure_weight, _bn, _dn, path_visibility, path_flag);\n";
         break;
       }
       case NODE_CLOSURE_EMISSION:
@@ -1183,16 +1190,20 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         body += "  svm_node_geometry<float3>(kg, sd, stack, _n);\n";
         break;
       case NODE_GEOMETRY_DERIVATIVE:
-        emit_node("SVMNodeGeometry", node_type, data_pos, sizeof(SVMNodeGeometry) / 4);
-        body += "  svm_node_geometry<dual3>(kg, sd, stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeGeometry", node_type, data_pos, sizeof(SVMNodeGeometry) / 4);
+          body += "  svm_node_geometry<dual3>(kg, sd, stack, _n);\n";
+        }
         break;
       case NODE_CONVERT:
         emit_node("SVMNodeConvert", node_type, data_pos, sizeof(SVMNodeConvert) / 4);
         body += "  svm_node_convert<float, float3>(kg, stack, _n);\n";
         break;
       case NODE_CONVERT_DERIVATIVE:
-        emit_node("SVMNodeConvert", node_type, data_pos, sizeof(SVMNodeConvert) / 4);
-        body += "  svm_node_convert<dual1, dual3>(kg, stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeConvert", node_type, data_pos, sizeof(SVMNodeConvert) / 4);
+          body += "  svm_node_convert<dual1, dual3>(kg, stack, _n);\n";
+        }
         break;
       case NODE_TEX_COORD: {
         const int head_w = (int)(sizeof(SVMNodeTexCoord) / sizeof(uint));
@@ -1203,11 +1214,13 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         break;
       }
       case NODE_TEX_COORD_DERIVATIVE: {
-        const int head_w = (int)(sizeof(SVMNodeTexCoord) / sizeof(uint));
-        emit_node("SVMNodeTexCoord", node_type, data_pos, head_w);
-        body += string_printf(
-            "  svm_node_tex_coord_derivative(kg, sd, path_visibility, stack, _n, _base+%d);\n",
-            data_pos + head_w - start_offset);
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          const int head_w = (int)(sizeof(SVMNodeTexCoord) / sizeof(uint));
+          emit_node("SVMNodeTexCoord", node_type, data_pos, head_w);
+          body += string_printf(
+              "  svm_node_tex_coord_derivative(kg, sd, path_visibility, stack, _n, _base+%d);\n",
+              data_pos + head_w - start_offset);
+        }
         break;
       }
       case NODE_VALUE_F:
@@ -1215,24 +1228,40 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         body += "  svm_node_value_f<float>(stack, _n);\n";
         break;
       case NODE_VALUE_F_DERIVATIVE:
-        emit_node("SVMNodeValueF", node_type, data_pos, sizeof(SVMNodeValueF) / 4);
-        body += "  svm_node_value_f<dual1>(stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeValueF", node_type, data_pos, sizeof(SVMNodeValueF) / 4);
+          body += "  svm_node_value_f<dual1>(stack, _n);\n";
+        }
         break;
       case NODE_VALUE_V:
         emit_node("SVMNodeValueV", node_type, data_pos, sizeof(SVMNodeValueV) / 4);
         body += "  svm_node_value_v<float3>(stack, _n);\n";
         break;
       case NODE_VALUE_V_DERIVATIVE:
-        emit_node("SVMNodeValueV", node_type, data_pos, sizeof(SVMNodeValueV) / 4);
-        body += "  svm_node_value_v<dual3>(stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeValueV", node_type, data_pos, sizeof(SVMNodeValueV) / 4);
+          body += "  svm_node_value_v<dual3>(stack, _n);\n";
+        }
         break;
       case NODE_ATTR:
         emit_node("SVMNodeAttr", node_type, data_pos, sizeof(SVMNodeAttr) / 4);
-        body += "  svm_node_attr_surface(kg, sd, stack, _n);\n";
+        if (shader_type == SHADER_TYPE_VOLUME) {
+          body += "  IF_KERNEL_NODES_FEATURE(VOLUME) {\n"
+                  "#ifdef __VOLUME__\n"
+                  "    svm_node_attr_volume(kg, sd, stack, _n);\n"
+                  "#endif\n"
+                  "  }\n"
+                  "  else { svm_node_attr_surface(kg, sd, stack, _n); }\n";
+        }
+        else {
+          body += "  svm_node_attr_surface(kg, sd, stack, _n);\n";
+        }
         break;
       case NODE_ATTR_DERIVATIVE:
-        emit_node("SVMNodeAttr", node_type, data_pos, sizeof(SVMNodeAttr) / 4);
-        body += "  svm_node_attr_derivative(kg, sd, stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeAttr", node_type, data_pos, sizeof(SVMNodeAttr) / 4);
+          body += "  svm_node_attr_derivative(kg, sd, stack, _n);\n";
+        }
         break;
       case NODE_SET_DISPLACEMENT:
         emit_node(
@@ -1253,16 +1282,20 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         body += "  svm_node_tex_image<float3>(kg, sd, stack, _n);\n";
         break;
       case NODE_TEX_IMAGE_DERIVATIVE:
-        emit_node("SVMNodeTexImage", node_type, data_pos, sizeof(SVMNodeTexImage) / 4);
-        body += "  svm_node_tex_image<dual3>(kg, sd, stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeTexImage", node_type, data_pos, sizeof(SVMNodeTexImage) / 4);
+          body += "  svm_node_tex_image<dual3>(kg, sd, stack, _n);\n";
+        }
         break;
       case NODE_TEX_IMAGE_BOX:
         emit_node("SVMNodeTexImageBox", node_type, data_pos, sizeof(SVMNodeTexImageBox) / 4);
         body += "  svm_node_tex_image_box<float3>(kg, sd, stack, _n);\n";
         break;
       case NODE_TEX_IMAGE_BOX_DERIVATIVE:
-        emit_node("SVMNodeTexImageBox", node_type, data_pos, sizeof(SVMNodeTexImageBox) / 4);
-        body += "  svm_node_tex_image_box<dual3>(kg, sd, stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeTexImageBox", node_type, data_pos, sizeof(SVMNodeTexImageBox) / 4);
+          body += "  svm_node_tex_image_box<dual3>(kg, sd, stack, _n);\n";
+        }
         break;
       case NODE_TEX_NOISE: {
         SVMNodeTexNoise d;
@@ -1318,8 +1351,32 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         body += "  svm_node_layer_weight(sd, stack, _n);\n";
         break;
       case NODE_CLOSURE_VOLUME:
+        if (shader_type == SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeClosureVolume", node_type, data_pos, sizeof(SVMNodeClosureVolume) / 4);
+          body += "  IF_KERNEL_NODES_FEATURE(VOLUME) { "
+                  "svm_node_closure_volume<SHADER_TYPE_VOLUME>("
+                  "kg, sd, stack, closure_weight, _n); }\n";
+        }
+        break;
       case NODE_VOLUME_COEFFICIENTS:
+        if (shader_type == SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeVolumeCoefficients",
+                    node_type,
+                    data_pos,
+                    sizeof(SVMNodeVolumeCoefficients) / 4);
+          body += "  IF_KERNEL_NODES_FEATURE(VOLUME) { "
+                  "svm_node_volume_coefficients<SHADER_TYPE_VOLUME>("
+                  "kg, sd, stack, closure_weight, _n, path_visibility, path_flag); }\n";
+        }
+        break;
       case NODE_PRINCIPLED_VOLUME:
+        if (shader_type == SHADER_TYPE_VOLUME) {
+          emit_node(
+              "SVMNodePrincipledVolume", node_type, data_pos, sizeof(SVMNodePrincipledVolume) / 4);
+          body += "  IF_KERNEL_NODES_FEATURE(VOLUME) { "
+                  "svm_node_principled_volume<SHADER_TYPE_VOLUME>("
+                  "kg, sd, stack, closure_weight, _n, path_visibility, path_flag); }\n";
+        }
         break;
       case NODE_MATH:
         emit_node("SVMNodeMath", node_type, data_pos, sizeof(SVMNodeMath) / 4);
@@ -1338,8 +1395,10 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         body += "  svm_node_vector_math<float3>(stack, _n);\n";
         break;
       case NODE_VECTOR_MATH_DERIVATIVE:
-        emit_node("SVMNodeVectorMath", node_type, data_pos, sizeof(SVMNodeVectorMath) / 4);
-        body += "  svm_node_vector_math<dual3>(stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeVectorMath", node_type, data_pos, sizeof(SVMNodeVectorMath) / 4);
+          body += "  svm_node_vector_math<dual3>(stack, _n);\n";
+        }
         break;
       case NODE_RGB_RAMP: {
         const int head_w = (int)(sizeof(SVMNodeRGBRamp) / sizeof(uint));
@@ -1382,16 +1441,21 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         body += "  svm_node_texture_mapping<float3>(stack, _n);\n";
         break;
       case NODE_TEXTURE_MAPPING_DERIVATIVE:
-        emit_node("SVMNodeTextureMapping", node_type, data_pos, sizeof(SVMNodeTextureMapping) / 4);
-        body += "  svm_node_texture_mapping<dual3>(stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node(
+              "SVMNodeTextureMapping", node_type, data_pos, sizeof(SVMNodeTextureMapping) / 4);
+          body += "  svm_node_texture_mapping<dual3>(stack, _n);\n";
+        }
         break;
       case NODE_MAPPING:
         emit_node("SVMNodeMapping", node_type, data_pos, sizeof(SVMNodeMapping) / 4);
         body += "  svm_node_mapping<float3>(stack, _n);\n";
         break;
       case NODE_MAPPING_DERIVATIVE:
-        emit_node("SVMNodeMapping", node_type, data_pos, sizeof(SVMNodeMapping) / 4);
-        body += "  svm_node_mapping<dual3>(stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeMapping", node_type, data_pos, sizeof(SVMNodeMapping) / 4);
+          body += "  svm_node_mapping<dual3>(stack, _n);\n";
+        }
         break;
       case NODE_MIN_MAX:
         emit_node("SVMNodeMinMax", node_type, data_pos, sizeof(SVMNodeMinMax) / 4);
@@ -1406,8 +1470,11 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         body += "  svm_node_tex_environment<float3>(kg, sd, stack, _n);\n";
         break;
       case NODE_TEX_ENVIRONMENT_DERIVATIVE:
-        emit_node("SVMNodeTexEnvironment", node_type, data_pos, sizeof(SVMNodeTexEnvironment) / 4);
-        body += "  svm_node_tex_environment<dual3>(kg, sd, stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node(
+              "SVMNodeTexEnvironment", node_type, data_pos, sizeof(SVMNodeTexEnvironment) / 4);
+          body += "  svm_node_tex_environment<dual3>(kg, sd, stack, _n);\n";
+        }
         break;
       case NODE_TEX_SKY: {
         const int head_w = (int)(sizeof(SVMNodeTexSky) / sizeof(uint));
@@ -1486,8 +1553,10 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         body += "  svm_node_tangent<float3>(kg, sd, stack, _n);\n";
         break;
       case NODE_TANGENT_DERIVATIVE:
-        emit_node("SVMNodeTangent", node_type, data_pos, sizeof(SVMNodeTangent) / 4);
-        body += "  svm_node_tangent<dual3>(kg, sd, stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeTangent", node_type, data_pos, sizeof(SVMNodeTangent) / 4);
+          body += "  svm_node_tangent<dual3>(kg, sd, stack, _n);\n";
+        }
         break;
       case NODE_NORMAL_MAP:
         emit_node("SVMNodeNormalMap", node_type, data_pos, sizeof(SVMNodeNormalMap) / 4);
@@ -1518,16 +1587,21 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         body += "  svm_node_separate_vector<float3>(stack, _n);\n";
         break;
       case NODE_SEPARATE_VECTOR_DERIVATIVE:
-        emit_node("SVMNodeSeparateVector", node_type, data_pos, sizeof(SVMNodeSeparateVector) / 4);
-        body += "  svm_node_separate_vector<dual3>(stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node(
+              "SVMNodeSeparateVector", node_type, data_pos, sizeof(SVMNodeSeparateVector) / 4);
+          body += "  svm_node_separate_vector<dual3>(stack, _n);\n";
+        }
         break;
       case NODE_COMBINE_VECTOR:
         emit_node("SVMNodeCombineVector", node_type, data_pos, sizeof(SVMNodeCombineVector) / 4);
         body += "  svm_node_combine_vector<float3>(stack, _n);\n";
         break;
       case NODE_COMBINE_VECTOR_DERIVATIVE:
-        emit_node("SVMNodeCombineVector", node_type, data_pos, sizeof(SVMNodeCombineVector) / 4);
-        body += "  svm_node_combine_vector<dual3>(stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeCombineVector", node_type, data_pos, sizeof(SVMNodeCombineVector) / 4);
+          body += "  svm_node_combine_vector<dual3>(stack, _n);\n";
+        }
         break;
       case NODE_GET_VECTOR_COMPONENT:
         emit_node(
@@ -1535,9 +1609,13 @@ static bool svm_jit_compile_shader_body(const int *nodes,
         body += "  svm_node_get_vector_component<float3>(stack, _n);\n";
         break;
       case NODE_GET_VECTOR_COMPONENT_DERIVATIVE:
-        emit_node(
-            "SVMNodeGetVectorComponent", node_type, data_pos, sizeof(SVMNodeGetVectorComponent) / 4);
-        body += "  svm_node_get_vector_component<dual3>(stack, _n);\n";
+        if (shader_type != SHADER_TYPE_VOLUME) {
+          emit_node("SVMNodeGetVectorComponent",
+                    node_type,
+                    data_pos,
+                    sizeof(SVMNodeGetVectorComponent) / 4);
+          body += "  svm_node_get_vector_component<dual3>(stack, _n);\n";
+        }
         break;
       case NODE_VECTOR_ROTATE:
         emit_node("SVMNodeVectorRotate", node_type, data_pos, sizeof(SVMNodeVectorRotate) / 4);
@@ -1678,11 +1756,20 @@ static CudaSvmJitResult cuda_svm_jit_generate(Scene *scene,
   set<int> light_ids;
   set<int> shadow_ids;
   set<int> surface_ids;
+  set<int> volume_ids;
 
   const int bg_shader_id = scene->dscene.data.background.surface_shader & SHADER_MASK;
   if (bg_shader_id >= 0 && bg_shader_id < num_shaders) {
     bg_ids.insert(bg_shader_id);
     light_ids.insert(bg_shader_id);
+  }
+  if ((spec_features & KERNEL_FEATURE_VOLUME) &&
+      scene->dscene.data.background.volume_shader != SHADER_NONE)
+  {
+    const int bg_vol_id = scene->dscene.data.background.volume_shader & SHADER_MASK;
+    if (bg_vol_id >= 0 && bg_vol_id < num_shaders) {
+      volume_ids.insert(bg_vol_id);
+    }
   }
   if (scene->dscene.lights.data()) {
     const KernelLight *klights = scene->dscene.lights.data();
@@ -1719,6 +1806,9 @@ static CudaSvmJitResult cuda_svm_jit_generate(Scene *scene,
     {
       shadow_ids.insert(sid);
     }
+    if ((spec_features & KERNEL_FEATURE_VOLUME) && sh->has_volume) {
+      volume_ids.insert(sid);
+    }
   }
 
   set<int> all_ids;
@@ -1738,12 +1828,44 @@ static CudaSvmJitResult cuda_svm_jit_generate(Scene *scene,
     int use_count = 0;
     bool is_heavy = false;
     bool is_inline = false;
+    bool used_by_surface = false;
   };
 
   map<string, int> body_hash_to_fn;
   vector<CompiledFn> unique_fns;
   map<int, int> shader_to_fn;
   map<int, int> shader_to_base;
+  map<int, int> vol_shader_to_fn;
+  map<int, int> vol_shader_to_base;
+
+  auto register_fn = [&](string &&body,
+                         const int n_nodes,
+                         const bool is_heavy,
+                         const bool used_by_surface) -> int {
+    MD5Hash h;
+    h.append(body);
+    const string key = h.get_hex();
+    auto it = body_hash_to_fn.find(key);
+    if (it != body_hash_to_fn.end()) {
+      const int fn_id = it->second;
+      unique_fns[fn_id].use_count++;
+      if (used_by_surface) {
+        unique_fns[fn_id].used_by_surface = true;
+      }
+      return fn_id;
+    }
+    const int fn_id = (int)unique_fns.size();
+    CompiledFn fn;
+    fn.fn_id = fn_id;
+    fn.body = std::move(body);
+    fn.num_nodes = n_nodes;
+    fn.use_count = 1;
+    fn.is_heavy = is_heavy;
+    fn.used_by_surface = used_by_surface;
+    unique_fns.push_back(std::move(fn));
+    body_hash_to_fn[key] = fn_id;
+    return fn_id;
+  };
 
   const bool allow_surface_jit = ((int)surface_ids.size() <= max_shaders);
 
@@ -1770,6 +1892,7 @@ static CudaSvmJitResult cuda_svm_jit_generate(Scene *scene,
     if (!svm_jit_compile_shader_body(nodes,
                                      total_words,
                                      jump.offset_surface,
+                                     SHADER_TYPE_SURFACE,
                                      sh_stack,
                                      spec_features,
                                      max_shader_nodes,
@@ -1781,36 +1904,60 @@ static CudaSvmJitResult cuda_svm_jit_generate(Scene *scene,
       continue;
     }
 
-    MD5Hash h;
-    h.append(body);
-    const string key = h.get_hex();
-    auto it = body_hash_to_fn.find(key);
-    int fn_id = -1;
-    if (it != body_hash_to_fn.end()) {
-      fn_id = it->second;
-      unique_fns[fn_id].use_count++;
-    }
-    else {
-      fn_id = (int)unique_fns.size();
-      CompiledFn fn;
-      fn.fn_id = fn_id;
-      fn.body = std::move(body);
-      fn.num_nodes = n_nodes;
-      fn.use_count = 1;
-      fn.is_heavy = is_heavy;
-      unique_fns.push_back(std::move(fn));
-      body_hash_to_fn[key] = fn_id;
-    }
+    const int fn_id = register_fn(std::move(body), n_nodes, is_heavy, true);
     shader_to_fn[sid] = fn_id;
     shader_to_base[sid] = jump.offset_surface;
   }
 
-  /* Cap inlined archetypes to keep NVRTC compile time bounded and I-cache tight.
-   * Prioritize archetypes shared by the most shaders (and smallest node counts). */
+  for (int sid : volume_ids) {
+    const int jbase = sid * jump_node_size;
+    if ((uint)nodes[jbase] != NODE_SHADER_JUMP) {
+      continue;
+    }
+    SVMNodeShaderJump jump;
+    memcpy(&jump, &nodes[jbase + 1], sizeof(jump));
+
+    const int sh_stack = scene->shader_manager ?
+                             scene->shader_manager->get_shader_svm_stack_usage(sid, default_stack) :
+                             default_stack;
+
+    string body;
+    int n_nodes = 0;
+    bool is_heavy = false;
+    if (!svm_jit_compile_shader_body(nodes,
+                                     total_words,
+                                     jump.offset_volume,
+                                     SHADER_TYPE_VOLUME,
+                                     sh_stack,
+                                     spec_features,
+                                     max_shader_nodes,
+                                     parametric,
+                                     body,
+                                     n_nodes,
+                                     is_heavy))
+    {
+      continue;
+    }
+
+    const int fn_id = register_fn(std::move(body), n_nodes, is_heavy, false);
+    vol_shader_to_fn[sid] = fn_id;
+    vol_shader_to_base[sid] = jump.offset_volume;
+  }
+
+  /* Cap inlined surface archetypes to keep NVRTC compile time bounded and I-cache tight.
+   * Prioritize archetypes shared by the most shaders (and smallest node counts).
+   * Volume-only archetypes are small and only called in shade_shadow/shade_volume. */
   vector<int> inline_candidates;
+  int surface_unique_cnt = 0;
   for (int i = 0; i < (int)unique_fns.size(); i++) {
-    if (!unique_fns[i].is_heavy && unique_fns[i].num_nodes <= inline_max_nodes) {
-      inline_candidates.push_back(i);
+    if (unique_fns[i].used_by_surface) {
+      surface_unique_cnt++;
+      if (!unique_fns[i].is_heavy && unique_fns[i].num_nodes <= inline_max_nodes) {
+        inline_candidates.push_back(i);
+      }
+    }
+    else if (!unique_fns[i].is_heavy && unique_fns[i].num_nodes <= inline_max_nodes) {
+      unique_fns[i].is_inline = true;
     }
   }
   std::sort(inline_candidates.begin(), inline_candidates.end(), [&](int a, int b) {
@@ -1824,10 +1971,12 @@ static CudaSvmJitResult cuda_svm_jit_generate(Scene *scene,
     unique_fns[inline_candidates[i]].is_inline = true;
   }
 
-  auto check_complete = [&](const set<int> &ids, int &compiled_out) -> bool {
+  auto check_complete = [&](const set<int> &ids,
+                            const map<int, int> &s2fn,
+                            int &compiled_out) -> bool {
     compiled_out = 0;
     for (int sid : ids) {
-      if (shader_to_fn.count(sid)) {
+      if (s2fn.count(sid)) {
         compiled_out++;
       }
     }
@@ -1835,12 +1984,14 @@ static CudaSvmJitResult cuda_svm_jit_generate(Scene *scene,
   };
 
   res.surface_total = (int)surface_ids.size();
-  res.background_complete = check_complete(bg_ids, res.background_compiled);
-  res.light_complete = check_complete(light_ids, res.light_compiled);
+  res.background_complete = check_complete(bg_ids, shader_to_fn, res.background_compiled);
+  res.light_complete = check_complete(light_ids, shader_to_fn, res.light_compiled);
   res.shadow_complete = ((spec_features & KERNEL_FEATURE_MNEE) == 0) &&
-                        check_complete(shadow_ids, res.shadow_compiled);
-  res.surface_complete = allow_surface_jit && check_complete(surface_ids, res.surface_compiled);
-  res.surface_unique = (int)unique_fns.size();
+                        check_complete(shadow_ids, shader_to_fn, res.shadow_compiled);
+  res.surface_complete = allow_surface_jit &&
+                         check_complete(surface_ids, shader_to_fn, res.surface_compiled);
+  res.volume_complete = check_complete(volume_ids, vol_shader_to_fn, res.volume_compiled);
+  res.surface_unique = surface_unique_cnt;
   res.surface_inlined = num_to_inline;
 
   if (unique_fns.empty()) {
@@ -1896,13 +2047,18 @@ ccl_device_forceinline T svm_jit_load(const uint (&w)[N])
     code += "}\n";
   }
 
-  auto emit_dispatch = [&](const char *fn_name, const set<int> &ids, const bool complete) {
+  auto emit_dispatch = [&](const char *fn_name,
+                           const set<int> &ids,
+                           const map<int, int> &s2fn,
+                           const map<int, int> &s2base,
+                           const int jump_field_offset,
+                           const bool complete) {
     /* Group shader IDs by archetype fn_id so every shader sharing an archetype shares ONE
      * single switch case body (one single inlined copy in PTX!). */
     map<int, vector<int>> fn_to_sids;
     for (int sid : ids) {
-      auto it = shader_to_fn.find(sid);
-      if (it != shader_to_fn.end()) {
+      auto it = s2fn.find(sid);
+      if (it != s2fn.end()) {
         fn_to_sids[it->second].push_back(sid);
       }
     }
@@ -1933,16 +2089,17 @@ ccl_device_forceinline T svm_jit_load(const uint (&w)[N])
             "path_flag, %d);\n"
             "  return true;\n}\n",
             only_fn,
-            shader_to_base[sids[0]]);
+            s2base.at(sids[0]));
       }
       else {
         code += string_printf(
             "  const int _base = __ldg(&kernel_data_fetch(svm_nodes, (sd->shader & SHADER_MASK) * "
-            "%d + 1));\n"
+            "%d + %d));\n"
             "  svm_jit_fn_%d<node_feature_mask>(kg, state, sd, render_buffer, path_visibility, "
             "path_flag, _base);\n"
             "  return true;\n}\n",
             jump_node_size,
+            jump_field_offset,
             only_fn);
       }
       return;
@@ -1950,9 +2107,10 @@ ccl_device_forceinline T svm_jit_load(const uint (&w)[N])
 
     code += string_printf(
         "  const int _sid = sd->shader & SHADER_MASK;\n"
-        "  const int _base = __ldg(&kernel_data_fetch(svm_nodes, _sid * %d + 1));\n"
+        "  const int _base = __ldg(&kernel_data_fetch(svm_nodes, _sid * %d + %d));\n"
         "  switch (_sid) {\n",
-        jump_node_size);
+        jump_node_size,
+        jump_field_offset);
     for (const auto &kv : fn_to_sids) {
       for (int sid : kv.second) {
         code += string_printf("    case %d:\n", sid);
@@ -1968,12 +2126,18 @@ ccl_device_forceinline T svm_jit_load(const uint (&w)[N])
     code += "  }\n}\n";
   };
 
-  emit_dispatch("svm_jit_eval_background", bg_ids, res.background_complete);
-  emit_dispatch("svm_jit_eval_light", light_ids, res.light_complete);
-  emit_dispatch("svm_jit_eval_shadow", shadow_ids, res.shadow_complete);
-  emit_dispatch("svm_jit_eval_surface_main", surface_ids, res.surface_complete);
+  emit_dispatch("svm_jit_eval_background", bg_ids, shader_to_fn, shader_to_base, 1, res.background_complete);
+  emit_dispatch("svm_jit_eval_light", light_ids, shader_to_fn, shader_to_base, 1, res.light_complete);
+  emit_dispatch("svm_jit_eval_shadow", shadow_ids, shader_to_fn, shader_to_base, 1, res.shadow_complete);
+  emit_dispatch("svm_jit_eval_surface_main", surface_ids, shader_to_fn, shader_to_base, 1, res.surface_complete);
+  emit_dispatch("svm_jit_eval_volume", volume_ids, vol_shader_to_fn, vol_shader_to_base, 2, res.volume_complete);
 
   code += string_printf(R"(
+ccl_device_inline constexpr bool svm_jit_volume_complete()
+{
+  return %s;
+}
+
 template<uint64_t node_feature_mask>
 ccl_device_inline constexpr bool svm_jit_surface_complete()
 {
@@ -2017,6 +2181,7 @@ ccl_device_inline bool svm_jit_eval_surface(KernelGlobals kg,
   }
 }
 )",
+                        res.volume_complete ? "true" : "false",
                         res.background_complete ? "true" : "false",
                         res.light_complete ? "true" : "false",
                         res.shadow_complete ? "true" : "false",

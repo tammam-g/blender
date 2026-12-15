@@ -711,9 +711,20 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
     svm_jit_eval_surface<node_feature_mask>(
         kg, state, sd, render_buffer, path_visibility, path_flag);
   }
+  else if constexpr (type == SHADER_TYPE_VOLUME && svm_jit_volume_complete()) {
+    svm_jit_eval_volume<node_feature_mask>(
+        kg, state, sd, render_buffer, path_visibility, path_flag);
+  }
   else {
     if constexpr (type == SHADER_TYPE_SURFACE) {
       if (svm_jit_eval_surface<node_feature_mask>(
+              kg, state, sd, render_buffer, path_visibility, path_flag))
+      {
+        return;
+      }
+    }
+    else if constexpr (type == SHADER_TYPE_VOLUME) {
+      if (svm_jit_eval_volume<node_feature_mask>(
               kg, state, sd, render_buffer, path_visibility, path_flag))
       {
         return;

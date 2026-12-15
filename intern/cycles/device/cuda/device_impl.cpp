@@ -1476,6 +1476,8 @@ void CUDADevice::optimize_for_scene(Scene *scene)
            << " comp=" << (svm_jit.shadow_complete ? 1 : 0)
            << ", bg=" << svm_jit.background_compiled
            << " comp=" << (svm_jit.background_complete ? 1 : 0)
+           << ", vol=" << svm_jit.volume_compiled
+           << " comp=" << (svm_jit.volume_complete ? 1 : 0)
            << ", param=" << (svm_jit_parametric ? 1 : 0) << "))";
 }
 
