@@ -21,18 +21,18 @@
 
 CCL_NAMESPACE_BEGIN
 
-ccl_device_inline bool triangle_intersect(KernelGlobals kg,
-                                          ccl_private Intersection *isect,
-                                          const float3 P,
-                                          const float3 dir,
-                                          const float tmin,
-                                          const float tmax,
-                                          const uint visibility,
-                                          const int object,
-                                          const int prim,
-                                          const int prim_addr)
+ccl_device_inline bool triangle_intersect_offset(KernelGlobals kg,
+                                                 ccl_private Intersection *isect,
+                                                 const float3 P,
+                                                 const float3 dir,
+                                                 const float tmin,
+                                                 const float tmax,
+                                                 const uint visibility,
+                                                 const int object,
+                                                 const int position_offset,
+                                                 const int prim,
+                                                 const int prim_addr)
 {
-  const int position_offset = kernel_data_fetch(objects, object).position_offset;
   const uint3 tri_vindex = kernel_data_fetch(tri_vindex, prim);
   const float3 tri_a = kernel_data_fetch(tri_verts, position_offset + tri_vindex.x);
   const float3 tri_b = kernel_data_fetch(tri_verts, position_offset + tri_vindex.y);
@@ -59,6 +59,22 @@ ccl_device_inline bool triangle_intersect(KernelGlobals kg,
     }
   }
   return false;
+}
+
+ccl_device_inline bool triangle_intersect(KernelGlobals kg,
+                                          ccl_private Intersection *isect,
+                                          const float3 P,
+                                          const float3 dir,
+                                          const float tmin,
+                                          const float tmax,
+                                          const uint visibility,
+                                          const int object,
+                                          const int prim,
+                                          const int prim_addr)
+{
+  const int position_offset = kernel_data_fetch(objects, object).position_offset;
+  return triangle_intersect_offset(
+      kg, isect, P, dir, tmin, tmax, visibility, object, position_offset, prim, prim_addr);
 }
 
 /* Special ray intersection routines for subsurface scattering. In that case we

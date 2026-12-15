@@ -33,45 +33,14 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
    * - test restrict attribute for pointers
    */
 
-  /* traversal stack: hybrid shared-memory (bank-conflict-free) + local fallback on CUDA */
-#if defined(__KERNEL_CUDA__) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD) && \
-    !BVH_FEATURE(BVH_MOTION)
-  constexpr int kSmemStackDepth = 8;
-  constexpr int kSmemMaxThreads = 256;
-  __shared__ int smem_stack[kSmemStackDepth][kSmemMaxThreads];
-  __shared__ float smem_dist[kSmemStackDepth][kSmemMaxThreads];
-  const uint tid = threadIdx.x;
-  const bool use_smem = (tid < kSmemMaxThreads);
-  int traversal_stack[BVH_STACK_SIZE];
-  float traversal_dist[BVH_STACK_SIZE];
-  auto stack_push = [&](const int idx, const int addr, const float d) {
-    if (use_smem && idx < kSmemStackDepth) {
-      smem_stack[idx][tid] = addr;
-      smem_dist[idx][tid] = d;
-    }
-    else {
-      traversal_stack[idx] = addr;
-      traversal_dist[idx] = d;
-    }
+  /* Interleaved L1-cached traversal stack (single 64-bit load/store per push/pop; preserves full
+   * 128 KB L1 cache on sm_89 without static shared-memory carveout). */
+  struct alignas(8) BVHStackEntry {
+    int addr;
+    float dist;
   };
-  auto stack_get_node = [&](const int idx) -> int {
-    return (use_smem && idx < kSmemStackDepth) ? smem_stack[idx][tid] : traversal_stack[idx];
-  };
-  auto stack_get_dist = [&](const int idx) -> float {
-    return (use_smem && idx < kSmemStackDepth) ? smem_dist[idx][tid] : traversal_dist[idx];
-  };
-  stack_push(0, ENTRYPOINT_SENTINEL, -FLT_MAX);
-#else
-  int traversal_stack[BVH_STACK_SIZE];
-  float traversal_dist[BVH_STACK_SIZE];
-  auto stack_push = [&](const int idx, const int addr, const float d) {
-    traversal_stack[idx] = addr;
-    traversal_dist[idx] = d;
-  };
-  auto stack_get_node = [&](const int idx) -> int { return traversal_stack[idx]; };
-  auto stack_get_dist = [&](const int idx) -> float { return traversal_dist[idx]; };
-  stack_push(0, ENTRYPOINT_SENTINEL, -FLT_MAX);
-#endif
+  BVHStackEntry traversal_stack[BVH_STACK_SIZE];
+  traversal_stack[0] = {ENTRYPOINT_SENTINEL, -FLT_MAX};
 
   /* traversal variables in registers */
   int stack_ptr = 0;
@@ -86,6 +55,9 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
 #endif
   const float tmin = ray->tmin;
   int object = OBJECT_NONE;
+#if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
+  int object_position_offset = 0;
+#endif
 
   isect->t = ray->tmax;
   isect->u = 0.0f;
@@ -128,7 +100,7 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
 
           ++stack_ptr;
           kernel_assert(stack_ptr < BVH_STACK_SIZE);
-          stack_push(stack_ptr, node_addr_child1, far_dist);
+          traversal_stack[stack_ptr] = {node_addr_child1, far_dist};
         }
         else {
           /* One child was intersected. */
@@ -137,12 +109,12 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
           }
           else if (traverse_mask == 0) {
             /* Neither child was intersected; pop and prune subtrees beyond current hit t. */
-            float pop_dist;
+            BVHStackEntry popped;
             do {
-              node_addr = stack_get_node(stack_ptr);
-              pop_dist = stack_get_dist(stack_ptr);
+              popped = traversal_stack[stack_ptr];
               --stack_ptr;
-            } while (pop_dist > isect->t);
+            } while (popped.dist > isect->t);
+            node_addr = popped.addr;
           }
         }
       }
@@ -159,6 +131,10 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
 #endif
 
           /* primitive intersection */
+#if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
+          int cached_obj = object;
+          int cached_pos_offset = object_position_offset;
+#endif
           for (; prim_addr < prim_addr2; prim_addr++) {
 
             const int prim_object = (object == OBJECT_NONE) ?
@@ -181,8 +157,21 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
 #endif
 
 #if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
-            if (triangle_intersect(
-                    kg, isect, P, dir, tmin, isect->t, visibility, prim_object, prim, prim_addr))
+            if (prim_object != cached_obj) {
+              cached_obj = prim_object;
+              cached_pos_offset = kernel_data_fetch(objects, prim_object).position_offset;
+            }
+            if (triangle_intersect_offset(kg,
+                                          isect,
+                                          P,
+                                          dir,
+                                          tmin,
+                                          isect->t,
+                                          visibility,
+                                          prim_object,
+                                          cached_pos_offset,
+                                          prim,
+                                          prim_addr))
             {
               /* shadow ray early termination */
               if (visibility & PATH_RAY_VISIBILITY_SHADOW_OPAQUE) {
@@ -305,16 +294,19 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
           }
 
           /* Pop AFTER leaf intersection so any tightened isect->t prunes farther stack entries. */
-          float pop_dist;
+          BVHStackEntry popped;
           do {
-            node_addr = stack_get_node(stack_ptr);
-            pop_dist = stack_get_dist(stack_ptr);
+            popped = traversal_stack[stack_ptr];
             --stack_ptr;
-          } while (pop_dist > isect->t);
+          } while (popped.dist > isect->t);
+          node_addr = popped.addr;
         }
         else {
           /* instance push */
           object = kernel_data_fetch(prim_object, -prim_addr - 1);
+#if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
+          object_position_offset = kernel_data_fetch(objects, object).position_offset;
+#endif
 
 #if BVH_FEATURE(BVH_MOTION)
           bvh_instance_motion_push(kg, object, ray, &P, &dir, &idir);
@@ -327,7 +319,7 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
 
           ++stack_ptr;
           kernel_assert(stack_ptr < BVH_STACK_SIZE);
-          stack_push(stack_ptr, ENTRYPOINT_SENTINEL, -FLT_MAX);
+          traversal_stack[stack_ptr] = {ENTRYPOINT_SENTINEL, -FLT_MAX};
 
           node_addr = kernel_data_fetch(object_node, object);
         }
@@ -344,12 +336,15 @@ ccl_device_noinline bool BVH_FUNCTION_FULL_NAME(BVH)(KernelGlobals kg,
 #endif
 
       object = OBJECT_NONE;
-      float pop_dist;
+#if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
+      object_position_offset = 0;
+#endif
+      BVHStackEntry popped;
       do {
-        node_addr = stack_get_node(stack_ptr);
-        pop_dist = stack_get_dist(stack_ptr);
+        popped = traversal_stack[stack_ptr];
         --stack_ptr;
-      } while (pop_dist > isect->t);
+      } while (popped.dist > isect->t);
+      node_addr = popped.addr;
     }
   } while (node_addr != ENTRYPOINT_SENTINEL);
 

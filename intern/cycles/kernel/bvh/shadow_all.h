@@ -35,33 +35,9 @@ ccl_device_inline
    * - test restrict attribute for pointers
    */
 
-  /* traversal stack: hybrid shared-memory + local fallback on CUDA */
-#if defined(__KERNEL_CUDA__) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD) && \
-    !BVH_FEATURE(BVH_MOTION)
-  constexpr int kSmemStackDepth = 8;
-  constexpr int kSmemMaxThreads = 256;
-  __shared__ int smem_stack[kSmemStackDepth][kSmemMaxThreads];
-  const uint tid = threadIdx.x;
-  const bool use_smem = (tid < kSmemMaxThreads);
+  /* Traversal stack in L1-cached local memory (preserves full 128 KB L1 cache on sm_89). */
   int traversal_stack[BVH_STACK_SIZE];
-  auto stack_push = [&](const int idx, const int addr) {
-    if (use_smem && idx < kSmemStackDepth) {
-      smem_stack[idx][tid] = addr;
-    }
-    else {
-      traversal_stack[idx] = addr;
-    }
-  };
-  auto stack_get = [&](const int idx) -> int {
-    return (use_smem && idx < kSmemStackDepth) ? smem_stack[idx][tid] : traversal_stack[idx];
-  };
-  stack_push(0, ENTRYPOINT_SENTINEL);
-#else
-  int traversal_stack[BVH_STACK_SIZE];
-  auto stack_push = [&](const int idx, const int addr) { traversal_stack[idx] = addr; };
-  auto stack_get = [&](const int idx) -> int { return traversal_stack[idx]; };
-  stack_push(0, ENTRYPOINT_SENTINEL);
-#endif
+  traversal_stack[0] = ENTRYPOINT_SENTINEL;
 
   /* traversal variables in registers */
   int stack_ptr = 0;
@@ -76,6 +52,9 @@ ccl_device_inline
 #endif
   float tmin = ray->tmin;
   int object = OBJECT_NONE;
+#if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
+  int object_position_offset = 0;
+#endif
 
   /* Max distance in world space. May be dynamically reduced when max number of recorded hits is
    * exceeded and we no longer need to find hits beyond the max distance found. */
@@ -114,7 +93,7 @@ ccl_device_inline
 
           ++stack_ptr;
           kernel_assert(stack_ptr < BVH_STACK_SIZE);
-          stack_push(stack_ptr, node_addr_child1);
+          traversal_stack[stack_ptr] = node_addr_child1;
         }
         else {
           /* One child was intersected. */
@@ -123,7 +102,7 @@ ccl_device_inline
           }
           else if (traverse_mask == 0) {
             /* Neither child was intersected. */
-            node_addr = stack_get(stack_ptr);
+            node_addr = traversal_stack[stack_ptr];
             --stack_ptr;
           }
         }
@@ -141,10 +120,14 @@ ccl_device_inline
 #endif
 
           /* pop */
-          node_addr = stack_get(stack_ptr);
+          node_addr = traversal_stack[stack_ptr];
           --stack_ptr;
 
           /* primitive intersection */
+#if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
+          int cached_obj = object;
+          int cached_pos_offset = object_position_offset;
+#endif
           for (; prim_addr < prim_addr2; prim_addr++) {
 #if BVH_FEATURE(BVH_MOTION) || BVH_FEATURE(BVH_HAIR) || BVH_FEATURE(BVH_POINTCLOUD)
             kernel_assert((kernel_data_fetch(prim_type, prim_addr) & PRIMITIVE_ALL) ==
@@ -172,8 +155,21 @@ ccl_device_inline
 #endif
 
 #if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
-            hit = triangle_intersect(
-                kg, &isect, P, dir, tmin, tmax, visibility, prim_object, prim, prim_addr);
+            if (prim_object != cached_obj) {
+              cached_obj = prim_object;
+              cached_pos_offset = kernel_data_fetch(objects, prim_object).position_offset;
+            }
+            hit = triangle_intersect_offset(kg,
+                                            &isect,
+                                            P,
+                                            dir,
+                                            tmin,
+                                            tmax,
+                                            visibility,
+                                            prim_object,
+                                            cached_pos_offset,
+                                            prim,
+                                            prim_addr);
 #else
             switch (type & PRIMITIVE_ALL) {
               case PRIMITIVE_TRIANGLE: {
@@ -279,6 +275,9 @@ ccl_device_inline
         else {
           /* instance push */
           object = kernel_data_fetch(prim_object, -prim_addr - 1);
+#if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
+          object_position_offset = kernel_data_fetch(objects, object).position_offset;
+#endif
 
 #if BVH_FEATURE(BVH_MOTION)
           bvh_instance_motion_push(kg, object, ray, &P, &dir, &idir);
@@ -291,7 +290,7 @@ ccl_device_inline
 
           ++stack_ptr;
           kernel_assert(stack_ptr < BVH_STACK_SIZE);
-          stack_push(stack_ptr, ENTRYPOINT_SENTINEL);
+          traversal_stack[stack_ptr] = ENTRYPOINT_SENTINEL;
 
           node_addr = kernel_data_fetch(object_node, object);
         }
@@ -308,7 +307,10 @@ ccl_device_inline
 #endif
 
       object = OBJECT_NONE;
-      node_addr = stack_get(stack_ptr);
+#if !BVH_FEATURE(BVH_MOTION) && !BVH_FEATURE(BVH_HAIR) && !BVH_FEATURE(BVH_POINTCLOUD)
+      object_position_offset = 0;
+#endif
+      node_addr = traversal_stack[stack_ptr];
       --stack_ptr;
     }
   } while (node_addr != ENTRYPOINT_SENTINEL);
