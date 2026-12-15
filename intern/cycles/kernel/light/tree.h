@@ -453,7 +453,7 @@ ccl_device void light_tree_node_importance(const float3 P,
       /* Clamp distance to half the radius of the cluster when splitting is disabled. */
       distance = fmaxf(0.5f * sqrtf(radius_sq), distance);
     }
-    if (in_volume_segment) {
+    if constexpr (in_volume_segment) {
       /* Clamp distance to half the radius of the cluster when splitting is disabled. */
       distance = fmaxf(0.5f * len(centroid - bbox.max), distance);
     }

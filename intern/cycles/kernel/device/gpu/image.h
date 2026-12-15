@@ -198,31 +198,33 @@ ccl_device float4 kernel_image_interp(KernelGlobals kg,
   }
 
   /* float4, byte4, ushort4 and half4 */
+  if constexpr (CUDA_SPEC_HAS_VEC4_IMAGES || CUDA_SPEC_HAS_SCALAR_IMAGES) {
 #ifdef __KERNEL_CUDA__
-  const uint texture_type = __ldg(&info->data_type);
-  const ccl_gpu_image_object_2D tex_obj = (ccl_gpu_image_object_2D)__ldg(
-      reinterpret_cast<const unsigned long long *>(&info->data));
+    const uint texture_type = __ldg(&info->data_type);
+    const ccl_gpu_image_object_2D tex_obj = (ccl_gpu_image_object_2D)__ldg(
+        reinterpret_cast<const unsigned long long *>(&info->data));
 #else
-  const int texture_type = info->data_type;
-  const ccl_gpu_image_object_2D tex_obj = (ccl_gpu_image_object_2D)info->data;
+    const int texture_type = info->data_type;
+    const ccl_gpu_image_object_2D tex_obj = (ccl_gpu_image_object_2D)info->data;
 #endif
-  if constexpr (CUDA_SPEC_HAS_VEC4_IMAGES && !CUDA_SPEC_HAS_SCALAR_IMAGES) {
-    (void)texture_type;
-    return kernel_image_read_2d<float4>(info, tex_obj, sample_uv);
-  }
-  else if constexpr (!CUDA_SPEC_HAS_VEC4_IMAGES && CUDA_SPEC_HAS_SCALAR_IMAGES) {
-    (void)texture_type;
-    const float f = kernel_image_read_2d<float>(info, tex_obj, sample_uv);
-    return make_float4(f, f, f, 1.0f);
-  }
-  else if constexpr (CUDA_SPEC_HAS_VEC4_IMAGES && CUDA_SPEC_HAS_SCALAR_IMAGES) {
-    if (texture_type == IMAGE_DATA_TYPE_FLOAT4 || texture_type == IMAGE_DATA_TYPE_BYTE4 ||
-        texture_type == IMAGE_DATA_TYPE_HALF4 || texture_type == IMAGE_DATA_TYPE_USHORT4)
-    {
+    if constexpr (CUDA_SPEC_HAS_VEC4_IMAGES && !CUDA_SPEC_HAS_SCALAR_IMAGES) {
+      (void)texture_type;
       return kernel_image_read_2d<float4>(info, tex_obj, sample_uv);
     }
-    const float f = kernel_image_read_2d<float>(info, tex_obj, sample_uv);
-    return make_float4(f, f, f, 1.0f);
+    else if constexpr (!CUDA_SPEC_HAS_VEC4_IMAGES && CUDA_SPEC_HAS_SCALAR_IMAGES) {
+      (void)texture_type;
+      const float f = kernel_image_read_2d<float>(info, tex_obj, sample_uv);
+      return make_float4(f, f, f, 1.0f);
+    }
+    else {
+      if (texture_type == IMAGE_DATA_TYPE_FLOAT4 || texture_type == IMAGE_DATA_TYPE_BYTE4 ||
+          texture_type == IMAGE_DATA_TYPE_HALF4 || texture_type == IMAGE_DATA_TYPE_USHORT4)
+      {
+        return kernel_image_read_2d<float4>(info, tex_obj, sample_uv);
+      }
+      const float f = kernel_image_read_2d<float>(info, tex_obj, sample_uv);
+      return make_float4(f, f, f, 1.0f);
+    }
   }
   return missing_rgba;
 }
