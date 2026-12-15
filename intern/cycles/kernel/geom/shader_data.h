@@ -22,6 +22,22 @@
 
 CCL_NAMESPACE_BEGIN
 
+#ifndef CUDA_SPEC_HAS_DU_DV
+#  ifdef __KERNEL_SPEC_HAS_DU_DV__
+#    define CUDA_SPEC_HAS_DU_DV ((__KERNEL_SPEC_HAS_DU_DV__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_DU_DV (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_HAS_NON_BUMP_DU_DV
+#  ifdef __KERNEL_SPEC_HAS_NON_BUMP_DU_DV__
+#    define CUDA_SPEC_HAS_NON_BUMP_DU_DV ((__KERNEL_SPEC_HAS_NON_BUMP_DU_DV__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_NON_BUMP_DU_DV (true)
+#  endif
+#endif
+
 /* ShaderData setup from incoming ray */
 
 ccl_device void shader_setup_object_transforms(KernelGlobals kg,
@@ -130,8 +146,10 @@ ccl_device_inline
     sd->Ng = -sd->Ng;
     sd->N = -sd->N;
 #ifdef __DPDU__
-    sd->dPdu = -sd->dPdu;
-    sd->dPdv = -sd->dPdv;
+    if constexpr (CUDA_SPEC_HAS_DPDU_DPDV) {
+      sd->dPdu = -sd->dPdu;
+      sd->dPdv = -sd->dPdv;
+    }
 #endif
   }
 
@@ -139,7 +157,11 @@ ccl_device_inline
   /* differentials */
   sd->dP = differential_transfer_compact(ray->dP, ray->D, ray->dD, sd->ray_length);
   sd->dI = differential_incoming_compact(ray->dD);
-  differential_dudv_compact(&sd->du, &sd->dv, sd->dPdu, sd->dPdv, sd->dP, sd->Ng);
+  if constexpr (CUDA_SPEC_HAS_DU_DV) {
+    if (CUDA_SPEC_HAS_NON_BUMP_DU_DV || (sd->shader_flag & SD_HAS_BUMP)) {
+      differential_dudv_compact(&sd->du, &sd->dv, sd->dPdu, sd->dPdv, sd->dP, sd->Ng);
+    }
+  }
 #endif
 }
 

@@ -72,15 +72,19 @@ ccl_device_forceinline void integrator_state_read_ray(ConstIntegratorState state
 /* Shadow Ray */
 
 ccl_device_forceinline void integrator_state_write_shadow_ray(
-    IntegratorShadowState state, const ccl_private Ray *ccl_restrict ray)
+    IntegratorShadowState state,
+    const ccl_private Ray *ccl_restrict ray,
+    const bool write_differentials = true)
 {
   INTEGRATOR_STATE_WRITE(state, shadow_ray, P) = ray->P;
   INTEGRATOR_STATE_WRITE(state, shadow_ray, D) = ray->D;
   INTEGRATOR_STATE_WRITE(state, shadow_ray, tmin) = ray->tmin;
   INTEGRATOR_STATE_WRITE(state, shadow_ray, tmax) = ray->tmax;
   INTEGRATOR_STATE_WRITE(state, shadow_ray, time) = ray->time;
-  INTEGRATOR_STATE_WRITE(state, shadow_ray, dP) = ray->dP;
-  INTEGRATOR_STATE_WRITE(state, shadow_ray, dD) = ray->dD;
+  if (write_differentials) {
+    INTEGRATOR_STATE_WRITE(state, shadow_ray, dP) = ray->dP;
+    INTEGRATOR_STATE_WRITE(state, shadow_ray, dD) = ray->dD;
+  }
 }
 
 ccl_device_forceinline void integrator_state_read_shadow_ray(ConstIntegratorShadowState state,

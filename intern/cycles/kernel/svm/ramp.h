@@ -13,7 +13,11 @@ CCL_NAMESPACE_BEGIN
 
 ccl_device_inline float fetch_float(KernelGlobals kg, const int offset)
 {
+#ifdef __KERNEL_CUDA__
+  return __uint_as_float(__ldg(&kernel_data_fetch(svm_nodes, offset)));
+#else
   return __uint_as_float(kernel_data_fetch(svm_nodes, offset));
+#endif
 }
 
 ccl_device_inline float float_ramp_lookup(KernelGlobals kg,

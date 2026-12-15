@@ -12,7 +12,7 @@ CCL_NAMESPACE_BEGIN
 /* Light Path Node */
 
 template<uint64_t node_feature_mask, typename ConstIntegratorGenericState>
-ccl_device_noinline void svm_node_light_path(KernelGlobals kg,
+ccl_device_jit_node_inline void svm_node_light_path(KernelGlobals kg,
                                              ConstIntegratorGenericState state,
                                              const ccl_private ShaderData *sd,
                                              ccl_private float *ccl_restrict stack,

@@ -109,14 +109,15 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
 #endif
 }
 
-ccl_device_inline void path_state_next(KernelGlobals kg,
-                                       IntegratorState state,
-                                       const int label,
-                                       const int runtime_flag)
+ccl_device_inline void path_state_next_cached(KernelGlobals kg,
+                                              IntegratorState state,
+                                              const int label,
+                                              const int runtime_flag,
+                                              PathRayVisibility visibility,
+                                              uint32_t flag,
+                                              const uint16_t rng_offset,
+                                              const uint16_t cur_bounce)
 {
-  PathRayVisibility visibility = INTEGRATOR_STATE(state, path, visibility);
-  uint32_t flag = INTEGRATOR_STATE(state, path, flag);
-
   /* ray through transparent keeps same flags from previous ray and is
    * not counted as a regular bounce, transparent has separate max */
   if (label & (LABEL_TRANSPARENT | LABEL_RAY_PORTAL)) {
@@ -138,11 +139,11 @@ ccl_device_inline void path_state_next(KernelGlobals kg,
     INTEGRATOR_STATE_WRITE(state, path, flag) = flag;
     INTEGRATOR_STATE_WRITE(state, path, transparent_bounce) = transparent_bounce;
     /* Random number generator next bounce. */
-    INTEGRATOR_STATE_WRITE(state, path, rng_offset) += PRNG_BOUNCE_NUM;
+    INTEGRATOR_STATE_WRITE(state, path, rng_offset) = rng_offset + PRNG_BOUNCE_NUM;
     return;
   }
 
-  const int bounce = INTEGRATOR_STATE(state, path, bounce) + 1;
+  const int bounce = (int)cur_bounce + 1;
   if (bounce >= kernel_data.integrator.max_bounce) {
     flag |= PATH_RAY_TERMINATE_AFTER_TRANSPARENT;
   }
@@ -240,7 +241,22 @@ ccl_device_inline void path_state_next(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, bounce) = bounce;
 
   /* Random number generator next bounce. */
-  INTEGRATOR_STATE_WRITE(state, path, rng_offset) += PRNG_BOUNCE_NUM;
+  INTEGRATOR_STATE_WRITE(state, path, rng_offset) = rng_offset + PRNG_BOUNCE_NUM;
+}
+
+ccl_device_inline void path_state_next(KernelGlobals kg,
+                                       IntegratorState state,
+                                       const int label,
+                                       const int runtime_flag)
+{
+  path_state_next_cached(kg,
+                         state,
+                         label,
+                         runtime_flag,
+                         INTEGRATOR_STATE(state, path, visibility),
+                         INTEGRATOR_STATE(state, path, flag),
+                         INTEGRATOR_STATE(state, path, rng_offset),
+                         INTEGRATOR_STATE(state, path, bounce));
 }
 
 #ifdef __VOLUME__

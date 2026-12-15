@@ -1151,12 +1151,17 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   bool has_tiled_images = (scene->dscene.image_textures.size() > 0 &&
                            scene->dscene.image_textures.data() == nullptr);
   bool has_bicubic_images = has_tiled_images;
+  bool has_any_loaded_image = has_tiled_images;
   if (scene->dscene.image_textures.data() != nullptr) {
     const KernelImageTexture *ktexs = scene->dscene.image_textures.data();
     const size_t num_ktexs = scene->dscene.image_textures.size();
     for (size_t i = 0; i < num_ktexs; i++) {
       if (ktexs[i].tile_descriptor_offset != KERNEL_TILE_LOAD_NONE) {
         has_tiled_images = true;
+        has_any_loaded_image = true;
+      }
+      if (ktexs[i].image_info_id != KERNEL_IMAGE_NONE) {
+        has_any_loaded_image = true;
       }
       if (ktexs[i].interpolation == INTERPOLATION_CUBIC ||
           ktexs[i].interpolation == INTERPOLATION_SMART)
@@ -1168,16 +1173,22 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   const bool has_udim_images = (scene->dscene.image_texture_udims.size() > 0);
   bool has_vec4_images = has_tiled_images;
   bool has_scalar_images = has_tiled_images;
+  bool has_3d_images = false;
   {
     thread_scoped_lock lock(image_info_mutex);
-    if (scene->dscene.image_textures.size() > 0 && image_info.size() == 0) {
+    if (has_any_loaded_image && image_info.size() == 0) {
       has_vec4_images = true;
       has_scalar_images = true;
       has_bicubic_images = true;
+      has_3d_images = true;
     }
     else {
       for (size_t i = 0; i < image_info.size(); i++) {
         const KernelImageInfo &info = image_info[i];
+        if (is_nanovdb_type((int)info.data_type)) {
+          has_3d_images = true;
+          continue;
+        }
         if (info.data == 0) {
           continue;
         }
@@ -1197,6 +1208,13 @@ void CUDADevice::optimize_for_scene(Scene *scene)
       }
     }
   }
+  const bool need_lcg_state = has_tiled_images || has_3d_images ||
+                              ((spec_features & KERNEL_FEATURE_HAIR) != 0);
+  const bool has_transparent_shadows = (kdata.integrator.transparent_shadows != 0);
+  const bool has_adaptive_sampling = (kdata.film.pass_adaptive_aux_buffer != PASS_UNUSED);
+  const bool has_lightgroups = (kdata.film.pass_lightgroup != PASS_UNUSED);
+  const bool has_volume_scatter_pass = (kdata.film.pass_volume_scatter != PASS_UNUSED);
+  const CudaSvmSceneScan svm_scan = cuda_svm_scan_scene(scene, spec_features, has_tiled_images);
 
   bool has_volume_attributes = (scene->dscene.object_flag.data() == nullptr);
   if (!has_volume_attributes) {
@@ -1308,6 +1326,26 @@ void CUDADevice::optimize_for_scene(Scene *scene)
                                   has_vec4_images ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_HAS_SCALAR_IMAGES__ %d\n",
                                   has_scalar_images ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_NEED_LCG_STATE__ %d\n",
+                                  need_lcg_state ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_DU_DV__ %d\n",
+                                  svm_scan.has_du_dv ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_NON_BUMP_DU_DV__ %d\n",
+                                  svm_scan.has_non_bump_du_dv ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_DPDU_DPDV__ %d\n",
+                                  svm_scan.has_dpdu_dpdv ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_NON_BUMP_DPDU_DPDV__ %d\n",
+                                  svm_scan.has_non_bump_dpdu_dpdv ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_SHADOW_USES_LIGHT_PATH__ %d\n",
+                                  svm_scan.shadow_uses_light_path ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_TRANSPARENT_SHADOWS__ %d\n",
+                                  has_transparent_shadows ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_ADAPTIVE_SAMPLING__ %d\n",
+                                  has_adaptive_sampling ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_LIGHTGROUPS__ %d\n",
+                                  has_lightgroups ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_VOLUME_SCATTER_PASS__ %d\n",
+                                  has_volume_scatter_pass ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_SPLIT_REFLECT_GGX__ %d\n",
                                   split_reflect_ggx ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_NO_LIGHT_PASSES__ %d\n",
@@ -1637,6 +1675,13 @@ void CUDADevice::optimize_for_scene(Scene *scene)
            << ", img=(t:" << (has_tiled_images ? 1 : 0) << ",u:" << (has_udim_images ? 1 : 0)
            << ",b:" << (has_bicubic_images ? 1 : 0) << ",v4:" << (has_vec4_images ? 1 : 0)
            << ",s1:" << (has_scalar_images ? 1 : 0) << ")"
+           << ", lcg=" << (need_lcg_state ? 1 : 0)
+           << ", dudv=" << (svm_scan.has_du_dv ? 1 : 0) << "/"
+           << (svm_scan.has_non_bump_du_dv ? 1 : 0)
+           << ", dpdu=" << (svm_scan.has_dpdu_dpdv ? 1 : 0) << "/"
+           << (svm_scan.has_non_bump_dpdu_dpdv ? 1 : 0)
+           << ", shlp=" << (svm_scan.shadow_uses_light_path ? 1 : 0)
+           << ", tshad=" << (has_transparent_shadows ? 1 : 0)
            << ", split_ggx=" << (split_reflect_ggx ? 1 : 0)
            << ", inline_svm=" << (inline_svm ? 1 : 0) << ", svm_jit=(surf="
            << svm_jit.surface_compiled << "/" << svm_jit.surface_total

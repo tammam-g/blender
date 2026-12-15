@@ -214,10 +214,18 @@ ccl_device_inline const ccl_global T &svm_node_get(KernelGlobals kg, ccl_private
 
 ccl_device_inline float4 svm_node_get_data_float4(KernelGlobals kg, const int offset)
 {
+#ifdef __KERNEL_CUDA__
+  const ccl_global uint *p = &kernel_data_fetch(svm_nodes, offset);
+  return make_float4(__uint_as_float(__ldg(p)),
+                     __uint_as_float(__ldg(p + 1)),
+                     __uint_as_float(__ldg(p + 2)),
+                     __uint_as_float(__ldg(p + 3)));
+#else
   return make_float4(__uint_as_float(kernel_data_fetch(svm_nodes, offset)),
                      __uint_as_float(kernel_data_fetch(svm_nodes, offset + 1)),
                      __uint_as_float(kernel_data_fetch(svm_nodes, offset + 2)),
                      __uint_as_float(kernel_data_fetch(svm_nodes, offset + 3)));
+#endif
 }
 
 /* Shading Helpers */

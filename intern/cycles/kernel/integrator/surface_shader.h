@@ -1264,6 +1264,14 @@ ccl_device Spectrum surface_shader_apply_holdout(ccl_private ShaderData *sd)
 
 /* Surface Evaluation */
 
+#ifndef CUDA_SPEC_NEED_LCG_STATE
+#  ifdef __KERNEL_SPEC_NEED_LCG_STATE__
+#    define CUDA_SPEC_NEED_LCG_STATE ((__KERNEL_SPEC_NEED_LCG_STATE__) != 0)
+#  else
+#    define CUDA_SPEC_NEED_LCG_STATE (true)
+#  endif
+#endif
+
 template<uint64_t node_feature_mask, typename ConstIntegratorGenericState>
 ccl_device void surface_shader_eval(KernelGlobals kg,
                                     ConstIntegratorGenericState state,
@@ -1274,7 +1282,13 @@ ccl_device void surface_shader_eval(KernelGlobals kg,
                                     bool use_caustics_storage = false)
 {
   /* Initialize additional RNG for BSDFs and image textures. */
+#ifdef __OSL__
   sd->lcg_state = integrator_state_lcg_init(state, 0xb4bc3953);
+#else
+  if constexpr (CUDA_SPEC_NEED_LCG_STATE) {
+    sd->lcg_state = integrator_state_lcg_init(state, 0xb4bc3953);
+  }
+#endif
 
   /* If path is being terminated, we are tracing a shadow ray or evaluating
    * emission, then we don't need to store closures. The emission and shadow

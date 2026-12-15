@@ -281,6 +281,22 @@ ccl_device_inline float3 triangle_point_from_uv_and_verts(KernelGlobals kg,
   return P;
 }
 
+#ifndef CUDA_SPEC_HAS_DPDU_DPDV
+#  ifdef __KERNEL_SPEC_HAS_DPDU_DPDV__
+#    define CUDA_SPEC_HAS_DPDU_DPDV ((__KERNEL_SPEC_HAS_DPDU_DPDV__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_DPDU_DPDV (true)
+#  endif
+#endif
+
+#ifndef CUDA_SPEC_HAS_NON_BUMP_DPDU_DPDV
+#  ifdef __KERNEL_SPEC_HAS_NON_BUMP_DPDU_DPDV__
+#    define CUDA_SPEC_HAS_NON_BUMP_DPDU_DPDV ((__KERNEL_SPEC_HAS_NON_BUMP_DPDU_DPDV__) != 0)
+#  else
+#    define CUDA_SPEC_HAS_NON_BUMP_DPDU_DPDV (true)
+#  endif
+#endif
+
 ccl_device_inline void triangle_shader_setup(KernelGlobals kg, ccl_private ShaderData *sd)
 {
 #ifdef __KERNEL_CUDA__
@@ -354,8 +370,20 @@ ccl_device_inline void triangle_shader_setup(KernelGlobals kg, ccl_private Shade
     const Transform tfm = object_get_transform(kg, sd);
     sd->P = transform_point(&tfm, P);
 #ifdef __DPDU__
-    sd->dPdu = transform_direction(&tfm, e1);
-    sd->dPdv = transform_direction(&tfm, e2);
+    if constexpr (CUDA_SPEC_HAS_DPDU_DPDV) {
+      if (CUDA_SPEC_HAS_NON_BUMP_DPDU_DPDV ||
+          (
+#  ifdef __KERNEL_CUDA__
+              __ldg(&kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags)
+#  else
+              kernel_data_fetch(shaders, (sd->shader & SHADER_MASK)).flags
+#  endif
+              & SD_HAS_BUMP))
+      {
+        sd->dPdu = transform_direction(&tfm, e1);
+        sd->dPdv = transform_direction(&tfm, e2);
+      }
+    }
 #endif
     const Transform itfm = object_get_inverse_transform(kg, sd);
     sd->Ng = normalize(transform_direction_transposed(&itfm, Ng));
@@ -367,8 +395,10 @@ ccl_device_inline void triangle_shader_setup(KernelGlobals kg, ccl_private Shade
     sd->Ng = Ng;
     sd->N = N;
 #ifdef __DPDU__
-    sd->dPdu = e1;
-    sd->dPdv = e2;
+    if constexpr (CUDA_SPEC_HAS_DPDU_DPDV) {
+      sd->dPdu = e1;
+      sd->dPdv = e2;
+    }
 #endif
   }
 }

@@ -25,6 +25,14 @@
 
 CCL_NAMESPACE_BEGIN
 
+struct CudaSvmSceneScan {
+  bool has_du_dv = true;
+  bool has_non_bump_du_dv = true;
+  bool has_dpdu_dpdv = true;
+  bool has_non_bump_dpdu_dpdv = true;
+  bool shadow_uses_light_path = true;
+};
+
 struct CudaSvmJitResult {
   string code;
   int surface_compiled = 0;
@@ -1729,6 +1737,213 @@ static bool svm_jit_compile_shader_body(const int *nodes,
 }
 
 }  // namespace
+
+static bool svm_jit_is_derivative_node(const uint node_type)
+{
+  switch (node_type) {
+#define SHADER_NODE_TYPE(name)
+#define SHADER_NODE_TYPE_DERIVATIVE(name) case name##_DERIVATIVE:
+#include "kernel/svm/node_types_template.h"
+#undef SHADER_NODE_TYPE
+#undef SHADER_NODE_TYPE_DERIVATIVE
+    case NODE_ENTER_BUMP_EVAL:
+    case NODE_LEAVE_BUMP_EVAL:
+    case NODE_SET_BUMP:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static CudaSvmSceneScan cuda_svm_scan_scene(Scene *scene,
+                                            const uint64_t spec_features,
+                                            const bool has_tiled_images)
+{
+  CudaSvmSceneScan scan;
+  scan.shadow_uses_light_path = ((spec_features & KERNEL_FEATURE_NODE_LIGHT_PATH) != 0);
+  if (!scene || !scene->dscene.svm_nodes.data() || scene->dscene.svm_nodes.size() == 0) {
+    return scan;
+  }
+
+  const int *nodes = scene->dscene.svm_nodes.data();
+  const int total_words = (int)scene->dscene.svm_nodes.size();
+  const int num_shaders = (int)scene->shaders.size();
+  const int jump_node_size = 1 + (int)(sizeof(SVMNodeShaderJump) / sizeof(uint));
+  if (num_shaders <= 0 || num_shaders * jump_node_size > total_words) {
+    return scan;
+  }
+
+  const KernelShader *kshaders = (scene->dscene.shaders.data() != nullptr &&
+                                  scene->dscene.shaders.size() >= (size_t)num_shaders) ?
+                                     scene->dscene.shaders.data() :
+                                     nullptr;
+
+  /* Identify shaders that can execute in shadow/light_nee kernels. */
+  set<int> shadow_or_light_ids;
+  if (scene->dscene.lights.size() > 0 && scene->dscene.lights.data() == nullptr) {
+    /* Conservative if lights array is unavailable on host. */
+    for (int sid = 0; sid < num_shaders; sid++) {
+      shadow_or_light_ids.insert(sid);
+    }
+  }
+  else {
+    const int bg_shader_id = scene->dscene.data.background.surface_shader & SHADER_MASK;
+    if (bg_shader_id >= 0 && bg_shader_id < num_shaders) {
+      shadow_or_light_ids.insert(bg_shader_id);
+    }
+    if ((spec_features & KERNEL_FEATURE_VOLUME) &&
+        scene->dscene.data.background.volume_shader != SHADER_NONE)
+    {
+      const int bg_vol_id = scene->dscene.data.background.volume_shader & SHADER_MASK;
+      if (bg_vol_id >= 0 && bg_vol_id < num_shaders) {
+        shadow_or_light_ids.insert(bg_vol_id);
+      }
+    }
+    if (scene->dscene.lights.data()) {
+      const KernelLight *klights = scene->dscene.lights.data();
+      const size_t num_klights = scene->dscene.lights.size();
+      for (size_t li = 0; li < num_klights; li++) {
+        const int sid = klights[li].shader_id & SHADER_MASK;
+        if (sid >= 0 && sid < num_shaders) {
+          shadow_or_light_ids.insert(sid);
+        }
+      }
+    }
+    if (scene->default_surface && scene->default_surface->id < (uint)num_shaders) {
+      shadow_or_light_ids.insert((int)scene->default_surface->id);
+    }
+    if (scene->default_light && scene->default_light->id < (uint)num_shaders) {
+      shadow_or_light_ids.insert((int)scene->default_light->id);
+    }
+    for (int i = 0; i < num_shaders; i++) {
+      Shader *sh = scene->shaders[i];
+      if (!sh || sh->id >= (uint)num_shaders) {
+        continue;
+      }
+      const int sid = (int)sh->id;
+      if (sh->emission_sampling != EMISSION_SAMPLING_NONE || !is_zero(sh->emission_estimate) ||
+          sh->has_surface_transparent || sh->has_surface_shadow_transparency() ||
+          ((spec_features & KERNEL_FEATURE_VOLUME) && sh->has_volume))
+      {
+        shadow_or_light_ids.insert(sid);
+      }
+    }
+  }
+
+  const bool has_hair = ((spec_features & KERNEL_FEATURE_HAIR) != 0);
+  bool has_du_dv = has_tiled_images;
+  bool has_non_bump_du_dv = has_tiled_images;
+  bool has_dpdu_dpdv = has_tiled_images || has_hair;
+  bool has_non_bump_dpdu_dpdv = has_tiled_images || has_hair;
+  bool shadow_uses_light_path = false;
+
+  auto scan_graph = [&](const int start_offset,
+                        bool &out_deriv,
+                        bool &out_vec_disp,
+                        bool &out_light_path) -> bool {
+    int pos = start_offset;
+    int steps = 0;
+    while (true) {
+      if (pos < 0 || pos >= total_words || steps > 16384) {
+        return false;
+      }
+      int jtarget = -1;
+      bool dummy_heavy = false;
+      const int step = svm_jit_node_size_words(nodes, total_words, pos, dummy_heavy, jtarget);
+      if (step <= 0) {
+        return false;
+      }
+      const uint node_type = (uint)nodes[pos];
+      if (node_type == NODE_END) {
+        return true;
+      }
+      if (svm_jit_is_derivative_node(node_type)) {
+        out_deriv = true;
+      }
+      if (node_type == NODE_VECTOR_DISPLACEMENT) {
+        out_vec_disp = true;
+      }
+      if (node_type == NODE_GEOMETRY) {
+        SVMNodeGeometry g;
+        memcpy(&g, &nodes[pos + 1], sizeof(g));
+        if (g.geom_type == NODE_GEOM_T) {
+          out_vec_disp = true;
+        }
+      }
+      if (node_type == NODE_CLOSURE_BSDF) {
+        SVMNodeClosureBsdf bn;
+        memcpy(&bn, &nodes[pos + 1], sizeof(bn));
+        if (bn.closure_type == CLOSURE_BSDF_HAIR_REFLECTION_ID ||
+            bn.closure_type == CLOSURE_BSDF_HAIR_TRANSMISSION_ID ||
+            bn.closure_type == CLOSURE_BSDF_HAIR_CHIANG_ID ||
+            bn.closure_type == CLOSURE_BSDF_HAIR_HUANG_ID)
+        {
+          out_vec_disp = true;
+        }
+      }
+      if (node_type == NODE_LIGHT_PATH) {
+        SVMNodeLightPath lp;
+        memcpy(&lp, &nodes[pos + 1], sizeof(lp));
+        if (lp.path_type == NODE_LP_ray_diffuse || lp.path_type == NODE_LP_ray_glossy ||
+            lp.path_type == NODE_LP_ray_transmission || lp.path_type == NODE_LP_ray_transparent)
+        {
+          out_light_path = true;
+        }
+      }
+      pos += step;
+      steps++;
+    }
+  };
+
+  for (int sid = 0; sid < num_shaders; sid++) {
+    const int jbase = sid * jump_node_size;
+    if ((uint)nodes[jbase] != NODE_SHADER_JUMP) {
+      return scan;
+    }
+    SVMNodeShaderJump jump;
+    memcpy(&jump, &nodes[jbase + 1], sizeof(jump));
+
+    const bool is_bump = (kshaders != nullptr) && ((kshaders[sid].flags & SD_HAS_BUMP) != 0);
+    const bool is_shadow_or_light = (shadow_or_light_ids.find(sid) != shadow_or_light_ids.end());
+
+    bool deriv = false;
+    bool vec_disp = false;
+    bool light_path = false;
+    if (!scan_graph(jump.offset_surface, deriv, vec_disp, light_path)) {
+      return scan;
+    }
+    if ((spec_features & KERNEL_FEATURE_VOLUME) != 0) {
+      bool vol_deriv = false;
+      bool vol_vec_disp = false;
+      if (!scan_graph(jump.offset_volume, vol_deriv, vol_vec_disp, light_path)) {
+        return scan;
+      }
+    }
+
+    if (deriv) {
+      has_du_dv = true;
+      has_dpdu_dpdv = true;
+      if (!is_bump) {
+        has_non_bump_du_dv = true;
+        has_non_bump_dpdu_dpdv = true;
+      }
+    }
+    if (vec_disp) {
+      has_dpdu_dpdv = true;
+      has_non_bump_dpdu_dpdv = true;
+    }
+    if (is_shadow_or_light && light_path) {
+      shadow_uses_light_path = true;
+    }
+  }
+
+  scan.has_du_dv = has_du_dv;
+  scan.has_non_bump_du_dv = has_non_bump_du_dv;
+  scan.has_dpdu_dpdv = has_dpdu_dpdv;
+  scan.has_non_bump_dpdu_dpdv = has_non_bump_dpdu_dpdv;
+  scan.shadow_uses_light_path = shadow_uses_light_path;
+  return scan;
+}
 
 static CudaSvmJitResult cuda_svm_jit_generate(Scene *scene,
                                               const uint64_t spec_features,
