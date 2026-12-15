@@ -1055,6 +1055,18 @@ void CUDADevice::optimize_for_scene(Scene *scene)
     }
   }
 
+  bool has_volume_attributes = (scene->dscene.object_flag.data() == nullptr);
+  if (!has_volume_attributes) {
+    const uint *obj_flags = scene->dscene.object_flag.data();
+    const size_t num_obj_flags = scene->dscene.object_flag.size();
+    for (size_t i = 0; i < num_obj_flags; i++) {
+      if (obj_flags[i] & SD_OBJECT_HAS_VOLUME_ATTRIBUTES) {
+        has_volume_attributes = true;
+        break;
+      }
+    }
+  }
+
   const int spec_max_closures = clamp(
       max(max_surface_closures, min_surface_closures), min_surface_closures, MAX_CLOSURE);
 
@@ -1159,7 +1171,7 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   global_defines += string_printf("#define __KERNEL_SPEC_OUTLINED_NOINLINE__ %d\n",
                                   outlined_noinline ? 1 : 0);
 #  ifdef WITH_NANOVDB
-  if (spec_features & KERNEL_FEATURE_VOLUME) {
+  if ((spec_features & KERNEL_FEATURE_VOLUME) && has_volume_attributes) {
     global_defines += "#define WITH_NANOVDB\n";
   }
 #  endif
