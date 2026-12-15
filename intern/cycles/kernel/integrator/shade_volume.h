@@ -2878,7 +2878,13 @@ ccl_device VolumeIntegrateEvent volume_integrate(KernelGlobals kg,
     return VOLUME_PATH_ATTENUATED;
   }
 
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+  ShaderClosure sd_closures[MAX_CLOSURE];
   ShaderData sd;
+  sd.closure = sd_closures;
+#else
+  ShaderData sd;
+#endif
   /* FIXME: `object` is used for light linking. We read the bottom of the stack for simplicity, but
    * this does not work for overlapping volumes. */
   shader_setup_from_volume(&sd, ray, INTEGRATOR_STATE_ARRAY(state, volume_stack, 0, object));
@@ -2916,7 +2922,13 @@ volume_integrate_ray_marching(KernelGlobals kg,
     return VOLUME_PATH_ATTENUATED;
   }
 
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+  ShaderClosure sd_closures[MAX_CLOSURE];
   ShaderData sd;
+  sd.closure = sd_closures;
+#else
+  ShaderData sd;
+#endif
   /* FIXME: `object` is used for light linking. We read the bottom of the stack for simplicity, but
    * this does not work for overlapping volumes. */
   shader_setup_from_volume(&sd, ray, INTEGRATOR_STATE_ARRAY(state, volume_stack, 0, object));

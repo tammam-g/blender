@@ -772,7 +772,13 @@ ccl_device int integrate_surface(KernelGlobals kg,
   PROFILING_INIT_FOR_SHADER(kg, PROFILING_SHADE_SURFACE_SETUP);
 
   /* Setup shader data. */
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+  ShaderClosure sd_closures[MAX_CLOSURE];
   ShaderData sd;
+  sd.closure = sd_closures;
+#else
+  ShaderData sd;
+#endif
   integrate_surface_shader_setup(kg, state, &sd);
   PROFILING_SHADER(sd.object, sd.shader);
 

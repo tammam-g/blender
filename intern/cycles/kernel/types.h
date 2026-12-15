@@ -1139,11 +1139,20 @@ struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
   Spectrum closure_emission_background;
   Spectrum closure_transparent_extinction;
 
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+  /* Store closures in a separate stack array so LLVM/NVVM SROA can promote scalar
+   * ShaderData fields to registers without aliasing against &sd->closure[i]. */
+  ccl_private struct ShaderClosure *closure;
+#else
   /* At the end so we can adjust size in ShaderDataTinyStorage. */
   struct ShaderClosure closure[MAX_CLOSURE];
+#endif
 };
 
-#ifdef __KERNEL_GPU__
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+using ShaderDataTinyStorage = ShaderData;
+using ShaderDataCausticsStorage = ShaderData;
+#elif defined(__KERNEL_GPU__)
 /* ShaderDataTinyStorage needs the same alignment as ShaderData, or else
  * the pointer cast in AS_SHADER_DATA invokes undefined behavior. */
 struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderDataTinyStorage {
@@ -1161,8 +1170,12 @@ using ShaderDataTinyStorage = ShaderData;
 using ShaderDataCausticsStorage = ShaderData;
 #endif
 
-#define AS_SHADER_DATA(shader_data_tiny_storage) \
-  ((ccl_private ShaderData *)shader_data_tiny_storage)
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+#  define AS_SHADER_DATA(shader_data_tiny_storage) (shader_data_tiny_storage)
+#else
+#  define AS_SHADER_DATA(shader_data_tiny_storage) \
+    ((ccl_private ShaderData *)shader_data_tiny_storage)
+#endif
 
 /* Compact volume closures storage.
  *

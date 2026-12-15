@@ -1095,11 +1095,16 @@ void CUDADevice::optimize_for_scene(Scene *scene)
 
   const char *split_ggx_env = getenv("CYCLES_CUDA_SPEC_SPLIT_REFLECT_GGX");
   const bool split_reflect_ggx = !(split_ggx_env != nullptr && strcmp(split_ggx_env, "0") == 0);
+  const char *sep_closures_env = getenv("CYCLES_CUDA_SPEC_SEPARATE_CLOSURES");
+  const bool separate_closures = !(sep_closures_env != nullptr &&
+                                   strcmp(sep_closures_env, "0") == 0);
 
   string global_defines;
   global_defines += string_printf("#define __KERNEL_FEATURES__ %lluULL\n",
                                   (unsigned long long)spec_features);
   global_defines += string_printf("#define __MAX_CLOSURE__ %d\n", spec_max_closures);
+  global_defines += string_printf("#define __KERNEL_SPEC_SEPARATE_CLOSURES__ %d\n",
+                                  separate_closures ? 1 : 0);
   global_defines += string_printf("#define __SVM_EVAL_STACK_SIZE__ %d\n", spec_svm_stack);
   global_defines += string_printf("#define __KERNEL_CLOSURE_MASK__ %lluULL\n",
                                   (unsigned long long)closure_mask);
