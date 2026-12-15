@@ -16,9 +16,15 @@ ccl_device ccl_private ShaderClosure *closure_alloc(ccl_private ShaderData *sd,
   kernel_assert(size <= sizeof(ShaderClosure));
   (void)size;
 
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+  if (sd->num_closure_left == 0 || sd->closure == nullptr) {
+    return nullptr;
+  }
+#else
   if (sd->num_closure_left == 0) {
     return nullptr;
   }
+#endif
 
   ccl_private ShaderClosure *sc = &sd->closure[sd->num_closure];
 
@@ -41,7 +47,11 @@ ccl_device ccl_private void *closure_alloc_extra(ccl_private ShaderData *sd, con
    * found linked list iteration and iteration with skipping to be slower. */
   const int num_extra = ((size + sizeof(ShaderClosure) - 1) / sizeof(ShaderClosure));
 
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+  if (num_extra > sd->num_closure_left || sd->closure == nullptr) {
+#else
   if (num_extra > sd->num_closure_left) {
+#endif
     /* Remove previous closure if it was allocated. */
     sd->num_closure--;
     sd->num_closure_left++;

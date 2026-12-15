@@ -1146,7 +1146,7 @@ struct ccl_align(SHADER_DATA_ALIGNMENT) ShaderData {
 #if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
   /* Store closures in a separate stack array so LLVM/NVVM SROA can promote scalar
    * ShaderData fields to registers without aliasing against &sd->closure[i]. */
-  ccl_private struct ShaderClosure *closure;
+  ccl_private struct ShaderClosure *closure = nullptr;
 #else
   /* At the end so we can adjust size in ShaderDataTinyStorage. */
   struct ShaderClosure closure[MAX_CLOSURE];

@@ -63,6 +63,10 @@ integrate_surface_mnee(KernelGlobals kg,
 
   ShaderDataCausticsStorage emission_sd_storage;
   ccl_private ShaderData *emission_sd = AS_SHADER_DATA(&emission_sd_storage);
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+  ShaderClosure mnee_closures[CAUSTICS_MAX_CLOSURE];
+  emission_sd->closure = mnee_closures;
+#endif
 
   Spectrum mnee_throughput = zero_spectrum();
   float3 mnee_wo = zero_float3();

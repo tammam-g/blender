@@ -26,16 +26,22 @@ ccl_device void bsdf_transparent_setup(ccl_private ShaderData *sd,
   sd->closure_transparent_extinction += weight;
 
   if (sd->runtime_flag & SR_TRANSPARENT) {
-    /* Add weight to existing transparent BSDF. */
-    for (int i = 0; i < sd->num_closure; i++) {
-      ccl_private ShaderClosure *sc = &sd->closure[i];
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+    if (sd->closure != nullptr) {
+#endif
+      /* Add weight to existing transparent BSDF. */
+      for (int i = 0; i < sd->num_closure; i++) {
+        ccl_private ShaderClosure *sc = &sd->closure[i];
 
-      if (sc->type == CLOSURE_BSDF_TRANSPARENT_ID) {
-        sc->weight += weight;
-        sc->sample_weight += sample_weight;
-        break;
+        if (sc->type == CLOSURE_BSDF_TRANSPARENT_ID) {
+          sc->weight += weight;
+          sc->sample_weight += sample_weight;
+          break;
+        }
       }
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
     }
+#endif
   }
   else {
     sd->runtime_flag |= SR_BSDF | SR_TRANSPARENT;
@@ -44,7 +50,13 @@ ccl_device void bsdf_transparent_setup(ccl_private ShaderData *sd,
       /* In this case the number of closures is set to zero to disable
        * all others, but we still want to get transparency so increase
        * the number just for this. */
+#if defined(__KERNEL_SPEC_SEPARATE_CLOSURES__) && __KERNEL_SPEC_SEPARATE_CLOSURES__
+      if (sd->closure != nullptr) {
+        sd->num_closure_left = 1;
+      }
+#else
       sd->num_closure_left = 1;
+#endif
     }
 
     /* Create new transparent BSDF. */
