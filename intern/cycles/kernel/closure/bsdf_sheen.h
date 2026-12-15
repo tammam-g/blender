@@ -24,8 +24,11 @@ struct SheenBsdf {
   float3 T, B;
 };
 
-#if !defined(__KERNEL_SPEC_CLOSURE_PAD_BYTES__) || !defined(__KERNEL_CLOSURE_MASK__) || \
-    ((((__KERNEL_CLOSURE_MASK__) >> CLOSURE_BSDF_SHEEN_ID) & 1ULL) != 0ULL)
+#ifdef __KERNEL_CLOSURE_MASK__
+static_assert((((__KERNEL_CLOSURE_MASK__) >> (uint)CLOSURE_BSDF_SHEEN_ID) & 1ULL) == 0ULL ||
+                  sizeof(ShaderClosure) >= sizeof(SheenBsdf),
+              "SheenBsdf is too large!");
+#else
 static_assert(sizeof(ShaderClosure) >= sizeof(SheenBsdf), "SheenBsdf is too large!");
 #endif
 
