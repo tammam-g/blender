@@ -338,11 +338,13 @@ ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
     ccl_gpu_kernel_signature(integrator_shade_surface,
                              const ccl_global int *path_index_array,
                              ccl_global float *render_buffer,
-                             const int work_size)
+                             const int work_size,
+                             const ccl_global int *d_work_size)
 {
   const int global_index = ccl_gpu_global_id_x();
+  const int active_work_size = (d_work_size) ? *d_work_size : work_size;
 
-  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+  if (ccl_gpu_kernel_within_bounds(global_index, active_work_size)) {
     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
     ccl_gpu_kernel_call(integrator_shade_surface(nullptr, state, render_buffer));
   }
@@ -596,7 +598,8 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORT_BLOCK_SIZE)
                              const int num_states_limit,
                              ccl_global int *indices,
                              const int kernel_index,
-                             const int sub_blocks)
+                             const int sub_blocks,
+                             ccl_global int *d_num_queued_paths)
 #endif
 
 {
@@ -624,8 +627,10 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORT_BLOCK_SIZE)
                                d_queued_kernel,
                                d_shader_sort_key,
                                key_offsets,
-                               sub_blocks);
+                               sub_blocks,
+                               d_num_queued_paths);
 #else
+  (void)d_num_queued_paths;
   gpu_parallel_sort_write_pass(num_states,
                                partition_size,
                                num_states_limit,

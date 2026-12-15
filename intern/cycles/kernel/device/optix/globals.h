@@ -29,6 +29,7 @@ struct KernelParamsOptiX {
   const int *path_index_array;
   float *render_buffer;
   uint *shader_eval_cache_miss;
+  const int *indirect_work_size;
   int shader_eval_offset;
 
   /* Init kernel arguments */

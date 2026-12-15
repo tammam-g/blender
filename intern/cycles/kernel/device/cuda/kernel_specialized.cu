@@ -130,11 +130,13 @@ ccl_gpu_spec_kernel(GPU_SPEC_SURFACE_BLOCK_THREADS, GPU_SPEC_SURFACE_MIN_BLOCKS)
     ccl_gpu_kernel_signature(integrator_shade_surface,
                              const ccl_global int *path_index_array,
                              ccl_global float *render_buffer,
-                             const int work_size)
+                             const int work_size,
+                             const ccl_global int *d_work_size)
 {
   const int global_index = ccl_gpu_global_id_x();
+  const int active_work_size = (d_work_size) ? *d_work_size : work_size;
 
-  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+  if (ccl_gpu_kernel_within_bounds(global_index, active_work_size)) {
     const int state = (path_index_array) ? path_index_array[global_index] : global_index;
     ccl_gpu_kernel_call(integrator_shade_surface(nullptr, state, render_buffer));
   }

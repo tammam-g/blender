@@ -37,6 +37,7 @@ class OptiXDeviceQueue : public CUDADeviceQueue {
   device_ptr cached_path_index_array_ = 0;
   device_ptr cached_render_buffer_ = 0;
   device_ptr cached_shader_eval_cache_miss_ = 0;
+  device_ptr cached_indirect_work_size_ = 0;
   int32_t cached_shader_eval_offset_ = 0;
   int32_t cached_num_tiles_ = 0;
   int32_t cached_max_tile_work_size_ = 0;

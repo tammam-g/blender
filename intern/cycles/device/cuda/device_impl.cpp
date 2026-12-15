@@ -1744,10 +1744,18 @@ void CUDADevice::reserve_local_memory(const uint64_t kernel_features)
     device_ptr d_path_index = 0;
     device_ptr d_render_buffer = 0;
     int d_work_size = 0;
-    DeviceKernelArguments args(&d_path_index, &d_render_buffer, &d_work_size);
+    device_ptr d_indirect_work_size = 0;
 
     queue.init_execution();
-    queue.enqueue(test_kernel, 1, args);
+    if (test_kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE) {
+      DeviceKernelArguments args(
+          &d_path_index, &d_render_buffer, &d_work_size, &d_indirect_work_size);
+      queue.enqueue(test_kernel, 1, args);
+    }
+    else {
+      DeviceKernelArguments args(&d_path_index, &d_render_buffer, &d_work_size);
+      queue.enqueue(test_kernel, 1, args);
+    }
     queue.synchronize();
   }
 

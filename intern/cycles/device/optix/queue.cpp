@@ -144,6 +144,12 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
     set_launch_param_cached(
         offsetof(KernelParamsOptiX, render_buffer), 1, (1u << 1), cached_render_buffer_);
   }
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW) {
+    set_launch_param_cached(offsetof(KernelParamsOptiX, indirect_work_size),
+                            3,
+                            (1u << 6),
+                            cached_indirect_work_size_);
+  }
   if (kernel == DEVICE_KERNEL_SHADER_EVAL_DISPLACE ||
       kernel == DEVICE_KERNEL_SHADER_EVAL_BACKGROUND ||
       kernel == DEVICE_KERNEL_SHADER_EVAL_CURVE_SHADOW_TRANSPARENCY ||

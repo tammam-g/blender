@@ -200,7 +200,8 @@ ccl_device_inline void gpu_parallel_sort_write_pass_impl(const uint num_states,
                                                          ccl_global ushort *d_queued_kernel,
                                                          ccl_global uint *d_shader_sort_key,
                                                          ccl_global int *partition_key_offsets,
-                                                         const int sub_blocks = 1)
+                                                         const int sub_blocks = 1,
+                                                         ccl_global int *d_num_queued_paths = nullptr)
 {
 #ifndef __KERNEL_METAL__
 #  ifndef __KERNEL_ONEAPI__
@@ -305,9 +306,13 @@ ccl_device_inline void gpu_parallel_sort_write_pass_impl(const uint num_states,
         __syncthreads();
       }
     }
+    if (d_num_queued_paths != nullptr && grid_id == ccl_gpu_grid_dim_x - 1 && local_id == 0) {
+      *d_num_queued_paths = min(partition_offset + chunk_base, num_states_limit);
+    }
   }
 #else
   (void)sub_blocks;
+  (void)d_num_queued_paths;
   int partition_offset = 0;
   for (uint i = 0; i < grid_id; i++) {
     partition_offset += partition_key_offsets[max_shaders + i * (max_shaders + 1)];

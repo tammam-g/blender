@@ -34,6 +34,9 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_intersect_closest()
 extern "C" __global__ void __raygen__kernel_optix_integrator_intersect_shadow()
 {
   const int global_index = optixGetLaunchIndex().x;
+  if (kernel_params.indirect_work_size && global_index >= *kernel_params.indirect_work_size) {
+    return;
+  }
   const int path_index = (kernel_params.path_index_array) ?
                              kernel_params.path_index_array[global_index] :
                              global_index;

@@ -490,12 +490,43 @@ void PathTraceWorkGPU::enqueue_reset()
   /* No active paths, reset to zero to avoid unnecessary work and exceeding
    * new max number of paths if it changed. */
   max_active_main_path_index_ = 0;
+  camera_surface_hit_ratio_ = 1.0f;
+  bounce_surface_hit_ratio_ = 1.0f;
+  active_chain_surface_hit_ratio_ = 1.0f;
+  has_measured_camera_hit_ratio_ = false;
+  has_measured_bounce_hit_ratio_ = false;
+  just_initialized_camera_ = false;
+  pending_hit_probe_is_camera_ = false;
+  pending_hit_probe_closest_ = 0;
+  pending_hit_probe_surface_before_ = 0;
+  closest_chain_probe_counter_ = 0;
 }
 
 bool PathTraceWorkGPU::enqueue_path_iteration()
 {
   /* Find kernel to execute, with max number of queued paths. */
   const IntegratorQueueCounter *queue_counter = integrator_queue_counter_.data();
+
+  if (pending_hit_probe_closest_ > 0) {
+    const int added = max(
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE] -
+            pending_hit_probe_surface_before_,
+        0);
+    const float measured = clamp(float(added) / float(pending_hit_probe_closest_), 0.05f, 1.0f);
+    if (pending_hit_probe_is_camera_) {
+      camera_surface_hit_ratio_ = has_measured_camera_hit_ratio_ ?
+                                      (0.5f * camera_surface_hit_ratio_ + 0.5f * measured) :
+                                      measured;
+      has_measured_camera_hit_ratio_ = true;
+    }
+    else {
+      bounce_surface_hit_ratio_ = has_measured_bounce_hit_ratio_ ?
+                                      (0.5f * bounce_surface_hit_ratio_ + 0.5f * measured) :
+                                      measured;
+      has_measured_bounce_hit_ratio_ = true;
+    }
+    pending_hit_probe_closest_ = 0;
+  }
 
   int num_active_paths = 0;
   for (int i = 0; i < DEVICE_GPU_KERNEL_INTEGRATOR_NUM; i++) {
@@ -511,6 +542,9 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
   if (kernel == DEVICE_KERNEL_NUM) {
     return false;
   }
+
+  const bool is_optix =
+      (device_->get_bvh_layout_mask(device_scene_->data.kernel_features) & BVH_LAYOUT_OPTIX) != 0;
 
   /* For kernels that add shadow paths, check if there is enough space available.
    * If not, schedule shadow kernels first to clear out the shadow paths. */
@@ -550,6 +584,15 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
          * free. */
         if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE]) {
           enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
+          if (is_optix) {
+            const int max_shadow_after =
+                queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW] +
+                queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE];
+            if (max_shadow_after > 0) {
+              enqueue_path_iteration(
+                  DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW, INT_MAX, max_shadow_after);
+            }
+          }
           return true;
         }
         if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW]) {
@@ -583,17 +626,110 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
   /* Schedule kernel with maximum number of queued items. */
   enqueue_path_iteration(kernel, num_paths_limit);
 
+  bool chained_shade_surface = false;
+  auto try_chain_shade_surface = [&](const int closest_work_size, const bool is_camera_wave) {
+    if (closest_work_size < 8192 || num_sort_partitions_ <= 1 ||
+        !queue_->supports_local_atomic_sort() ||
+        (device_scene_->data.kernel_features &
+         (KERNEL_FEATURE_NODE_RAYTRACE | KERNEL_FEATURE_OSL_SHADING)))
+    {
+      return;
+    }
+    const bool has_measured = is_camera_wave ? has_measured_camera_hit_ratio_ :
+                                               has_measured_bounce_hit_ratio_;
+    const float hit_ratio = is_camera_wave ? camera_surface_hit_ratio_ : bounce_surface_hit_ratio_;
+    const bool need_probe = !has_measured || hit_ratio < 0.65f ||
+                            ((++closest_chain_probe_counter_ & 15) == 0);
+    if (need_probe) {
+      pending_hit_probe_closest_ = closest_work_size;
+      pending_hit_probe_is_camera_ = is_camera_wave;
+      pending_hit_probe_surface_before_ =
+          queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE];
+      return;
+    }
+    const int num_active_shadow =
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE] +
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW] +
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW] +
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING];
+    if (num_active_shadow == 0 && integrator_next_shadow_path_index_.data()[0] != 0) {
+      integrator_next_shadow_path_index_.data()[0] = 0;
+      queue_->zero_to_device(integrator_next_shadow_path_index_);
+    }
+    const int shadow_paths_per_path =
+        kernel_creates_ao_paths(DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE) ? 2 : 1;
+    const int max_surface_after =
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE] + closest_work_size;
+    const int available_shadow_paths =
+        max_num_paths_ - integrator_next_shadow_path_index_.data()[0];
+    if (available_shadow_paths >= max_surface_after * shadow_paths_per_path) {
+      active_chain_surface_hit_ratio_ = hit_ratio;
+      enqueue_path_iteration(
+          DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE, INT_MAX, max_surface_after);
+      chained_shade_surface = true;
+    }
+  };
+
+  const int bounce_chain_min = max(min_num_active_main_paths_ / 4, 1);
+  if (is_optix && kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE) {
+    /* All SHADE_LIGHT_NEE paths either terminate or transition to INTERSECT_SHADOW without
+     * growing next_shadow_path_index, so chain INTERSECT_SHADOW directly via *num_queued_paths_
+     * without a host sync round-trip. */
+    const int max_shadow_after =
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW] +
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE];
+    if (max_shadow_after > 0) {
+      enqueue_path_iteration(
+          DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW, INT_MAX, max_shadow_after);
+    }
+    /* Disjoint main bounce rays are already queued; chain INTERSECT_CLOSEST onto the same batch
+     * when it is the dominant remaining main kernel so SHADE_LIGHT_NEE + INTERSECT_SHADOW +
+     * INTERSECT_CLOSEST complete in a single host-device synchronization. */
+    const int closest_queued = queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST];
+    if (num_active_main_paths_paths() >= min_num_active_main_paths_ &&
+        closest_queued >= bounce_chain_min &&
+        closest_queued > queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE])
+    {
+      enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+      try_chain_shade_surface(closest_queued, false);
+    }
+  }
+  else if (is_optix && kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST) {
+    const bool is_camera_wave = just_initialized_camera_;
+    just_initialized_camera_ = false;
+    /* Conversely, when INTERSECT_CLOSEST wins first after SHADE_SURFACE, chain pending
+     * SHADE_LIGHT_NEE -> INTERSECT_SHADOW onto the same submission batch cleanly. */
+    if (queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE] >= bounce_chain_min &&
+        queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE] >
+            queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE])
+    {
+      enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
+      const int max_shadow_after =
+          queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW] +
+          queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE];
+      if (max_shadow_after > 0) {
+        enqueue_path_iteration(
+            DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW, INT_MAX, max_shadow_after);
+      }
+    }
+    try_chain_shade_surface(queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST],
+                            is_camera_wave);
+  }
+
   /* Update next shadow path index for kernels that can add shadow paths. */
-  if (kernel_creates_shadow_paths(kernel)) {
+  if (kernel_creates_shadow_paths(kernel) || chained_shade_surface) {
     queue_->copy_from_device(integrator_next_shadow_path_index_);
   }
 
   return true;
 }
 
-void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num_paths_limit)
+void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel,
+                                              const int num_paths_limit,
+                                              const int indirect_max_work_size)
 {
   device_ptr d_path_index = 0;
+  device_ptr d_indirect_work_size = 0;
 
   /* Create array of path indices for which this kernel is queued to be executed. */
   int work_size = kernel_max_active_main_path_index(kernel);
@@ -601,7 +737,22 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
   IntegratorQueueCounter *queue_counter = integrator_queue_counter_.data();
   const int num_queued = queue_counter->num_queued[kernel];
 
-  if (kernel_uses_sorting(kernel)) {
+  if (indirect_max_work_size > 0) {
+    work_size = indirect_max_work_size;
+    d_path_index = queued_paths_.device_pointer;
+    d_indirect_work_size = num_queued_paths_.device_pointer;
+
+    if (kernel_uses_sorting(kernel)) {
+      compute_sorted_queued_paths(kernel, num_paths_limit, indirect_max_work_size);
+    }
+    else if (kernel_is_shadow_path(kernel)) {
+      compute_queued_paths(DEVICE_KERNEL_INTEGRATOR_QUEUED_SHADOW_PATHS_ARRAY, kernel);
+    }
+    else {
+      compute_queued_paths(DEVICE_KERNEL_INTEGRATOR_QUEUED_PATHS_ARRAY, kernel);
+    }
+  }
+  else if (kernel_uses_sorting(kernel)) {
     /* Compute array of active paths, sorted by shader. */
     work_size = num_queued;
     d_path_index = queued_paths_.device_pointer;
@@ -641,13 +792,29 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
       queue_->enqueue(kernel, work_size, args);
       break;
     }
-    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST:
-    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW: {
-      /* Closest/shadow ray intersection kernels with integrator state and render buffer. */
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST: {
+      /* Closest ray intersection kernel with integrator state and render buffer. */
       const DeviceKernelArguments args(
           &d_path_index, &buffers_->buffer.device_pointer, &work_size);
 
       queue_->enqueue(kernel, work_size, args);
+      break;
+    }
+    case DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW: {
+      /* OptiX INTERSECT_SHADOW takes indirect_work_size via launch_params; CUDA uses 3 args. */
+      const bool is_optix =
+          (device_->get_bvh_layout_mask(device_scene_->data.kernel_features) & BVH_LAYOUT_OPTIX) !=
+          0;
+      if (is_optix) {
+        const DeviceKernelArguments args(
+            &d_path_index, &buffers_->buffer.device_pointer, &work_size, &d_indirect_work_size);
+        queue_->enqueue(kernel, work_size, args);
+      }
+      else {
+        const DeviceKernelArguments args(
+            &d_path_index, &buffers_->buffer.device_pointer, &work_size);
+        queue_->enqueue(kernel, work_size, args);
+      }
       break;
     }
 
@@ -661,11 +828,18 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
       queue_->enqueue(kernel, work_size, args);
       break;
     }
+    case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE: {
+      /* Surface shading kernel with optional indirect active count from chained sort pass. */
+      const DeviceKernelArguments args(
+          &d_path_index, &buffers_->buffer.device_pointer, &work_size, &d_indirect_work_size);
+
+      queue_->enqueue(kernel, work_size, args);
+      break;
+    }
     case DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND:
     case DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE:
     case DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD:
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW:
-    case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE:
     case DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE:
     case DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME:
     case DEVICE_KERNEL_INTEGRATOR_SHADE_VOLUME_RAY_MARCHING:
@@ -685,7 +859,8 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
 }
 
 void PathTraceWorkGPU::compute_sorted_queued_paths(DeviceKernel queued_kernel,
-                                                   const int num_paths_limit)
+                                                   const int num_paths_limit,
+                                                   const int indirect_max_work_size)
 {
   int d_queued_kernel = queued_kernel;
 
@@ -693,11 +868,16 @@ void PathTraceWorkGPU::compute_sorted_queued_paths(DeviceKernel queued_kernel,
   if (num_sort_partitions_ > 1 && queue_->supports_local_atomic_sort()) {
     const int work_size = kernel_max_active_main_path_index(queued_kernel);
     device_ptr d_queued_paths = queued_paths_.device_pointer;
+    device_ptr d_num_queued_paths =
+        (indirect_max_work_size > 0) ? num_queued_paths_.device_pointer : 0;
 
     /* Choose logical partition count from actual active queued paths and shader count so
      * high-shader scenes and late bounces preserve full shader warps, while low-shader scenes get
      * tighter spatial/L2 locality. Decouple physical block count via sub_blocks to saturate SMs. */
-    const int num_queued = max(integrator_queue_counter_.data()->num_queued[queued_kernel], 1);
+    const int num_queued = (indirect_max_work_size > 0) ?
+                               max(int(indirect_max_work_size * active_chain_surface_hit_ratio_),
+                                   1) :
+                               max(integrator_queue_counter_.data()->num_queued[queued_kernel], 1);
     const int max_shaders = max((int)device_scene_->data.max_shaders, 1);
     const int target_active_per_partition = clamp(max_shaders * 512, 12288, 24576);
     const int logical_partitions = clamp(
@@ -723,7 +903,8 @@ void PathTraceWorkGPU::compute_sorted_queued_paths(DeviceKernel queued_kernel,
                                            &num_paths_limit,
                                            &d_queued_paths,
                                            &d_queued_kernel,
-                                           &sub_blocks);
+                                           &sub_blocks,
+                                           &d_num_queued_paths);
 
     queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_SORT_BUCKET_PASS,
                     GPU_PARALLEL_SORT_BLOCK_SIZE * active_phys_blocks,
@@ -1003,6 +1184,8 @@ bool PathTraceWorkGPU::enqueue_work_tiles(bool &finished)
                      work_tiles.size(),
                      num_active_paths,
                      num_predicted_splits);
+
+  just_initialized_camera_ = true;
 
   const bool deterministic_camera_init =
       !device_scene_->data.bake.use &&
