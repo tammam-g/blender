@@ -806,9 +806,11 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
           kg, state, &sd, render_buffer, path_visibility, path_flag);
     }
 
+#if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
     if (sd.runtime_flag & SR_CACHE_MISS) {
       return LABEL_CACHE_MISS;
     }
+#endif
 
 #if __KERNEL_USE_SPECTRAL__
     if (sd.runtime_flag & SR_BSDF_HAS_DISPERSION) {
@@ -876,9 +878,13 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
     PROFILING_EVENT(PROFILING_SHADE_SURFACE_DIRECT_LIGHT);
     const ShaderEvalResult result = integrate_surface_direct_light<node_feature_mask>(
         kg, state, &sd, &rng_state);
+#if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
     if (result == SHADER_EVAL_CACHE_MISS) {
       return LABEL_CACHE_MISS;
     }
+#else
+    (void)result;
+#endif
 
 #if defined(__AO__)
     /* Ambient occlusion pass. */
@@ -934,10 +940,12 @@ ccl_device_forceinline void integrator_shade_surface(KernelGlobals kg,
                                                      ccl_global float *ccl_restrict render_buffer)
 {
   const int continue_path_label = integrate_surface<node_feature_mask>(kg, state, render_buffer);
+#if !defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) || __KERNEL_SPEC_HAS_TILED_IMAGES__
   if (continue_path_label == LABEL_CACHE_MISS) {
     integrator_path_cache_miss_sorted(state, current_kernel);
     return;
   }
+#endif
 
 #ifdef __MNEE__
   /* Cleanup MNEE flag and shadow path if it was not reused for shadow trace. */

@@ -1148,6 +1148,56 @@ void CUDADevice::optimize_for_scene(Scene *scene)
     }
   }
 
+  bool has_tiled_images = (scene->dscene.image_textures.size() > 0 &&
+                           scene->dscene.image_textures.data() == nullptr);
+  bool has_bicubic_images = has_tiled_images;
+  if (scene->dscene.image_textures.data() != nullptr) {
+    const KernelImageTexture *ktexs = scene->dscene.image_textures.data();
+    const size_t num_ktexs = scene->dscene.image_textures.size();
+    for (size_t i = 0; i < num_ktexs; i++) {
+      if (ktexs[i].tile_descriptor_offset != KERNEL_TILE_LOAD_NONE) {
+        has_tiled_images = true;
+      }
+      if (ktexs[i].interpolation == INTERPOLATION_CUBIC ||
+          ktexs[i].interpolation == INTERPOLATION_SMART)
+      {
+        has_bicubic_images = true;
+      }
+    }
+  }
+  const bool has_udim_images = (scene->dscene.image_texture_udims.size() > 0);
+  bool has_vec4_images = has_tiled_images;
+  bool has_scalar_images = has_tiled_images;
+  {
+    thread_scoped_lock lock(image_info_mutex);
+    if (scene->dscene.image_textures.size() > 0 && image_info.size() == 0) {
+      has_vec4_images = true;
+      has_scalar_images = true;
+      has_bicubic_images = true;
+    }
+    else {
+      for (size_t i = 0; i < image_info.size(); i++) {
+        const KernelImageInfo &info = image_info[i];
+        if (info.data == 0) {
+          continue;
+        }
+        if (info.interpolation == INTERPOLATION_CUBIC ||
+            info.interpolation == INTERPOLATION_SMART)
+        {
+          has_bicubic_images = true;
+        }
+        if (info.data_type == IMAGE_DATA_TYPE_FLOAT4 || info.data_type == IMAGE_DATA_TYPE_BYTE4 ||
+            info.data_type == IMAGE_DATA_TYPE_HALF4 || info.data_type == IMAGE_DATA_TYPE_USHORT4)
+        {
+          has_vec4_images = true;
+        }
+        else {
+          has_scalar_images = true;
+        }
+      }
+    }
+  }
+
   bool has_volume_attributes = (scene->dscene.object_flag.data() == nullptr);
   if (!has_volume_attributes) {
     const uint *obj_flags = scene->dscene.object_flag.data();
@@ -1248,6 +1298,16 @@ void CUDADevice::optimize_for_scene(Scene *scene)
                                   has_light_tree_mesh ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_HAS_LIGHT_TREE_DISTANT__ %d\n",
                                   has_light_tree_distant ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_TILED_IMAGES__ %d\n",
+                                  has_tiled_images ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_UDIM_IMAGES__ %d\n",
+                                  has_udim_images ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_BICUBIC_IMAGES__ %d\n",
+                                  has_bicubic_images ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_VEC4_IMAGES__ %d\n",
+                                  has_vec4_images ? 1 : 0);
+  global_defines += string_printf("#define __KERNEL_SPEC_HAS_SCALAR_IMAGES__ %d\n",
+                                  has_scalar_images ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_SPLIT_REFLECT_GGX__ %d\n",
                                   split_reflect_ggx ? 1 : 0);
   global_defines += string_printf("#define __KERNEL_SPEC_NO_LIGHT_PASSES__ %d\n",
@@ -1574,6 +1634,9 @@ void CUDADevice::optimize_for_scene(Scene *scene)
            << ", lmask=0x" << std::hex << light_type_mask << std::dec
            << ", mesh_l=" << (has_mesh_lights ? 1 : 0)
            << ", std_l=" << (has_std_lights ? 1 : 0)
+           << ", img=(t:" << (has_tiled_images ? 1 : 0) << ",u:" << (has_udim_images ? 1 : 0)
+           << ",b:" << (has_bicubic_images ? 1 : 0) << ",v4:" << (has_vec4_images ? 1 : 0)
+           << ",s1:" << (has_scalar_images ? 1 : 0) << ")"
            << ", split_ggx=" << (split_reflect_ggx ? 1 : 0)
            << ", inline_svm=" << (inline_svm ? 1 : 0) << ", svm_jit=(surf="
            << svm_jit.surface_compiled << "/" << svm_jit.surface_total

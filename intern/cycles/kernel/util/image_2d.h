@@ -18,6 +18,11 @@ ccl_device_forceinline int kernel_image_udim_map(KernelGlobals kg,
                                                  const int id,
                                                  ccl_private float2 &uv)
 {
+#if defined(__KERNEL_SPEC_HAS_UDIM_IMAGES__) && !__KERNEL_SPEC_HAS_UDIM_IMAGES__
+  (void)kg;
+  (void)uv;
+  return id;
+#else
   if (id >= 0) {
     return id;
   }
@@ -43,6 +48,7 @@ ccl_device_forceinline int kernel_image_udim_map(KernelGlobals kg,
   }
 
   return KERNEL_IMAGE_NONE;
+#endif
 }
 
 ccl_device_forceinline bool kernel_image_tile_wrap(const ExtensionType extension,

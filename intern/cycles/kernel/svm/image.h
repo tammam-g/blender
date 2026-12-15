@@ -19,12 +19,19 @@
 
 CCL_NAMESPACE_BEGIN
 
-ccl_device_spec_noinline float4 svm_image_texture(KernelGlobals kg,
-                                    ccl_private ShaderData *sd,
-                                    const int id,
-                                    const dual2 uv,
-                                    const uint flags,
-                                    const float4 missing_rgba)
+#if defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) && !__KERNEL_SPEC_HAS_TILED_IMAGES__ && \
+    defined(__KERNEL_SPEC_HAS_UDIM_IMAGES__) && !__KERNEL_SPEC_HAS_UDIM_IMAGES__ && \
+    defined(__KERNEL_SPEC_HAS_BICUBIC_IMAGES__) && !__KERNEL_SPEC_HAS_BICUBIC_IMAGES__
+ccl_device_inline
+#else
+ccl_device_spec_noinline
+#endif
+    float4 svm_image_texture(KernelGlobals kg,
+                             ccl_private ShaderData *sd,
+                             const int id,
+                             const dual2 uv,
+                             const uint flags,
+                             const float4 missing_rgba)
 {
   float4 r = kernel_image_interp_with_udim(kg, sd, id, uv, missing_rgba);
   const float alpha = r.w;
@@ -68,8 +75,13 @@ ccl_device_jit_node_inline void svm_node_tex_image(KernelGlobals kg,
 {
   const float3 missing = stack_load(stack, node.missing);
   const float missing_alpha = stack_load(stack, node.missing_alpha);
+#if defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) && !__KERNEL_SPEC_HAS_TILED_IMAGES__
+  const float3 co = stack_load<float3>(stack, node.co);
+  const dual2 tex_co(svm_node_tex_image_mapping(co, node.projection));
+#else
   const Float3Type co = stack_load<Float3Type>(stack, node.co);
   const dual2 tex_co(svm_node_tex_image_mapping(co, node.projection));
+#endif
 
   const float4 f = svm_image_texture(
       kg, sd, node.id, tex_co, node.flags, make_float4(missing, missing_alpha));
@@ -205,8 +217,13 @@ ccl_device_jit_node_inline void svm_node_tex_environment(
 {
   const float3 missing = stack_load(stack, node.missing);
   const float missing_alpha = stack_load(stack, node.missing_alpha);
+#if defined(__KERNEL_SPEC_HAS_TILED_IMAGES__) && !__KERNEL_SPEC_HAS_TILED_IMAGES__
+  const float3 co = stack_load<float3>(stack, node.co);
+  const dual2 uv(svm_node_tex_environment_projection(co, node.projection));
+#else
   const Float3Type co = stack_load<Float3Type>(stack, node.co);
   const dual2 uv(svm_node_tex_environment_projection(co, node.projection));
+#endif
 
   const float4 f = svm_image_texture(
       kg, sd, node.id, uv, node.flags, make_float4(missing, missing_alpha));
