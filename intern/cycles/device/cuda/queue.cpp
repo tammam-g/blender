@@ -22,12 +22,34 @@ CUDADeviceQueue::CUDADeviceQueue(CUDADevice *device)
 {
   const CUDAContextScope scope(cuda_device_);
   cuda_device_assert(cuda_device_, cuStreamCreate(&cuda_stream_, CU_STREAM_NON_BLOCKING));
+  if (cuMemHostAlloc(reinterpret_cast<void **>(&pinned_d2h_buf_),
+                     kPinnedD2HBufferBytes,
+                     CU_MEMHOSTALLOC_PORTABLE) != CUDA_SUCCESS)
+  {
+    pinned_d2h_buf_ = nullptr;
+  }
 }
 
 CUDADeviceQueue::~CUDADeviceQueue()
 {
   const CUDAContextScope scope(cuda_device_);
+  if (pinned_d2h_buf_ != nullptr) {
+    cuStreamSynchronize(cuda_stream_);
+    cuMemFreeHost(pinned_d2h_buf_);
+    pinned_d2h_buf_ = nullptr;
+  }
   cuStreamDestroy(cuda_stream_);
+}
+
+void CUDADeviceQueue::flush_pending_pinned_d2h()
+{
+  for (int i = 0; i < num_pending_pinned_d2h_; i++) {
+    memcpy(pending_pinned_d2h_[i].dst_host,
+           pinned_d2h_buf_ + pending_pinned_d2h_[i].offset,
+           pending_pinned_d2h_[i].size);
+  }
+  num_pending_pinned_d2h_ = 0;
+  pinned_d2h_used_ = 0;
 }
 
 ConcurrentStatesParams CUDADeviceQueue::concurrent_states_params() const
@@ -75,6 +97,7 @@ void CUDADeviceQueue::init_execution()
   CUDAContextScope scope(cuda_device_);
   cuda_device_->load_image_info(nullptr);
   cuda_device_assert(cuda_device_, cuCtxSynchronize());
+  flush_pending_pinned_d2h();
 
   debug_init_execution();
 }
@@ -163,6 +186,7 @@ bool CUDADeviceQueue::synchronize()
 
   const CUDAContextScope scope(cuda_device_);
   assert_success(cuStreamSynchronize(cuda_stream_), "synchronize");
+  flush_pending_pinned_d2h();
 
   debug_synchronize();
 
@@ -244,11 +268,27 @@ void CUDADeviceQueue::copy_from_device(device_memory &mem)
     return;
   }
 
-  /* Copy memory from device. */
+  /* Copy memory from device. Use pinned staging for small counter readbacks so multiple D2H
+   * transfers stay truly asynchronous on the stream until synchronize(). */
   const CUDAContextScope scope(cuda_device_);
+  const size_t copy_size = mem.memory_size();
+  const size_t aligned_size = align_up(copy_size, 16);
+  if (pinned_d2h_buf_ != nullptr && copy_size <= 512 &&
+      num_pending_pinned_d2h_ < kMaxPendingPinnedD2H &&
+      pinned_d2h_used_ + aligned_size <= kPinnedD2HBufferBytes)
+  {
+    const size_t offset = pinned_d2h_used_;
+    assert_success(
+        cuMemcpyDtoHAsync(
+            pinned_d2h_buf_ + offset, (CUdeviceptr)mem.device_pointer, copy_size, cuda_stream_),
+        "copy_from_device");
+    pending_pinned_d2h_[num_pending_pinned_d2h_++] = {mem.host_pointer, offset, copy_size};
+    pinned_d2h_used_ += aligned_size;
+    return;
+  }
+
   assert_success(
-      cuMemcpyDtoHAsync(
-          mem.host_pointer, (CUdeviceptr)mem.device_pointer, mem.memory_size(), cuda_stream_),
+      cuMemcpyDtoHAsync(mem.host_pointer, (CUdeviceptr)mem.device_pointer, copy_size, cuda_stream_),
       "copy_from_device");
 }
 

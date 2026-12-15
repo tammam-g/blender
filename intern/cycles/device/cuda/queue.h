@@ -47,8 +47,24 @@ class CUDADeviceQueue : public DeviceQueue {
   unique_ptr<DeviceGraphicsInterop> graphics_interop_create() override;
 
  protected:
+  struct PendingPinnedD2H {
+    void *dst_host;
+    size_t offset;
+    size_t size;
+  };
+
+  static constexpr size_t kPinnedD2HBufferBytes = 4096;
+  static constexpr int kMaxPendingPinnedD2H = 16;
+
   CUDADevice *cuda_device_;
   CUstream cuda_stream_;
+
+  uint8_t *pinned_d2h_buf_ = nullptr;
+  size_t pinned_d2h_used_ = 0;
+  PendingPinnedD2H pending_pinned_d2h_[kMaxPendingPinnedD2H] = {};
+  int num_pending_pinned_d2h_ = 0;
+
+  void flush_pending_pinned_d2h();
 
   ConcurrentStatesParams concurrent_states_params() const override;
   void get_memory_info(size_t &total, size_t &free) const override;

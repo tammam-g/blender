@@ -959,6 +959,23 @@ bool PathTraceWorkGPU::enqueue_work_tiles(bool &finished)
                      num_active_paths,
                      num_predicted_splits);
 
+  const bool deterministic_camera_init =
+      !device_scene_->data.bake.use &&
+      device_scene_->data.film.pass_adaptive_aux_buffer == PASS_UNUSED &&
+      (device_scene_->data.cam.type == CAMERA_PERSPECTIVE ||
+       device_scene_->data.cam.type == CAMERA_ORTHOGRAPHIC) &&
+      !(device_scene_->data.cam.is_inside_volume &&
+        (device_scene_->data.kernel_features & KERNEL_FEATURE_VOLUME));
+
+  if (deterministic_camera_init) {
+    /* Every newly launched camera path deterministically queues INTERSECT_CLOSEST without
+     * cache misses or early termination; update host mirror directly so render_samples() chains
+     * INTERSECT_CLOSEST on the same stream without a host-device synchronization bubble. */
+    integrator_queue_counter_.data()->num_queued[DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST] +=
+        (num_paths - num_active_paths);
+    return false;
+  }
+
   return true;
 }
 
