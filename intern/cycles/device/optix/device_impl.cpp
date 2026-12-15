@@ -428,7 +428,9 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
 #  endif
 
   OptixModuleCompileOptions module_options = {};
-  module_options.maxRegisterCount = 0; /* Do not set an explicit register limit. */
+  /* Cap OptiX intersection module registers to 80 on non-OSL builds so sm_89 hits 50%
+   * occupancy (24 warps/SM) instead of 33% at ~93 regs while hiding RT/memory latency. */
+  module_options.maxRegisterCount = (!use_osl_shading && !DebugFlags().optix.use_debug) ? 80 : 0;
 
   if (DebugFlags().optix.use_debug) {
     module_options.optLevel = OPTIX_COMPILE_OPTIMIZATION_LEVEL_0;
