@@ -11,10 +11,12 @@ KERNEL_STRUCT_BEGIN(path)
  *
  * The multiplication is delayed for later, so that state can use 32bit integer. */
 KERNEL_STRUCT_MEMBER(path, uint32_t, render_pixel_index, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(path, rng_id, vec_path_rng_id, KERNEL_FEATURE_PATH_TRACING)
 /* Current sample number. */
-KERNEL_STRUCT_MEMBER(path, uint32_t, sample, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(path, rng_id, vec_path_rng_id, uint32_t, sample, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(path, step, vec_path_step, KERNEL_FEATURE_PATH_TRACING)
 /* Current ray bounce depth. */
-KERNEL_STRUCT_MEMBER(path, uint16_t, bounce, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(path, step, vec_path_step, uint16_t, bounce, KERNEL_FEATURE_PATH_TRACING)
 /* Current transparent ray bounce depth. */
 KERNEL_STRUCT_MEMBER(path, uint16_t, transparent_bounce, KERNEL_FEATURE_PATH_TRACING)
 /* Current diffuse ray bounce depth. */
@@ -29,12 +31,14 @@ KERNEL_STRUCT_MEMBER(path, uint16_t, volume_bounce, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER(path, uint16_t, volume_bounds_bounce, KERNEL_FEATURE_PATH_TRACING)
 /* Current portal ray bounce depth. */
 KERNEL_STRUCT_MEMBER(path, uint16_t, portal_bounce, KERNEL_FEATURE_NODE_PORTAL)
-/* DeviceKernel bit indicating queued kernels. */
-KERNEL_STRUCT_MEMBER(path, uint16_t, queued_kernel, KERNEL_FEATURE_PATH_TRACING)
+/* DeviceKernel id indicating queued kernel. */
+KERNEL_STRUCT_MEMBER(path, uint8_t, queued_kernel, KERNEL_FEATURE_PATH_TRACING)
 /* Random number generator per-pixel info. */
-KERNEL_STRUCT_MEMBER(path, uint32_t, rng_pixel, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    path, rng_id, vec_path_rng_id, uint32_t, rng_pixel, KERNEL_FEATURE_PATH_TRACING)
 /* Random number dimension offset. */
-KERNEL_STRUCT_MEMBER(path, uint16_t, rng_offset, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    path, step, vec_path_step, uint16_t, rng_offset, KERNEL_FEATURE_PATH_TRACING)
 /* enum PathRayVisibilityFlag, limited to bits from PATH_RAY_VISIBILITY_ALL */
 KERNEL_STRUCT_MEMBER(path, uint8_t, visibility, KERNEL_FEATURE_PATH_TRACING)
 /* enum PathRayFlag */
@@ -49,20 +53,22 @@ KERNEL_STRUCT_MEMBER(path, float, optical_depth, KERNEL_FEATURE_PATH_TRACING)
  * The PDF of BSDF sampling at the last scatter point, which is at ray distance
  * zero and distance. Note that transparency and volume attenuation increase
  * the ray tmin but keep P unmodified so that this works. */
-KERNEL_STRUCT_MEMBER(path, float, mis_ray_pdf, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_MEMBER(path, BFloat16OnGPU, mis_ray_pdf, KERNEL_FEATURE_PATH_TRACING)
 /* Object at last scatter point for light linking. */
 KERNEL_STRUCT_MEMBER(path, int, mis_ray_object, KERNEL_FEATURE_LIGHT_LINKING)
-/* Normal at last scatter point for light tree. */
-KERNEL_STRUCT_MEMBER(path, packed_float3, mis_origin_n, KERNEL_FEATURE_PATH_TRACING)
+/* Unit normal at last scatter point (or unit displacement direction for volumes) for light tree. */
+KERNEL_STRUCT_MEMBER(path, NormalCompressedOnGPU, mis_origin_n, KERNEL_FEATURE_PATH_TRACING)
+/* Displacement length along mis_origin_n for volume light-tree MIS. */
+KERNEL_STRUCT_MEMBER(path, float, mis_origin_len, KERNEL_FEATURE_VOLUME)
 /* Filter glossy. */
-KERNEL_STRUCT_MEMBER(path, float, min_ray_pdf, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_MEMBER(path, BFloat16OnGPU, min_ray_pdf, KERNEL_FEATURE_PATH_TRACING)
 /* Continuation probability for path termination. */
 KERNEL_STRUCT_MEMBER(path,
                      FloatCompressedOnGPU,
                      continuation_probability,
                      KERNEL_FEATURE_PATH_TRACING)
 /* Throughput. */
-KERNEL_STRUCT_MEMBER(path, PackedSpectrum, throughput, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_MEMBER(path, SpectrumRGB8E8OnGPU, throughput, KERNEL_FEATURE_PATH_TRACING)
 /* Factor to multiple with throughput to get remove any guiding PDFS.
  * Such throughput without guiding PDFS is used for Russian roulette termination. */
 KERNEL_STRUCT_MEMBER(path, float, unguided_throughput, KERNEL_FEATURE_PATH_GUIDING)
@@ -77,12 +83,11 @@ KERNEL_STRUCT_MEMBER(path,
                      KERNEL_FEATURE_LIGHT_PASSES)
 /* Denoising. */
 KERNEL_STRUCT_MEMBER(path,
-                     SpectrumCompressedOnGPU,
+                     RGBESpectrumOnGPU,
                      denoising_feature_throughput,
                      KERNEL_FEATURE_DENOISING)
 /* Shader sorting. */
-/* TODO: compress as uint16? or leave out entirely and recompute key in sorting code? */
-KERNEL_STRUCT_MEMBER(path, uint32_t, shader_sort_key, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_MEMBER(path, uint16_t, shader_sort_key, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_END(path)
 
 /************************************** Ray ***********************************/
@@ -90,12 +95,16 @@ KERNEL_STRUCT_END(path)
 KERNEL_STRUCT_BEGIN_PACKED(ray, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_VEC_GROUP(ray, P_tmin, vec_ray_P_tmin, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_VEC_GROUP(ray, D_tmax, vec_ray_D_tmax, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(ray, diff, vec_ray_diff, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_VEC_MEMBER(ray, P_tmin, vec_ray_P_tmin, packed_float3, P, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_VEC_MEMBER(ray, D_tmax, vec_ray_D_tmax, packed_float3, D, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    ray, D_tmax, vec_ray_D_tmax, NormalCompressedOnGPU, D, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_VEC_MEMBER(ray, P_tmin, vec_ray_P_tmin, float, tmin, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_VEC_MEMBER(ray, D_tmax, vec_ray_D_tmax, float, tmax, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(ray, float, dP, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(ray, FloatCompressedOnGPU, dD, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    ray, diff, vec_ray_diff, BFloat16OnGPU, dP, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    ray, diff, vec_ray_diff, FloatCompressedOnGPU, dD, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(ray, FloatCompressedOnGPU, time, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER(ray, float, previous_dt, KERNEL_FEATURE_LIGHT_TREE)
 KERNEL_STRUCT_END(ray)
@@ -119,13 +128,13 @@ KERNEL_STRUCT_END(isect)
 KERNEL_STRUCT_BEGIN_PACKED(subsurface, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_VEC_GROUP(subsurface, data, vec_subsurface_packed, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_VEC_MEMBER(
-    subsurface, data, vec_subsurface_packed, PackedSpectrum, radius, KERNEL_FEATURE_SUBSURFACE)
+    subsurface, data, vec_subsurface_packed, BFloat16SpectrumOnGPU, radius, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_VEC_MEMBER(
-    subsurface, data, vec_subsurface_packed, packed_float3, N, KERNEL_FEATURE_SUBSURFACE)
+    subsurface, data, vec_subsurface_packed, NormalCompressedOnGPU, N, KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_VEC_MEMBER(subsurface,
                          data,
                          vec_subsurface_packed,
-                         SpectrumCompressedOnGPU,
+                         RGBESpectrumOnGPU,
                          albedo,
                          KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_VEC_MEMBER(subsurface,

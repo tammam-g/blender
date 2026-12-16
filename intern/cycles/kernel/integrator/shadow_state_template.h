@@ -27,17 +27,17 @@ KERNEL_STRUCT_MEMBER(shadow_path, uint16_t, transmission_bounce, KERNEL_FEATURE_
 KERNEL_STRUCT_MEMBER(shadow_path, uint16_t, volume_bounds_bounce, KERNEL_FEATURE_PATH_TRACING)
 /* Current portal ray bounce depth. */
 KERNEL_STRUCT_MEMBER(shadow_path, uint16_t, portal_bounce, KERNEL_FEATURE_NODE_PORTAL)
-/* DeviceKernel bit indicating queued kernels. */
-KERNEL_STRUCT_MEMBER(shadow_path, uint16_t, queued_kernel, KERNEL_FEATURE_PATH_TRACING)
+/* DeviceKernel id indicating queued kernel. */
+KERNEL_STRUCT_MEMBER(shadow_path, uint8_t, queued_kernel, KERNEL_FEATURE_PATH_TRACING)
 /* enum PathRayVisibilityFlag, limited to bits from PATH_RAY_VISIBILITY_ALL  */
 KERNEL_STRUCT_MEMBER(shadow_path, uint8_t, visibility, KERNEL_FEATURE_PATH_TRACING)
 /* enum PathRayFlag */
 KERNEL_STRUCT_MEMBER(shadow_path, uint32_t, flag, KERNEL_FEATURE_PATH_TRACING)
 /* Throughput. */
-KERNEL_STRUCT_MEMBER(shadow_path, PackedSpectrum, throughput, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_MEMBER(shadow_path, SpectrumRGB8E8OnGPU, throughput, KERNEL_FEATURE_PATH_TRACING)
 /* Throughput for shadow pass. */
 KERNEL_STRUCT_MEMBER(shadow_path,
-                     PackedSpectrum,
+                     SpectrumRGB8E8OnGPU,
                      unshadowed_throughput,
                      KERNEL_FEATURE_AO_ADDITIVE)
 /* Ratio of throughput to distinguish diffuse / glossy / transmission render passes. */
@@ -77,7 +77,7 @@ KERNEL_STRUCT_MEMBER(shadow_path,
 /* Only need when path tracing without the light tree. Stored as a single float to save
  * space, as we do not expect to make it a big difference. */
 KERNEL_STRUCT_MEMBER(shadow_path,
-                     float,
+                     BFloat16OnGPU,
                      bsdf_eval_average,
                      KernelFeatureRequest(KERNEL_FEATURE_PATH_TRACING, KERNEL_FEATURE_LIGHT_TREE))
 KERNEL_STRUCT_END(shadow_path)
@@ -89,15 +89,21 @@ KERNEL_STRUCT_VEC_GROUP(shadow_ray, P_tmin, vec_shadow_ray_P_tmin, KERNEL_FEATUR
 KERNEL_STRUCT_VEC_GROUP(shadow_ray, D_tmax, vec_shadow_ray_D_tmax, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_VEC_GROUP(
     shadow_ray, self_light, vec_shadow_ray_self_light, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(shadow_ray, diff, vec_ray_diff, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_VEC_MEMBER(
     shadow_ray, P_tmin, vec_shadow_ray_P_tmin, packed_float3, P, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_VEC_MEMBER(
-    shadow_ray, D_tmax, vec_shadow_ray_D_tmax, packed_float3, D, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(shadow_ray,
+                         D_tmax,
+                         vec_shadow_ray_D_tmax,
+                         NormalCompressedOnGPU,
+                         D,
+                         KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_VEC_MEMBER(
     shadow_ray, P_tmin, vec_shadow_ray_P_tmin, float, tmin, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_VEC_MEMBER(
     shadow_ray, D_tmax, vec_shadow_ray_D_tmax, float, tmax, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, float, dP, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    shadow_ray, diff, vec_ray_diff, BFloat16OnGPU, dP, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_VEC_MEMBER(shadow_ray,
                          self_light,
                          vec_shadow_ray_self_light,
@@ -111,7 +117,8 @@ KERNEL_STRUCT_VEC_MEMBER(shadow_ray,
                          self_light_prim,
                          KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, FloatCompressedOnGPU, time, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, FloatCompressedOnGPU, dD, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    shadow_ray, diff, vec_ray_diff, FloatCompressedOnGPU, dD, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_END(shadow_ray)
 
 /*********************** Shadow Intersection result **************************/
@@ -119,12 +126,21 @@ KERNEL_STRUCT_END(shadow_ray)
 /* Result from scene intersection.
  * It contains INTEGRATOR_SHADOW_ISECT_SIZE closest intersections of the shadow ray. */
 KERNEL_STRUCT_BEGIN(shadow_isect)
-KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, float, t, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, float, u, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, float, v, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, int, prim, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, int, object, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_ARRAY_MEMBER(shadow_isect, int, type, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_ARRAY_GROUP(shadow_isect, po, vec_isect_po, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_ARRAY_GROUP(shadow_isect, tt, vec_isect_tt, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_ARRAY_GROUP(shadow_isect, uv, vec_isect_uv, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_ARRAY_MEMBER(
+    shadow_isect, tt, vec_isect_tt, float, t, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_ARRAY_MEMBER(
+    shadow_isect, uv, vec_isect_uv, float, u, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_ARRAY_MEMBER(
+    shadow_isect, uv, vec_isect_uv, float, v, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_ARRAY_MEMBER(
+    shadow_isect, po, vec_isect_po, int, prim, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_ARRAY_MEMBER(
+    shadow_isect, po, vec_isect_po, int, object, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_ARRAY_MEMBER(
+    shadow_isect, tt, vec_isect_tt, int, type, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_END_ARRAY(shadow_isect,
                         INTEGRATOR_SHADOW_ISECT_SIZE_CPU,
                         INTEGRATOR_SHADOW_ISECT_SIZE_GPU)

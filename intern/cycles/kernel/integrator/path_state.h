@@ -46,8 +46,15 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
                                                   const uint rng_pixel,
                                                   const Spectrum throughput)
 {
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  *reinterpret_cast<ccl_global uint2 *>(&INTEGRATOR_STATE_WRITE(state, path, rng_id)) = make_uint2(
+      uint32_t(sample), rng_pixel);
+  *reinterpret_cast<ccl_global uint32_t *>(&INTEGRATOR_STATE_WRITE(state, path, step)) =
+      uint32_t(PRNG_BOUNCE_NUM) << 16;
+#else
   INTEGRATOR_STATE_WRITE(state, path, sample) = sample;
   INTEGRATOR_STATE_WRITE(state, path, bounce) = 0;
+#endif
 #if defined(__KERNEL_GPU__) && !defined(WITH_OSL) && \
     defined(__KERNEL_SPEC_LP_DIFFUSE_BOUNCE__) && defined(__KERNEL_SPEC_LP_GLOSSY_BOUNCE__) && \
     defined(__KERNEL_SPEC_LP_TRANSMISSION_BOUNCE__) && \
@@ -89,8 +96,10 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   if ((kernel_data.kernel_features & KERNEL_FEATURE_NODE_PORTAL)) {
     INTEGRATOR_STATE_WRITE(state, path, portal_bounce) = 0;
   }
+#if !(defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__))
   INTEGRATOR_STATE_WRITE(state, path, rng_pixel) = rng_pixel;
   INTEGRATOR_STATE_WRITE(state, path, rng_offset) = PRNG_BOUNCE_NUM;
+#endif
   INTEGRATOR_STATE_WRITE(state, path, visibility) = PATH_RAY_VISIBILITY_CAMERA;
   INTEGRATOR_STATE_WRITE(state, path, flag) = PATH_RAY_MIS_SKIP | PATH_RAY_TRANSPARENT_BACKGROUND;
 #ifdef __KERNEL_GPU__
@@ -257,7 +266,12 @@ ccl_device_inline void path_state_next_cached(KernelGlobals kg,
     INTEGRATOR_STATE_WRITE(state, path, flag) = flag;
     INTEGRATOR_STATE_WRITE(state, path, transparent_bounce) = transparent_bounce;
     /* Random number generator next bounce. */
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+    *reinterpret_cast<ccl_global uint32_t *>(&INTEGRATOR_STATE_WRITE(state, path, step)) =
+        uint32_t(cur_bounce) | (uint32_t(uint16_t(rng_offset + PRNG_BOUNCE_NUM)) << 16);
+#else
     INTEGRATOR_STATE_WRITE(state, path, rng_offset) = rng_offset + PRNG_BOUNCE_NUM;
+#endif
     return;
   }
 
@@ -406,10 +420,15 @@ ccl_device_inline void path_state_next_cached(KernelGlobals kg,
 
   INTEGRATOR_STATE_WRITE(state, path, visibility) = visibility;
   INTEGRATOR_STATE_WRITE(state, path, flag) = flag;
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  *reinterpret_cast<ccl_global uint32_t *>(&INTEGRATOR_STATE_WRITE(state, path, step)) =
+      uint32_t(uint16_t(bounce)) | (uint32_t(uint16_t(rng_offset + PRNG_BOUNCE_NUM)) << 16);
+#else
   INTEGRATOR_STATE_WRITE(state, path, bounce) = bounce;
 
   /* Random number generator next bounce. */
   INTEGRATOR_STATE_WRITE(state, path, rng_offset) = rng_offset + PRNG_BOUNCE_NUM;
+#endif
 }
 
 ccl_device_inline void path_state_next(KernelGlobals kg,
@@ -526,9 +545,17 @@ struct RNGState {
 ccl_device_inline void path_state_rng_load(ConstIntegratorState state,
                                            ccl_private RNGState *rng_state)
 {
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  const uint2 rid = *reinterpret_cast<const ccl_global uint2 *>(
+      &INTEGRATOR_STATE(state, path, rng_id));
+  rng_state->sample = int(rid.x);
+  rng_state->rng_pixel = rid.y;
+  rng_state->rng_offset = INTEGRATOR_STATE(state, path, rng_offset);
+#else
   rng_state->rng_pixel = INTEGRATOR_STATE(state, path, rng_pixel);
   rng_state->rng_offset = INTEGRATOR_STATE(state, path, rng_offset);
   rng_state->sample = INTEGRATOR_STATE(state, path, sample);
+#endif
 }
 
 ccl_device_inline void shadow_path_state_rng_load(ConstIntegratorShadowState state,

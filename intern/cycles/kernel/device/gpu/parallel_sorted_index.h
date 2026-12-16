@@ -27,8 +27,8 @@ ccl_device_inline void gpu_parallel_sort_bucket_pass_impl(const uint num_states,
                                                           const ushort local_size,
                                                           const uint grid_id,
 #endif
-                                                          ccl_global ushort *d_queued_kernel,
-                                                          ccl_global uint *d_shader_sort_key,
+                                                          ccl_global uint8_t *d_queued_kernel,
+                                                          ccl_global uint16_t *d_shader_sort_key,
                                                           ccl_global int *partition_key_offsets)
 {
 #ifndef __KERNEL_METAL__
@@ -62,7 +62,7 @@ ccl_device_inline void gpu_parallel_sort_bucket_pass_impl(const uint num_states,
   for (int state_index = partition_start + uint(local_id); state_index < partition_end;
        state_index += uint(local_size))
   {
-    ushort kernel_index = d_queued_kernel[state_index];
+    uint8_t kernel_index = d_queued_kernel[state_index];
     if (kernel_index == queued_kernel) {
       uint key = d_shader_sort_key[state_index];
       if (key >= max_shaders) {
@@ -197,8 +197,8 @@ ccl_device_inline void gpu_parallel_sort_write_pass_impl(const uint num_states,
                                                          const ushort local_size,
                                                          const uint grid_id,
 #endif
-                                                         ccl_global ushort *d_queued_kernel,
-                                                         ccl_global uint *d_shader_sort_key,
+                                                         ccl_global uint8_t *d_queued_kernel,
+                                                         ccl_global uint16_t *d_shader_sort_key,
                                                          ccl_global int *partition_key_offsets,
                                                          const int sub_blocks = 1,
                                                          ccl_global int *d_num_queued_paths = nullptr)
@@ -340,7 +340,7 @@ ccl_device_inline void gpu_parallel_sort_write_pass_impl(const uint num_states,
   for (int state_index = partition_start + uint(local_id); state_index < partition_end;
        state_index += uint(local_size))
   {
-    ushort kernel_index = d_queued_kernel[state_index];
+    uint8_t kernel_index = d_queued_kernel[state_index];
     if (kernel_index == queued_kernel) {
       uint key = d_shader_sort_key[state_index];
       if (key >= max_shaders) {

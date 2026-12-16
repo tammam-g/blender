@@ -247,12 +247,14 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
 #  ifdef __INTEGRATOR_GPU_VEC_STATE__
                 const float4 ray_pt = *reinterpret_cast<const ccl_global float4 *>(
                     &INTEGRATOR_STATE(state, ray, P_tmin));
-                const float4 ray_dt = *reinterpret_cast<const ccl_global float4 *>(
+                const uint2 ray_dt = *reinterpret_cast<const ccl_global uint2 *>(
                     &INTEGRATOR_STATE(state, ray, D_tmax));
                 const float3 ray_P = make_float3(ray_pt.x, ray_pt.y, ray_pt.z);
-                const float3 ray_D = make_float3(ray_dt.x, ray_dt.y, ray_dt.z);
+                packed_normal ray_dn;
+                ray_dn.value = ray_dt.x;
+                const float3 ray_D = ray_dn.decode();
                 ray_tmin = ray_pt.w;
-                ray_tmax = ray_dt.w;
+                ray_tmax = __uint_as_float(ray_dt.y);
                 visibility = path_state_ray_visibility(state);
                 const bool is_camera_primary =
                     ((visibility & PATH_RAY_VISIBILITY_CAMERA) != 0) && (ray_tmin == 0.0f) &&
@@ -670,12 +672,14 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
 #  ifdef __INTEGRATOR_GPU_VEC_STATE__
                 const float4 ray_pt = *reinterpret_cast<const ccl_global float4 *>(
                     &INTEGRATOR_STATE(state, shadow_ray, P_tmin));
-                const float4 ray_dt = *reinterpret_cast<const ccl_global float4 *>(
+                const uint2 ray_dt = *reinterpret_cast<const ccl_global uint2 *>(
                     &INTEGRATOR_STATE(state, shadow_ray, D_tmax));
                 const float3 ray_P = make_float3(ray_pt.x, ray_pt.y, ray_pt.z);
-                const float3 ray_D = make_float3(ray_dt.x, ray_dt.y, ray_dt.z);
+                packed_normal ray_dn;
+                ray_dn.value = ray_dt.x;
+                const float3 ray_D = ray_dn.decode();
                 ray_tmin = ray_pt.w;
-                ray_tmax = ray_dt.w;
+                ray_tmax = __uint_as_float(ray_dt.y);
 #  else
                 const float3 ray_P = INTEGRATOR_STATE(state, shadow_ray, P);
                 const float3 ray_D = INTEGRATOR_STATE(state, shadow_ray, D);

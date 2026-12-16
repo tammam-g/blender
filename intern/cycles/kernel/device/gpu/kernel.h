@@ -560,10 +560,10 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORT_BLOCK_SIZE)
                              const int kernel_index)
 #endif
 {
-  ccl_global ushort *d_queued_kernel = (ccl_global ushort *)
-                                           kernel_integrator_state.path.queued_kernel;
-  ccl_global uint *d_shader_sort_key = (ccl_global uint *)
-                                           kernel_integrator_state.path.shader_sort_key;
+  ccl_global uint8_t *d_queued_kernel = (ccl_global uint8_t *)
+                                            kernel_integrator_state.path.queued_kernel;
+  ccl_global uint16_t *d_shader_sort_key = (ccl_global uint16_t *)
+                                               kernel_integrator_state.path.shader_sort_key;
   ccl_global int *key_offsets = (ccl_global int *)
                                     kernel_integrator_state.sort_partition_key_offsets;
 
@@ -607,10 +607,10 @@ ccl_gpu_kernel_threads(GPU_PARALLEL_SORT_BLOCK_SIZE)
 #endif
 
 {
-  ccl_global ushort *d_queued_kernel = (ccl_global ushort *)
-                                           kernel_integrator_state.path.queued_kernel;
-  ccl_global uint *d_shader_sort_key = (ccl_global uint *)
-                                           kernel_integrator_state.path.shader_sort_key;
+  ccl_global uint8_t *d_queued_kernel = (ccl_global uint8_t *)
+                                            kernel_integrator_state.path.queued_kernel;
+  ccl_global uint16_t *d_shader_sort_key = (ccl_global uint16_t *)
+                                               kernel_integrator_state.path.shader_sort_key;
   ccl_global int *key_offsets = (ccl_global int *)
                                     kernel_integrator_state.sort_partition_key_offsets;
 

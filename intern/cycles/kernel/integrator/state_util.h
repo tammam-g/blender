@@ -38,13 +38,13 @@ ccl_device_forceinline void integrator_state_write_ray(IntegratorState state,
 #elif defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
   *reinterpret_cast<ccl_global float4 *>(&INTEGRATOR_STATE_WRITE(state, ray, P_tmin)) =
       make_float4(ray->P.x, ray->P.y, ray->P.z, ray->tmin);
-  *reinterpret_cast<ccl_global float4 *>(&INTEGRATOR_STATE_WRITE(state, ray, D_tmax)) =
-      make_float4(ray->D.x, ray->D.y, ray->D.z, ray->tmax);
+  *reinterpret_cast<ccl_global uint2 *>(&INTEGRATOR_STATE_WRITE(state, ray, D_tmax)) =
+      make_uint2(packed_normal(ray->D).value, __float_as_uint(ray->tmax));
   if (kernel_data.cam.shuttertime != -1.0f) {
     INTEGRATOR_STATE_WRITE(state, ray, time) = ray->time;
   }
-  INTEGRATOR_STATE_WRITE(state, ray, dP) = ray->dP;
-  INTEGRATOR_STATE_WRITE(state, ray, dD) = ray->dD;
+  *reinterpret_cast<ccl_global uint32_t *>(&INTEGRATOR_STATE_WRITE(state, ray, diff)) =
+      uint32_t(float_to_bf16(ray->dP)) | (uint32_t(float_to_half(ray->dD)) << 16);
 #else
   INTEGRATOR_STATE_WRITE(state, ray, P) = ray->P;
   INTEGRATOR_STATE_WRITE(state, ray, D) = ray->D;
@@ -77,16 +77,20 @@ ccl_device_forceinline void integrator_state_read_ray(ConstIntegratorState state
 #elif defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
   const float4 pt = *reinterpret_cast<const ccl_global float4 *>(
       &INTEGRATOR_STATE(state, ray, P_tmin));
-  const float4 dt = *reinterpret_cast<const ccl_global float4 *>(
+  const uint2 dt = *reinterpret_cast<const ccl_global uint2 *>(
       &INTEGRATOR_STATE(state, ray, D_tmax));
   ray->P = make_float3(pt.x, pt.y, pt.z);
   ray->tmin = pt.w;
-  ray->D = make_float3(dt.x, dt.y, dt.z);
-  ray->tmax = dt.w;
+  packed_normal dn;
+  dn.value = dt.x;
+  ray->D = dn.decode();
+  ray->tmax = __uint_as_float(dt.y);
   ray->time = (kernel_data.cam.shuttertime == -1.0f) ? 0.5f :
                                                        float(INTEGRATOR_STATE(state, ray, time));
-  ray->dP = INTEGRATOR_STATE(state, ray, dP);
-  ray->dD = INTEGRATOR_STATE(state, ray, dD);
+  const uint32_t diff = *reinterpret_cast<const ccl_global uint32_t *>(
+      &INTEGRATOR_STATE(state, ray, diff));
+  ray->dP = bf16_to_float(uint16_t(diff & 0xFFFFu));
+  ray->dD = half_to_float(half(diff >> 16));
 #else
   ray->P = INTEGRATOR_STATE(state, ray, P);
   ray->D = INTEGRATOR_STATE(state, ray, D);
@@ -113,19 +117,27 @@ ccl_device_forceinline void integrator_state_write_shadow_ray(
 #if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
   *reinterpret_cast<ccl_global float4 *>(&INTEGRATOR_STATE_WRITE(state, shadow_ray, P_tmin)) =
       make_float4(ray->P.x, ray->P.y, ray->P.z, ray->tmin);
-  *reinterpret_cast<ccl_global float4 *>(&INTEGRATOR_STATE_WRITE(state, shadow_ray, D_tmax)) =
-      make_float4(ray->D.x, ray->D.y, ray->D.z, ray->tmax);
-  INTEGRATOR_STATE_WRITE(state, shadow_ray, time) = ray->time;
+  *reinterpret_cast<ccl_global uint2 *>(&INTEGRATOR_STATE_WRITE(state, shadow_ray, D_tmax)) =
+      make_uint2(packed_normal(ray->D).value, __float_as_uint(ray->tmax));
+  if (kernel_data.cam.shuttertime != -1.0f) {
+    INTEGRATOR_STATE_WRITE(state, shadow_ray, time) = ray->time;
+  }
   if (write_differentials) {
-    INTEGRATOR_STATE_WRITE(state, shadow_ray, dP) = ray->dP;
-    INTEGRATOR_STATE_WRITE(state, shadow_ray, dD) = ray->dD;
+    *reinterpret_cast<ccl_global uint32_t *>(&INTEGRATOR_STATE_WRITE(state, shadow_ray, diff)) =
+        uint32_t(float_to_bf16(ray->dP)) | (uint32_t(float_to_half(ray->dD)) << 16);
   }
 #else
   INTEGRATOR_STATE_WRITE(state, shadow_ray, P) = ray->P;
   INTEGRATOR_STATE_WRITE(state, shadow_ray, D) = ray->D;
   INTEGRATOR_STATE_WRITE(state, shadow_ray, tmin) = ray->tmin;
   INTEGRATOR_STATE_WRITE(state, shadow_ray, tmax) = ray->tmax;
+#  ifdef __KERNEL_GPU__
+  if (kernel_data.cam.shuttertime != -1.0f) {
+    INTEGRATOR_STATE_WRITE(state, shadow_ray, time) = ray->time;
+  }
+#  else
   INTEGRATOR_STATE_WRITE(state, shadow_ray, time) = ray->time;
+#  endif
   if (write_differentials) {
     INTEGRATOR_STATE_WRITE(state, shadow_ray, dP) = ray->dP;
     INTEGRATOR_STATE_WRITE(state, shadow_ray, dD) = ray->dD;
@@ -139,21 +151,33 @@ ccl_device_forceinline void integrator_state_read_shadow_ray(ConstIntegratorShad
 #if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
   const float4 pt = *reinterpret_cast<const ccl_global float4 *>(
       &INTEGRATOR_STATE(state, shadow_ray, P_tmin));
-  const float4 dt = *reinterpret_cast<const ccl_global float4 *>(
+  const uint2 dt = *reinterpret_cast<const ccl_global uint2 *>(
       &INTEGRATOR_STATE(state, shadow_ray, D_tmax));
   ray->P = make_float3(pt.x, pt.y, pt.z);
   ray->tmin = pt.w;
-  ray->D = make_float3(dt.x, dt.y, dt.z);
-  ray->tmax = dt.w;
-  ray->time = INTEGRATOR_STATE(state, shadow_ray, time);
-  ray->dP = INTEGRATOR_STATE(state, shadow_ray, dP);
-  ray->dD = INTEGRATOR_STATE(state, shadow_ray, dD);
+  packed_normal dn;
+  dn.value = dt.x;
+  ray->D = dn.decode();
+  ray->tmax = __uint_as_float(dt.y);
+  ray->time = (kernel_data.cam.shuttertime == -1.0f) ?
+                  0.5f :
+                  float(INTEGRATOR_STATE(state, shadow_ray, time));
+  const uint32_t diff = *reinterpret_cast<const ccl_global uint32_t *>(
+      &INTEGRATOR_STATE(state, shadow_ray, diff));
+  ray->dP = bf16_to_float(uint16_t(diff & 0xFFFFu));
+  ray->dD = half_to_float(half(diff >> 16));
 #else
   ray->P = INTEGRATOR_STATE(state, shadow_ray, P);
   ray->D = INTEGRATOR_STATE(state, shadow_ray, D);
   ray->tmin = INTEGRATOR_STATE(state, shadow_ray, tmin);
   ray->tmax = INTEGRATOR_STATE(state, shadow_ray, tmax);
+#  ifdef __KERNEL_GPU__
+  ray->time = (kernel_data.cam.shuttertime == -1.0f) ?
+                  0.5f :
+                  float(INTEGRATOR_STATE(state, shadow_ray, time));
+#  else
   ray->time = INTEGRATOR_STATE(state, shadow_ray, time);
+#  endif
   ray->dP = INTEGRATOR_STATE(state, shadow_ray, dP);
   ray->dD = INTEGRATOR_STATE(state, shadow_ray, dD);
 #endif
@@ -188,10 +212,16 @@ ccl_device_forceinline void integrator_state_write_shadow_ray_self(
    * used then preserving self.object and self.prim might not be as useful, but it definitely does
    * not harm. */
 
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  *reinterpret_cast<ccl_global int2 *>(
+      &INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, INTEGRATOR_SHADOW_ISECT_SIZE - 1, po)) =
+      make_int2(ray->self.prim, ray->self.object);
+#else
   INTEGRATOR_STATE_ARRAY_WRITE(
       state, shadow_isect, INTEGRATOR_SHADOW_ISECT_SIZE - 1, object) = ray->self.object;
   INTEGRATOR_STATE_ARRAY_WRITE(
       state, shadow_isect, INTEGRATOR_SHADOW_ISECT_SIZE - 1, prim) = ray->self.prim;
+#endif
 
 #if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
   *reinterpret_cast<ccl_global int2 *>(&INTEGRATOR_STATE_WRITE(state, shadow_ray, self_light)) =
@@ -205,10 +235,17 @@ ccl_device_forceinline void integrator_state_write_shadow_ray_self(
 ccl_device_forceinline void integrator_state_read_shadow_ray_self(
     ConstIntegratorShadowState state, ccl_private Ray *ccl_restrict ray)
 {
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  const int2 self_po = *reinterpret_cast<const ccl_global int2 *>(
+      &INTEGRATOR_STATE_ARRAY(state, shadow_isect, INTEGRATOR_SHADOW_ISECT_SIZE - 1, po));
+  ray->self.prim = self_po.x;
+  ray->self.object = self_po.y;
+#else
   ray->self.object = INTEGRATOR_STATE_ARRAY(
       state, shadow_isect, INTEGRATOR_SHADOW_ISECT_SIZE - 1, object);
   ray->self.prim = INTEGRATOR_STATE_ARRAY(
       state, shadow_isect, INTEGRATOR_SHADOW_ISECT_SIZE - 1, prim);
+#endif
 #if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
   const int2 sl = *reinterpret_cast<const ccl_global int2 *>(
       &INTEGRATOR_STATE(state, shadow_ray, self_light));
@@ -380,12 +417,24 @@ ccl_device_forceinline void integrator_state_write_shadow_isect(
     const ccl_private Intersection *ccl_restrict isect,
     const int index)
 {
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  *reinterpret_cast<ccl_global int2 *>(
+      &INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, po)) = make_int2(isect->prim,
+                                                                                 isect->object);
+  *reinterpret_cast<ccl_global int2 *>(
+      &INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, tt)) =
+      make_int2(isect->type, __float_as_int(isect->t));
+  *reinterpret_cast<ccl_global float2 *>(
+      &INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, uv)) = make_float2(
+      isect->u, isect->v);
+#else
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, t) = isect->t;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, u) = isect->u;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, v) = isect->v;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, object) = isect->object;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, prim) = isect->prim;
   INTEGRATOR_STATE_ARRAY_WRITE(state, shadow_isect, index, type) = isect->type;
+#endif
 }
 
 ccl_device_forceinline void integrator_state_read_shadow_isect(
@@ -393,13 +442,78 @@ ccl_device_forceinline void integrator_state_read_shadow_isect(
     ccl_private Intersection *ccl_restrict isect,
     const int index)
 {
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  const int2 po = *reinterpret_cast<const ccl_global int2 *>(
+      &INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, po));
+  const int2 tt = *reinterpret_cast<const ccl_global int2 *>(
+      &INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, tt));
+  const float2 uv = *reinterpret_cast<const ccl_global float2 *>(
+      &INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, uv));
+  isect->prim = po.x;
+  isect->object = po.y;
+  isect->type = tt.x;
+  isect->t = __int_as_float(tt.y);
+  isect->u = uv.x;
+  isect->v = uv.y;
+#else
   isect->prim = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, prim);
   isect->object = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, object);
   isect->type = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, type);
   isect->u = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, u);
   isect->v = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, v);
   isect->t = INTEGRATOR_STATE_ARRAY(state, shadow_isect, index, t);
+#endif
 }
+
+#ifdef __SUBSURFACE__
+ccl_device_forceinline void integrator_state_write_subsurface(IntegratorState state,
+                                                              const Spectrum radius,
+                                                              const float3 N,
+                                                              const Spectrum albedo,
+                                                              const float anisotropy)
+{
+#  if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  vec_subsurface_packed packed;
+  packed.radius = BFloat16SpectrumOnGPU(radius);
+  packed.anisotropy = FloatCompressedOnGPU(anisotropy);
+  packed.N = NormalCompressedOnGPU(N);
+  packed.albedo = RGBESpectrumOnGPU(albedo);
+  *reinterpret_cast<ccl_global uint4 *>(&INTEGRATOR_STATE_WRITE(state, subsurface, data)) =
+      *reinterpret_cast<const ccl_private uint4 *>(&packed);
+#  else
+  INTEGRATOR_STATE_WRITE(state, subsurface, radius) = radius;
+  INTEGRATOR_STATE_WRITE(state, subsurface, N) = N;
+  INTEGRATOR_STATE_WRITE(state, subsurface, albedo) = albedo;
+  INTEGRATOR_STATE_WRITE(state, subsurface, anisotropy) = anisotropy;
+#  endif
+}
+
+ccl_device_forceinline void integrator_state_read_subsurface(
+    ConstIntegratorState state,
+    ccl_private Spectrum &ccl_restrict radius,
+    ccl_private float3 &ccl_restrict N,
+    ccl_private Spectrum &ccl_restrict albedo,
+    ccl_private float &ccl_restrict anisotropy)
+{
+#  if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  const uint4 raw = *reinterpret_cast<const ccl_global uint4 *>(
+      &INTEGRATOR_STATE(state, subsurface, data));
+  const vec_subsurface_packed packed = *reinterpret_cast<const ccl_private vec_subsurface_packed *>(
+      &raw);
+  radius = make_float3(bf16_to_float(packed.radius.v.x),
+                       bf16_to_float(packed.radius.v.y),
+                       bf16_to_float(packed.radius.v.z));
+  anisotropy = half_to_float(packed.anisotropy.v);
+  N = packed.N.v.decode();
+  albedo = rgbe_to_rgb(packed.albedo.v);
+#  else
+  radius = INTEGRATOR_STATE(state, subsurface, radius);
+  N = INTEGRATOR_STATE(state, subsurface, N);
+  albedo = INTEGRATOR_STATE(state, subsurface, albedo);
+  anisotropy = INTEGRATOR_STATE(state, subsurface, anisotropy);
+#  endif
+}
+#endif
 
 #ifdef __SHADOW_LINKING__
 
@@ -615,8 +729,16 @@ ccl_device_forceinline void state_copy_elem(ccl_global T *dst_arr,
 #  ifdef __KERNEL_SPEC_COMPACT_STATES__
 #    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
       struct StateFieldTag_##parent_struct##_##name {};
+#    define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature) \
+      struct StateFieldTag_##parent_struct##_##group_name {};
+#    define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+        parent_struct, group_name, vec_type, type, name, feature) \
+      struct StateFieldTag_##parent_struct##_##name {};
 #  else
 #    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
+#    define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#    define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+        parent_struct, group_name, vec_type, type, name, feature)
 #  endif
 #  define KERNEL_STRUCT_END(name)
 #  define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size)
@@ -630,6 +752,8 @@ ccl_device_forceinline void state_copy_elem(ccl_global T *dst_arr,
 #  undef KERNEL_STRUCT_VEC_GROUP
 #  undef KERNEL_STRUCT_VEC_MEMBER
 #  undef KERNEL_STRUCT_ARRAY_MEMBER
+#  undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#  undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #  undef KERNEL_STRUCT_END
 #  undef KERNEL_STRUCT_END_ARRAY
 #  undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -701,6 +825,9 @@ DEFINE_STATE_FIELD_BIT(ray_tmin, COMPACT_MASK_RAY_TMIN)
 DEFINE_STATE_FIELD_BIT(ray_tmax, COMPACT_MASK_RAY_TMAX)
 DEFINE_STATE_FIELD_BIT(ray_dP, COMPACT_MASK_RAY_DIFF)
 DEFINE_STATE_FIELD_BIT(ray_dD, COMPACT_MASK_RAY_DIFF)
+#    ifdef __INTEGRATOR_GPU_VEC_STATE__
+DEFINE_STATE_FIELD_BIT(ray_diff, COMPACT_MASK_RAY_DIFF)
+#    endif
 DEFINE_STATE_FIELD_BIT(ray_time, COMPACT_MASK_RAY_TIME)
 DEFINE_STATE_FIELD_BIT(isect_t, COMPACT_MASK_ISECT_TUV)
 DEFINE_STATE_FIELD_BIT(isect_u, COMPACT_MASK_ISECT_TUV)
@@ -722,6 +849,9 @@ DEFINE_STATE_FIELD_BIT(shadow_path_lightgroup, COMPACT_MASK_SHADOW_LIGHTGROUP)
 DEFINE_STATE_FIELD_BIT(shadow_path_packed_num_hits, COMPACT_MASK_SHADOW_PACKED_NUM_HITS)
 DEFINE_STATE_FIELD_BIT(shadow_ray_dP, COMPACT_MASK_SHADOW_RAY_DIFF)
 DEFINE_STATE_FIELD_BIT(shadow_ray_dD, COMPACT_MASK_SHADOW_RAY_DIFF)
+#    ifdef __INTEGRATOR_GPU_VEC_STATE__
+DEFINE_STATE_FIELD_BIT(shadow_ray_diff, COMPACT_MASK_SHADOW_RAY_DIFF)
+#    endif
 DEFINE_STATE_FIELD_BIT(shadow_ray_time, COMPACT_MASK_SHADOW_RAY_TIME)
 #    undef DEFINE_STATE_FIELD_BIT
 
@@ -754,6 +884,20 @@ ccl_device_forceinline bool state_array_field_copy_in_template(StateFieldTag_sha
 {
   return false;
 }
+#    ifdef __INTEGRATOR_GPU_VEC_STATE__
+ccl_device_forceinline bool state_array_field_copy_in_template(StateFieldTag_shadow_isect_po)
+{
+  return false;
+}
+ccl_device_forceinline bool state_array_field_copy_in_template(StateFieldTag_shadow_isect_tt)
+{
+  return false;
+}
+ccl_device_forceinline bool state_array_field_copy_in_template(StateFieldTag_shadow_isect_uv)
+{
+  return false;
+}
+#    endif
 
 template<bool PruneByQueuedKernel = false>
 ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
@@ -861,7 +1005,7 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
   }
 
   if constexpr (PruneByQueuedKernel) {
-    const uint16_t qk = INTEGRATOR_STATE(state, path, queued_kernel);
+    const uint8_t qk = INTEGRATOR_STATE(state, path, queued_kernel);
     INTEGRATOR_STATE_WRITE(to_state, path, queued_kernel) = qk;
 
     const bool is_ic = (qk == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
@@ -930,24 +1074,35 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
 #      define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #    elif defined(__INTEGRATOR_GPU_VEC_STATE__)
 #      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature) \
         KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, vec_type, group_name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature)
 #    else
 #      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
         KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #    endif
 
 #    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
       if (KernelFeatureRequest(feature).test(kernel_data.kernel_features)) { \
-        kernel_integrator_state.parent_struct[index].name[to_state] = \
-            kernel_integrator_state.parent_struct[index].name[state]; \
+        state_copy_elem(kernel_integrator_state.parent_struct[index].name, to_state, state); \
       }
 
 #    define KERNEL_STRUCT_END(name) \
@@ -972,6 +1127,8 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
 #    undef KERNEL_STRUCT_VEC_GROUP
 #    undef KERNEL_STRUCT_VEC_MEMBER
 #    undef KERNEL_STRUCT_ARRAY_MEMBER
+#    undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#    undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #    undef KERNEL_STRUCT_END
 #    undef KERNEL_STRUCT_END_ARRAY
 #    undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -1055,18 +1212,12 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
   mask |= COMPACT_MASK_SHADOW_RAY_DIFF;
 #    endif
 
-#    if defined(__KERNEL_SPEC_HAS_MOTION_BLUR__) && (__KERNEL_SPEC_HAS_MOTION_BLUR__ == 0)
-  if ((kernel_data.kernel_features &
-       (KERNEL_FEATURE_SUBSURFACE | KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_RAYTRACE |
-        KERNEL_FEATURE_OBJECT_MOTION)) != 0)
-  {
+  /* When shuttertime == -1.0f, shadow_ray.time is constant 0.5f and never read from global state. */
+  if (kernel_data.cam.shuttertime != -1.0f) {
     mask |= COMPACT_MASK_SHADOW_RAY_TIME;
   }
-#    else
-  mask |= COMPACT_MASK_SHADOW_RAY_TIME;
-#    endif
 
-  uint16_t sqk = 0;
+  uint8_t sqk = 0;
   uint16_t packed_num_hits = 0;
   if constexpr (PruneByQueuedKernel) {
     sqk = INTEGRATOR_STATE(state, shadow_path, queued_kernel);
@@ -1100,18 +1251,30 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
 #      define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #    elif defined(__INTEGRATOR_GPU_VEC_STATE__)
 #      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature) \
         KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, vec_type, group_name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature)
 #    else
 #      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
         KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #    endif
 
 #    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
@@ -1119,8 +1282,7 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
            state_array_field_copy_in_template(StateFieldTag_##parent_struct##_##name{})) && \
           KernelFeatureRequest(feature).test(kernel_data.kernel_features)) \
       { \
-        kernel_integrator_state.parent_struct[index].name[to_state] = \
-            kernel_integrator_state.parent_struct[index].name[state]; \
+        state_copy_elem(kernel_integrator_state.parent_struct[index].name, to_state, state); \
       }
 
 #    define KERNEL_STRUCT_END(name) \
@@ -1145,6 +1307,8 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
 #    undef KERNEL_STRUCT_VEC_GROUP
 #    undef KERNEL_STRUCT_VEC_MEMBER
 #    undef KERNEL_STRUCT_ARRAY_MEMBER
+#    undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#    undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #    undef KERNEL_STRUCT_END
 #    undef KERNEL_STRUCT_END_ARRAY
 #    undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -1153,10 +1317,14 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
     if (sqk == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW) {
       /* intersect_shadow only reads self.{object,prim} stored in the last shadow_isect slot. */
       constexpr int last = INTEGRATOR_SHADOW_ISECT_SIZE_GPU - 1;
+#    ifdef __INTEGRATOR_GPU_VEC_STATE__
+      state_copy_elem(kernel_integrator_state.shadow_isect[last].po, to_state, state);
+#    else
       kernel_integrator_state.shadow_isect[last].object[to_state] =
           kernel_integrator_state.shadow_isect[last].object[state];
       kernel_integrator_state.shadow_isect[last].prim[to_state] =
           kernel_integrator_state.shadow_isect[last].prim[state];
+#    endif
     }
     else {
       int num_to_copy = INTEGRATOR_SHADOW_ISECT_SIZE_GPU;
@@ -1172,6 +1340,11 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
         }
       }
       for (int i = 0; i < num_to_copy; ++i) {
+#    ifdef __INTEGRATOR_GPU_VEC_STATE__
+        state_copy_elem(kernel_integrator_state.shadow_isect[i].po, to_state, state);
+        state_copy_elem(kernel_integrator_state.shadow_isect[i].tt, to_state, state);
+        state_copy_elem(kernel_integrator_state.shadow_isect[i].uv, to_state, state);
+#    else
         kernel_integrator_state.shadow_isect[i].t[to_state] =
             kernel_integrator_state.shadow_isect[i].t[state];
         kernel_integrator_state.shadow_isect[i].u[to_state] =
@@ -1184,6 +1357,7 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
             kernel_integrator_state.shadow_isect[i].object[state];
         kernel_integrator_state.shadow_isect[i].type[to_state] =
             kernel_integrator_state.shadow_isect[i].type[state];
+#    endif
       }
     }
   }
@@ -1280,24 +1454,35 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
 #      define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #    elif defined(__INTEGRATOR_GPU_VEC_STATE__)
 #      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature) \
         KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, vec_type, group_name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature)
 #    else
 #      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
         KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #    endif
 
 #    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
       if (kernel_integrator_state.parent_struct[index].name != nullptr) { \
-        kernel_integrator_state.parent_struct[index].name[to_state] = \
-            kernel_integrator_state.parent_struct[index].name[state]; \
+        state_copy_elem(kernel_integrator_state.parent_struct[index].name, to_state, state); \
       }
 
 #    define KERNEL_STRUCT_END(name) \
@@ -1322,6 +1507,8 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
 #    undef KERNEL_STRUCT_VEC_GROUP
 #    undef KERNEL_STRUCT_VEC_MEMBER
 #    undef KERNEL_STRUCT_ARRAY_MEMBER
+#    undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#    undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #    undef KERNEL_STRUCT_END
 #    undef KERNEL_STRUCT_END_ARRAY
 #    undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -1374,24 +1561,35 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
 #      define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #    elif defined(__INTEGRATOR_GPU_VEC_STATE__)
 #      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature) \
         KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, vec_type, group_name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature)
 #    else
 #      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #      define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #      define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
         KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#      define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+          parent_struct, group_name, vec_type, type, name, feature) \
+        KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #    endif
 
 #    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
       if (kernel_integrator_state.parent_struct[index].name != nullptr) { \
-        kernel_integrator_state.parent_struct[index].name[to_state] = \
-            kernel_integrator_state.parent_struct[index].name[state]; \
+        state_copy_elem(kernel_integrator_state.parent_struct[index].name, to_state, state); \
       }
 
 #    define KERNEL_STRUCT_END(name) \
@@ -1416,6 +1614,8 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
 #    undef KERNEL_STRUCT_VEC_GROUP
 #    undef KERNEL_STRUCT_VEC_MEMBER
 #    undef KERNEL_STRUCT_ARRAY_MEMBER
+#    undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#    undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #    undef KERNEL_STRUCT_END
 #    undef KERNEL_STRUCT_END_ARRAY
 #    undef KERNEL_STRUCT_VOLUME_STACK_SIZE

@@ -39,6 +39,10 @@ static size_t estimate_single_state_size(const uint64_t kernel_features,
     KERNEL_STRUCT_MEMBER(parent_struct, packed_##parent_struct, packed, feature)
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #elif defined(__INTEGRATOR_GPU_VEC_STATE__)
 #  define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
     state_size += (KernelFeatureRequest(feature).test(kernel_features)) ? \
@@ -49,6 +53,10 @@ static size_t estimate_single_state_size(const uint64_t kernel_features,
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature) \
     KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, vec_type, group_name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature)
 #else
 #  define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
     state_size += (KernelFeatureRequest(feature).test(kernel_features)) ? \
@@ -59,6 +67,10 @@ static size_t estimate_single_state_size(const uint64_t kernel_features,
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
     KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #endif
 
 #define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
@@ -87,6 +99,8 @@ static size_t estimate_single_state_size(const uint64_t kernel_features,
 #undef KERNEL_STRUCT_VEC_GROUP
 #undef KERNEL_STRUCT_VEC_MEMBER
 #undef KERNEL_STRUCT_ARRAY_MEMBER
+#undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #undef KERNEL_STRUCT_END
 #undef KERNEL_STRUCT_END_ARRAY
 
@@ -211,18 +225,30 @@ void PathTraceWorkGPU::alloc_integrator_soa()
     KERNEL_STRUCT_MEMBER(parent_struct, packed_##parent_struct, packed, feature)
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #elif defined(__INTEGRATOR_GPU_VEC_STATE__)
 #  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature) \
     KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, vec_type, group_name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature)
 #else
 #  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
     KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #endif
 #define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
   if (KernelFeatureRequest(feature).test(kernel_features)) { \
@@ -250,6 +276,8 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 #undef KERNEL_STRUCT_VEC_GROUP
 #undef KERNEL_STRUCT_VEC_MEMBER
 #undef KERNEL_STRUCT_ARRAY_MEMBER
+#undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #undef KERNEL_STRUCT_END
 #undef KERNEL_STRUCT_END_ARRAY
 #undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -308,18 +336,30 @@ void PathTraceWorkGPU::alloc_integrator_soa()
     KERNEL_STRUCT_MEMBER(parent_struct, packed_##parent_struct, packed, feature)
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #elif defined(__INTEGRATOR_GPU_VEC_STATE__)
 #  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature) \
     KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, vec_type, group_name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature)
 #else
 #  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
     KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #endif
 #define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
   if (KernelFeatureRequest(feature).test(kernel_features)) { \
@@ -350,6 +390,8 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 #undef KERNEL_STRUCT_VEC_GROUP
 #undef KERNEL_STRUCT_VEC_MEMBER
 #undef KERNEL_STRUCT_ARRAY_MEMBER
+#undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #undef KERNEL_STRUCT_END
 #undef KERNEL_STRUCT_END_ARRAY
 #undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -394,18 +436,30 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
     KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #elif defined(__INTEGRATOR_GPU_VEC_STATE__)
 #  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature) \
     KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, vec_type, group_name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature)
 #else
 #  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
 #  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
     KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #endif
 
 #define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
@@ -444,6 +498,8 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 #undef KERNEL_STRUCT_VEC_GROUP
 #undef KERNEL_STRUCT_VEC_MEMBER
 #undef KERNEL_STRUCT_ARRAY_MEMBER
+#undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #undef KERNEL_STRUCT_END
 #undef KERNEL_STRUCT_END_ARRAY
 #undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -492,9 +548,6 @@ void PathTraceWorkGPU::alloc_integrator_sorting()
   num_sort_partitions_ = queue_->num_sort_partitions(max_num_paths_,
                                                      device_scene_->data.max_shaders);
 
-  integrator_state_gpu_.sort_partition_divisor = (int)divide_up(max_num_paths_,
-                                                                num_sort_partitions_);
-
   if (num_sort_partitions_ > 1 && queue_->supports_local_atomic_sort()) {
     /* Local atomic sort computes partitions dynamically in sort kernels; set divisor to
      * max_num_paths_ so INTEGRATOR_SORT_KEY stores raw shader index (< max_shaders). */
@@ -514,6 +567,12 @@ void PathTraceWorkGPU::alloc_integrator_sorting()
         nullptr;
   }
   else {
+    /* Clamp partition count so global sort key (key + max_shaders * partition) fits in uint16_t. */
+    const int max_shaders = max(int(device_scene_->data.max_shaders), 1);
+    num_sort_partitions_ = min(num_sort_partitions_, max(1, 65535 / max_shaders));
+    integrator_state_gpu_.sort_partition_divisor = (int)divide_up(max_num_paths_,
+                                                                  num_sort_partitions_);
+
     /* Allocate arrays for shader sorting. */
     const int sort_buckets = device_scene_->data.max_shaders * num_sort_partitions_;
     if (integrator_shader_sort_counter_.size() < sort_buckets) {

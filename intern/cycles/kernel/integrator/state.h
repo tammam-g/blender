@@ -52,6 +52,9 @@ struct IntegratorShadowStateCPU {
 #define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
   type name;
 #define KERNEL_STRUCT_ARRAY_MEMBER KERNEL_STRUCT_MEMBER
+#define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#define KERNEL_STRUCT_VEC_ARRAY_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
+  type name;
 #define KERNEL_STRUCT_END(name) \
   } \
   name;
@@ -67,6 +70,8 @@ struct IntegratorShadowStateCPU {
 #undef KERNEL_STRUCT_VEC_GROUP
 #undef KERNEL_STRUCT_VEC_MEMBER
 #undef KERNEL_STRUCT_ARRAY_MEMBER
+#undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #undef KERNEL_STRUCT_END
 #undef KERNEL_STRUCT_END_ARRAY
 };
@@ -80,6 +85,9 @@ struct IntegratorStateCPU {
 #define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
   type name;
 #define KERNEL_STRUCT_ARRAY_MEMBER KERNEL_STRUCT_MEMBER
+#define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#define KERNEL_STRUCT_VEC_ARRAY_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
+  type name;
 #define KERNEL_STRUCT_END(name) \
   } \
   name;
@@ -95,6 +103,8 @@ struct IntegratorStateCPU {
 #undef KERNEL_STRUCT_VEC_GROUP
 #undef KERNEL_STRUCT_VEC_MEMBER
 #undef KERNEL_STRUCT_ARRAY_MEMBER
+#undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #undef KERNEL_STRUCT_END
 #undef KERNEL_STRUCT_END_ARRAY
 #undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -130,11 +140,19 @@ struct IntegratorQueueCounter {
 #    define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #    define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
       KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
+#    define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#    define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+        parent_struct, group_name, vec_type, type, name, feature) \
+      KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
 #  else
 #    define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #    define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature) \
       KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
 #    define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#    define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature) \
+      KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
+#    define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+        parent_struct, group_name, vec_type, type, name, feature)
 #  endif
 #  define KERNEL_STRUCT_ARRAY_MEMBER KERNEL_STRUCT_MEMBER
 #  define KERNEL_STRUCT_END(name)
@@ -151,6 +169,8 @@ struct IntegratorQueueCounter {
 #  undef KERNEL_STRUCT_VEC_GROUP
 #  undef KERNEL_STRUCT_VEC_MEMBER
 #  undef KERNEL_STRUCT_ARRAY_MEMBER
+#  undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#  undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #  undef KERNEL_STRUCT_END
 #  undef KERNEL_STRUCT_END_ARRAY
 #  undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -192,6 +212,9 @@ struct IntegratorStateGPU {
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
     KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
 
 #elif defined(__INTEGRATOR_GPU_VEC_STATE__)
 
@@ -212,6 +235,8 @@ struct IntegratorStateGPU {
       { \
         return (ccl_global vec_type *)group_name; \
       }
+#    define KERNEL_STRUCT_VEC_ARRAY_GROUP KERNEL_STRUCT_VEC_GROUP
+#    define KERNEL_STRUCT_VEC_ARRAY_MEMBER KERNEL_STRUCT_VEC_MEMBER
 #  else
 #    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) ccl_global type *name;
 #    define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
@@ -219,6 +244,8 @@ struct IntegratorStateGPU {
 #    define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature) \
       KERNEL_STRUCT_MEMBER(parent_struct, vec_type, group_name, feature)
 #    define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature)
+#    define KERNEL_STRUCT_VEC_ARRAY_GROUP KERNEL_STRUCT_VEC_GROUP
+#    define KERNEL_STRUCT_VEC_ARRAY_MEMBER KERNEL_STRUCT_VEC_MEMBER
 #  endif
 
 #else
@@ -227,6 +254,9 @@ struct IntegratorStateGPU {
 #  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
 #  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
     KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature)
 #endif
 #define KERNEL_STRUCT_ARRAY_MEMBER KERNEL_STRUCT_MEMBER
@@ -249,6 +279,8 @@ struct IntegratorStateGPU {
 #undef KERNEL_STRUCT_VEC_GROUP
 #undef KERNEL_STRUCT_VEC_MEMBER
 #undef KERNEL_STRUCT_ARRAY_MEMBER
+#undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #undef KERNEL_STRUCT_END
 #undef KERNEL_STRUCT_END_ARRAY
 #undef KERNEL_STRUCT_VOLUME_STACK_SIZE

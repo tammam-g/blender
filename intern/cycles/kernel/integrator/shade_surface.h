@@ -99,9 +99,11 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
 #  endif
   {
 #  if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
-    const float4 ray_dt = *reinterpret_cast<const ccl_global float4 *>(
+    const uint2 ray_dt = *reinterpret_cast<const ccl_global uint2 *>(
         &INTEGRATOR_STATE(state, ray, D_tmax));
-    ray.D = make_float3(ray_dt.x, ray_dt.y, ray_dt.z);
+    packed_normal ray_dn;
+    ray_dn.value = ray_dt.x;
+    ray.D = ray_dn.decode();
 #    if defined(__HAIR__)
     if (isect.type & PRIMITIVE_CURVE) {
       const float4 ray_pt = *reinterpret_cast<const ccl_global float4 *>(
@@ -122,8 +124,15 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
                    0.5f;
 #  ifdef __RAY_DIFFERENTIALS__
     if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {
+#    if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+      const uint32_t diff = *reinterpret_cast<const ccl_global uint32_t *>(
+          &INTEGRATOR_STATE(state, ray, diff));
+      ray.dP = bf16_to_float(uint16_t(diff & 0xFFFFu));
+      ray.dD = half_to_float(half(diff >> 16));
+#    else
       ray.dP = INTEGRATOR_STATE(state, ray, dP);
       ray.dD = INTEGRATOR_STATE(state, ray, dD);
+#    endif
     }
 #  endif
   }
@@ -804,8 +813,8 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
     const float3 P_off = integrate_surface_ray_offset(kg, sd, sd->P, D);
     *reinterpret_cast<ccl_global float4 *>(&INTEGRATOR_STATE_WRITE(state, ray, P_tmin)) =
         make_float4(P_off.x, P_off.y, P_off.z, 0.0f);
-    *reinterpret_cast<ccl_global float4 *>(&INTEGRATOR_STATE_WRITE(state, ray, D_tmax)) =
-        make_float4(D.x, D.y, D.z, FLT_MAX);
+    *reinterpret_cast<ccl_global uint2 *>(&INTEGRATOR_STATE_WRITE(state, ray, D_tmax)) =
+        make_uint2(packed_normal(D).value, __float_as_uint(FLT_MAX));
 #else
     INTEGRATOR_STATE_WRITE(state, ray, P) = integrate_surface_ray_offset(kg, sd, sd->P, D);
     INTEGRATOR_STATE_WRITE(state, ray, D) = D;
@@ -820,17 +829,23 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
 #endif
 #ifdef __RAY_DIFFERENTIALS__
     if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {
-      INTEGRATOR_STATE_WRITE(state, ray, dP) = differential_make_compact(sd->dP);
+      const float new_dP = differential_make_compact(sd->dP);
 
       /* Widen ray differences, with same logic as NEE sampling to ensure
        * both MIS strategies converge to the same result. */
       const float dD = bsdf_widen_dD(kg, sd->dI, bsdf_avg_roughness_squared);
-#  ifdef __KERNEL_CUDA_SVM_JIT__
+#  if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+      *reinterpret_cast<ccl_global uint32_t *>(&INTEGRATOR_STATE_WRITE(state, ray, diff)) =
+          uint32_t(float_to_bf16(new_dP)) | (uint32_t(float_to_half(dD)) << 16);
+#  else
+      INTEGRATOR_STATE_WRITE(state, ray, dP) = new_dP;
+#    ifdef __KERNEL_CUDA_SVM_JIT__
       if (dD != sd->dI) {
         INTEGRATOR_STATE_WRITE(state, ray, dD) = dD;
       }
-#  else
+#    else
       INTEGRATOR_STATE_WRITE(state, ray, dD) = dD;
+#    endif
 #  endif
     }
 #endif
@@ -1112,6 +1127,7 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
     Spectrum cached_throughput = zero_spectrum();
     bool throughput_dirty = false;
     uint16_t path_bounce = 0;
+    uint16_t cached_rng_offset = 0;
     bool have_path_bounce = false;
 #  ifdef __SUBSURFACE__
     const bool was_subsurface = (path_flag & PATH_RAY_SUBSURFACE) != 0;
@@ -1159,7 +1175,15 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
         if (path_flag & PATH_RAY_TERMINATE_ON_NEXT_SURFACE) {
           return LABEL_NONE;
         }
+#    ifdef __INTEGRATOR_GPU_VEC_STATE__
+        const uint32_t step = *reinterpret_cast<const ccl_global uint32_t *>(
+            &INTEGRATOR_STATE(state, path, step));
+        path_bounce = uint16_t(step & 0xFFFFu);
+        cached_rng_offset = uint16_t(step >> 16);
+#    else
         path_bounce = INTEGRATOR_STATE(state, path, bounce);
+        cached_rng_offset = INTEGRATOR_STATE(state, path, rng_offset);
+#    endif
         have_path_bounce = true;
         const float continuation_probability =
             (!(path_flag & PATH_RAY_TRANSPARENT) &&
@@ -1212,11 +1236,29 @@ ccl_device_jit_forceinline int integrate_surface(KernelGlobals kg,
 
     /* Load random number state and bounce once for direct + indirect light. */
     RNGState rng_state;
+#if defined(__KERNEL_CUDA_SVM_JIT__) && defined(__INTEGRATOR_GPU_VEC_STATE__)
+    {
+      const uint2 rid = *reinterpret_cast<const ccl_global uint2 *>(
+          &INTEGRATOR_STATE(state, path, rng_id));
+      rng_state.sample = int(rid.x);
+      rng_state.rng_pixel = rid.y;
+      if (have_path_bounce) {
+        rng_state.rng_offset = cached_rng_offset;
+      }
+      else {
+        const uint32_t step = *reinterpret_cast<const ccl_global uint32_t *>(
+            &INTEGRATOR_STATE(state, path, step));
+        path_bounce = uint16_t(step & 0xFFFFu);
+        rng_state.rng_offset = uint16_t(step >> 16);
+      }
+    }
+#else
     path_state_rng_load(state, &rng_state);
-#ifdef __KERNEL_CUDA_SVM_JIT__
+#  ifdef __KERNEL_CUDA_SVM_JIT__
     if (!have_path_bounce) {
       path_bounce = INTEGRATOR_STATE(state, path, bounce);
     }
+#  endif
 #endif
 
 #if defined(__PATH_GUIDING__) && PATH_GUIDING_LEVEL >= 4

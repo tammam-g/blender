@@ -693,6 +693,10 @@ struct Intersection {
 #  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
     KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
 #  define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) type name;
+#  define KERNEL_STRUCT_VEC_ARRAY_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_ARRAY_MEMBER( \
+      parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
 #  define KERNEL_STRUCT_END(name) \
     } \
     ;
@@ -711,6 +715,8 @@ struct Intersection {
 #  undef KERNEL_STRUCT_VEC_GROUP
 #  undef KERNEL_STRUCT_VEC_MEMBER
 #  undef KERNEL_STRUCT_ARRAY_MEMBER
+#  undef KERNEL_STRUCT_VEC_ARRAY_GROUP
+#  undef KERNEL_STRUCT_VEC_ARRAY_MEMBER
 #  undef KERNEL_STRUCT_END
 #  undef KERNEL_STRUCT_END_ARRAY
 #  undef KERNEL_STRUCT_VOLUME_STACK_SIZE
@@ -724,17 +730,46 @@ struct Intersection {
  * (dP/dD/time) or suffering non-power-of-2 AoS stride penalties. */
 #  define __INTEGRATOR_GPU_VEC_STATE__
 
+struct ccl_align(8) vec_path_rng_id {
+  uint32_t sample;
+  uint32_t rng_pixel;
+};
+struct ccl_align(4) vec_path_step {
+  uint16_t bounce;
+  uint16_t rng_offset;
+};
+struct ccl_align(4) vec_ray_diff {
+#  ifdef __KERNEL_GPU__
+  BFloat16OnGPU dP;
+  FloatCompressedOnGPU dD;
+#  else
+  gpu_state_storage<BFloat16OnGPU>::gpu_type dP;
+  gpu_state_storage<FloatCompressedOnGPU>::gpu_type dD;
+#  endif
+};
 struct ccl_align(16) vec_ray_P_tmin {
   packed_float3 P;
   float tmin;
 };
-struct ccl_align(16) vec_ray_D_tmax {
-  packed_float3 D;
+struct ccl_align(8) vec_ray_D_tmax {
+#  ifdef __KERNEL_GPU__
+  NormalCompressedOnGPU D;
+#  else
+  gpu_state_storage<NormalCompressedOnGPU>::gpu_type D;
+#  endif
   float tmax;
 };
 struct ccl_align(16) vec_isect_core {
   int prim;
   int object;
+  int type;
+  float t;
+};
+struct ccl_align(8) vec_isect_po {
+  int prim;
+  int object;
+};
+struct ccl_align(8) vec_isect_tt {
   int type;
   float t;
 };
@@ -746,8 +781,12 @@ struct ccl_align(16) vec_shadow_ray_P_tmin {
   packed_float3 P;
   float tmin;
 };
-struct ccl_align(16) vec_shadow_ray_D_tmax {
-  packed_float3 D;
+struct ccl_align(8) vec_shadow_ray_D_tmax {
+#  ifdef __KERNEL_GPU__
+  NormalCompressedOnGPU D;
+#  else
+  gpu_state_storage<NormalCompressedOnGPU>::gpu_type D;
+#  endif
   float tmax;
 };
 struct ccl_align(8) vec_shadow_ray_self_light {
@@ -755,32 +794,44 @@ struct ccl_align(8) vec_shadow_ray_self_light {
   int self_light_prim;
 };
 struct ccl_align(16) vec_subsurface_packed {
-  PackedSpectrum radius;
-  packed_float3 N;
 #  ifdef __KERNEL_GPU__
-  SpectrumCompressedOnGPU albedo;
+  BFloat16SpectrumOnGPU radius;
   FloatCompressedOnGPU anisotropy;
+  NormalCompressedOnGPU N;
+  RGBESpectrumOnGPU albedo;
 #  else
-  gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type albedo;
+  gpu_state_storage<BFloat16SpectrumOnGPU>::gpu_type radius;
   gpu_state_storage<FloatCompressedOnGPU>::gpu_type anisotropy;
+  gpu_state_storage<NormalCompressedOnGPU>::gpu_type N;
+  gpu_state_storage<RGBESpectrumOnGPU>::gpu_type albedo;
 #  endif
 };
 
+static_assert(sizeof(vec_path_rng_id) == 8 && alignof(vec_path_rng_id) == 8,
+              "Unexpected vec_path_rng_id layout");
+static_assert(sizeof(vec_path_step) == 4 && alignof(vec_path_step) == 4,
+              "Unexpected vec_path_step layout");
+static_assert(sizeof(vec_ray_diff) == 4 && alignof(vec_ray_diff) == 4,
+              "Unexpected vec_ray_diff layout");
 static_assert(sizeof(vec_ray_P_tmin) == 16 && alignof(vec_ray_P_tmin) == 16,
               "Unexpected vec_ray_P_tmin layout");
-static_assert(sizeof(vec_ray_D_tmax) == 16 && alignof(vec_ray_D_tmax) == 16,
+static_assert(sizeof(vec_ray_D_tmax) == 8 && alignof(vec_ray_D_tmax) == 8,
               "Unexpected vec_ray_D_tmax layout");
 static_assert(sizeof(vec_isect_core) == 16 && alignof(vec_isect_core) == 16,
               "Unexpected vec_isect_core layout");
+static_assert(sizeof(vec_isect_po) == 8 && alignof(vec_isect_po) == 8,
+              "Unexpected vec_isect_po layout");
+static_assert(sizeof(vec_isect_tt) == 8 && alignof(vec_isect_tt) == 8,
+              "Unexpected vec_isect_tt layout");
 static_assert(sizeof(vec_isect_uv) == 8 && alignof(vec_isect_uv) == 8,
               "Unexpected vec_isect_uv layout");
 static_assert(sizeof(vec_shadow_ray_P_tmin) == 16 && alignof(vec_shadow_ray_P_tmin) == 16,
               "Unexpected vec_shadow_ray_P_tmin layout");
-static_assert(sizeof(vec_shadow_ray_D_tmax) == 16 && alignof(vec_shadow_ray_D_tmax) == 16,
+static_assert(sizeof(vec_shadow_ray_D_tmax) == 8 && alignof(vec_shadow_ray_D_tmax) == 8,
               "Unexpected vec_shadow_ray_D_tmax layout");
 static_assert(sizeof(vec_shadow_ray_self_light) == 8 && alignof(vec_shadow_ray_self_light) == 8,
               "Unexpected vec_shadow_ray_self_light layout");
-static_assert(sizeof(vec_subsurface_packed) == 32 && alignof(vec_subsurface_packed) == 16,
+static_assert(sizeof(vec_subsurface_packed) == 16 && alignof(vec_subsurface_packed) == 16,
               "Unexpected vec_subsurface_packed layout");
 
 #endif
@@ -1984,5 +2035,8 @@ enum {
   /* Megakernel is the first kernel not used by GPU integrator. */
   DEVICE_GPU_KERNEL_INTEGRATOR_NUM = DEVICE_KERNEL_INTEGRATOR_MEGAKERNEL,
 };
+
+static_assert(DEVICE_GPU_KERNEL_INTEGRATOR_NUM <= 0xff,
+              "queued_kernel stored as uint8_t in integrator state");
 
 CCL_NAMESPACE_END

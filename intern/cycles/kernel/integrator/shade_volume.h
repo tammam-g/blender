@@ -2706,7 +2706,10 @@ ccl_device_forceinline bool integrate_volume_phase_scatter(
   /* Update path state */
   INTEGRATOR_STATE_WRITE(state, path, mis_ray_pdf) = phase_pdf;
   const float3 previous_P = ray->P + ray->D * ray->tmin;
-  INTEGRATOR_STATE_WRITE(state, path, mis_origin_n) = sd->P - previous_P;
+  float mis_origin_len;
+  INTEGRATOR_STATE_WRITE(state, path, mis_origin_n) = safe_normalize_len(sd->P - previous_P,
+                                                                         &mis_origin_len);
+  INTEGRATOR_STATE_WRITE(state, path, mis_origin_len) = mis_origin_len;
   INTEGRATOR_STATE_WRITE(state, path, min_ray_pdf) = fminf(
       unguided_phase_pdf, INTEGRATOR_STATE(state, path, min_ray_pdf));
 

@@ -513,6 +513,25 @@ ccl_device_forceinline void light_sample_update(KernelGlobals kg,
  * The BSDF or phase pdf from the previous bounce was stored in mis_ray_pdf and
  * is used for balancing with the light sampling pdf. */
 
+#ifdef __LIGHT_TREE__
+ccl_device_forceinline float3 light_tree_mis_origin_n(KernelGlobals kg,
+                                                      ConstIntegratorState state,
+                                                      const PathRayVisibility path_visibility)
+{
+  const float3 N = INTEGRATOR_STATE(state, path, mis_origin_n);
+#  ifdef __VOLUME__
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) &&
+      (path_visibility & PATH_RAY_VISIBILITY_VOLUME_SCATTER))
+  {
+    return N * INTEGRATOR_STATE(state, path, mis_origin_len);
+  }
+#  endif
+  (void)kg;
+  (void)path_visibility;
+  return N;
+}
+#endif
+
 ccl_device_inline float light_sample_mis_weight_forward_surface(
     KernelGlobals kg,
     IntegratorState state,
@@ -541,7 +560,7 @@ ccl_device_inline float light_sample_mis_weight_forward_surface(
   if (kernel_data.integrator.use_light_tree) {
     const float3 ray_P = INTEGRATOR_STATE(state, ray, P);
     const float dt = INTEGRATOR_STATE(state, ray, previous_dt);
-    const float3 N = INTEGRATOR_STATE(state, path, mis_origin_n);
+    const float3 N = light_tree_mis_origin_n(kg, state, path_visibility);
 
 #ifdef __KERNEL_CUDA__
     const uint lookup_offset = __ldg(&kernel_data_fetch(object_lookup_offset, sd->object));
@@ -593,7 +612,7 @@ ccl_device_inline float light_sample_mis_weight_forward_lamp(
   /* Light selection pdf. */
 #ifdef __LIGHT_TREE__
   if (kernel_data.integrator.use_light_tree) {
-    const float3 N = INTEGRATOR_STATE(state, path, mis_origin_n);
+    const float3 N = light_tree_mis_origin_n(kg, state, path_visibility);
     const float dt = INTEGRATOR_STATE(state, ray, previous_dt);
     pdf *= light_tree_pdf(kg,
                           P,
@@ -647,7 +666,7 @@ ccl_device_inline float light_sample_mis_weight_forward_background(
   /* Light selection pdf. */
 #ifdef __LIGHT_TREE__
   if (kernel_data.integrator.use_light_tree) {
-    const float3 N = INTEGRATOR_STATE(state, path, mis_origin_n);
+    const float3 N = light_tree_mis_origin_n(kg, state, path_visibility);
     const float dt = INTEGRATOR_STATE(state, ray, previous_dt);
     const uint light = kernel_data_fetch(light_to_tree, kernel_data.background.object_index);
     pdf *= light_tree_pdf(kg,

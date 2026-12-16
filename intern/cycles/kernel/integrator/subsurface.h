@@ -87,8 +87,14 @@ ccl_device_spec_noinline int subsurface_bounce(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, ray, P) = sd->P;
   INTEGRATOR_STATE_WRITE(state, ray, tmin) = 0.0f;
   INTEGRATOR_STATE_WRITE(state, ray, tmax) = FLT_MAX;
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  *reinterpret_cast<ccl_global uint32_t *>(&INTEGRATOR_STATE_WRITE(state, ray, diff)) =
+      uint32_t(float_to_bf16(differential_make_compact(sd->dP))) |
+      (uint32_t(float_to_half(differential_zero_compact())) << 16);
+#else
   INTEGRATOR_STATE_WRITE(state, ray, dP) = differential_make_compact(sd->dP);
   INTEGRATOR_STATE_WRITE(state, ray, dD) = differential_zero_compact();
+#endif
 
   /* Advance random number offset for bounce. */
   INTEGRATOR_STATE_WRITE(state, path, rng_offset) += PRNG_BOUNCE_NUM;
@@ -100,13 +106,14 @@ ccl_device_spec_noinline int subsurface_bounce(KernelGlobals kg,
   const PathRayVisibility path_visibility = (INTEGRATOR_STATE(state, path, visibility) &
                                              ~PATH_RAY_VISIBILITY_CAMERA);
   uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
+  float3 ss_N;
   if (sc->type == CLOSURE_BSSRDF_BURLEY_ID) {
     /* We should never have two consecutive BSSRDF bounces, the second one should
      * be converted to a diffuse BSDF to avoid this. */
     kernel_assert(!(INTEGRATOR_STATE(state, path, flag) & PATH_RAY_DIFFUSE_ANCESTOR));
 
     path_flag |= PATH_RAY_SUBSURFACE_DISK;
-    INTEGRATOR_STATE_WRITE(state, subsurface, N) = sd->Ng;
+    ss_N = sd->Ng;
   }
   else {
     path_flag |= PATH_RAY_SUBSURFACE_RANDOM_WALK;
@@ -120,7 +127,7 @@ ccl_device_spec_noinline int subsurface_bounce(KernelGlobals kg,
       return LABEL_NONE;
     }
     INTEGRATOR_STATE_WRITE(state, ray, D) = wo;
-    INTEGRATOR_STATE_WRITE(state, subsurface, N) = sd->N;
+    ss_N = sd->N;
   }
 
   if (sd->runtime_flag & SR_BACKFACING) {
@@ -137,14 +144,12 @@ ccl_device_spec_noinline int subsurface_bounce(KernelGlobals kg,
     }
   }
 
-  /* Pass BSSRDF parameters. */
-  INTEGRATOR_STATE_WRITE(state, subsurface, albedo) = bssrdf->albedo;
-  INTEGRATOR_STATE_WRITE(state, subsurface, radius) = bssrdf->radius;
-  /* Encode the bssrdf type in anisotropy. */
-  INTEGRATOR_STATE_WRITE(state, subsurface, anisotropy) = (bssrdf->type ==
-                                                           CLOSURE_BSSRDF_RANDOM_WALK_ID) ?
-                                                              bssrdf->anisotropy :
-                                                              bssrdf->anisotropy + 2.0f;
+  /* Pass BSSRDF parameters; encode the bssrdf type in anisotropy. */
+  const float encoded_anisotropy = (bssrdf->type == CLOSURE_BSSRDF_RANDOM_WALK_ID) ?
+                                       bssrdf->anisotropy :
+                                       bssrdf->anisotropy + 2.0f;
+  integrator_state_write_subsurface(
+      state, bssrdf->radius, ss_N, bssrdf->albedo, encoded_anisotropy);
 
   /* Path guiding. */
   guiding_record_bssrdf_weight(kg, state, weight, bssrdf->albedo);

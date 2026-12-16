@@ -215,7 +215,11 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
 #else
   const float time = INTEGRATOR_STATE(state, ray, time);
 #endif
-  const float3 N = INTEGRATOR_STATE(state, subsurface, N);
+  Spectrum albedo;
+  Spectrum radius;
+  float3 N;
+  float anisotropy;
+  integrator_state_read_subsurface(state, radius, N, albedo, anisotropy);
   const int object = INTEGRATOR_STATE(state, isect, object);
   const int prim = INTEGRATOR_STATE(state, isect, prim);
 
@@ -234,9 +238,6 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
 
   /* Convert subsurface to volume coefficients.
    * The single-scattering albedo is named alpha to avoid confusion with the surface albedo. */
-  const Spectrum albedo = INTEGRATOR_STATE(state, subsurface, albedo);
-  const Spectrum radius = INTEGRATOR_STATE(state, subsurface, radius);
-  float anisotropy = INTEGRATOR_STATE(state, subsurface, anisotropy);
 
   bool van_de_hulst;
   if (anisotropy >= 1.0f) {
