@@ -59,8 +59,9 @@ ccl_device_inline ShaderEvalResult integrate_light_forward(
 
   const float3 ray_P = INTEGRATOR_STATE(state, ray, P);
   const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
-  const float ray_time = CUDA_SPEC_HAS_MOTION_BLUR ? float(INTEGRATOR_STATE(state, ray, time)) :
-                                                     0.5f;
+  const float ray_time = (CUDA_SPEC_HAS_MOTION_BLUR && kernel_data.cam.shuttertime != -1.0f) ?
+                             float(INTEGRATOR_STATE(state, ray, time)) :
+                             0.5f;
   const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
   const float3 N = (CUDA_SPEC_LIGHT_TYPE_ACTIVE(LIGHT_POINT) ||

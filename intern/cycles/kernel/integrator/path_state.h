@@ -39,6 +39,7 @@ ccl_device_inline void path_state_init(IntegratorState state,
 }
 
 /* Initialize the rest of the path state needed to continue the path integration. */
+template<bool from_camera = false>
 ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
                                                   IntegratorState state,
                                                   const int sample,
@@ -47,12 +48,44 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
 {
   INTEGRATOR_STATE_WRITE(state, path, sample) = sample;
   INTEGRATOR_STATE_WRITE(state, path, bounce) = 0;
+#if defined(__KERNEL_GPU__) && !defined(WITH_OSL) && \
+    defined(__KERNEL_SPEC_LP_DIFFUSE_BOUNCE__) && defined(__KERNEL_SPEC_LP_GLOSSY_BOUNCE__) && \
+    defined(__KERNEL_SPEC_LP_TRANSMISSION_BOUNCE__) && \
+    defined(__KERNEL_SPEC_SHADOW_USES_LIGHT_PATH__)
+  /* Must mirror the read conditions in path_state_next_cached() exactly: a per-type counter is
+   * read on a later bounce whenever need_<type>_obs is true or max_<type> < max_bounce, even if
+   * no earlier bounce of that type wrote it. Only skip the zero-init when it is provably never
+   * read (scene-specialized NVRTC kernels only; OptiX/generic kernels always write). */
+  const bool need_per_type_bounce =
+      (kernel_data.integrator.ao_bounces != 0) ||
+      ((kernel_data.kernel_features & (KERNEL_FEATURE_MNEE | KERNEL_FEATURE_VOLUME)) != 0) ||
+      (kernel_data.svm_usage.NODE_LIGHT_PATH != 0) ||
+      (__KERNEL_SPEC_SHADOW_USES_LIGHT_PATH__ != 0);
+  if (need_per_type_bounce || (__KERNEL_SPEC_LP_DIFFUSE_BOUNCE__ != 0) ||
+      (kernel_data.integrator.max_diffuse_bounce < kernel_data.integrator.max_bounce))
+  {
+    INTEGRATOR_STATE_WRITE(state, path, diffuse_bounce) = 0;
+  }
+  if (need_per_type_bounce || (__KERNEL_SPEC_LP_GLOSSY_BOUNCE__ != 0) ||
+      (kernel_data.integrator.max_glossy_bounce < kernel_data.integrator.max_bounce))
+  {
+    INTEGRATOR_STATE_WRITE(state, path, glossy_bounce) = 0;
+  }
+  if (need_per_type_bounce || (__KERNEL_SPEC_LP_TRANSMISSION_BOUNCE__ != 0) ||
+      (kernel_data.integrator.max_transmission_bounce < kernel_data.integrator.max_bounce))
+  {
+    INTEGRATOR_STATE_WRITE(state, path, transmission_bounce) = 0;
+  }
+#else
   INTEGRATOR_STATE_WRITE(state, path, diffuse_bounce) = 0;
   INTEGRATOR_STATE_WRITE(state, path, glossy_bounce) = 0;
   INTEGRATOR_STATE_WRITE(state, path, transmission_bounce) = 0;
+#endif
   INTEGRATOR_STATE_WRITE(state, path, transparent_bounce) = 0;
+#ifndef __KERNEL_GPU__
   INTEGRATOR_STATE_WRITE(state, path, volume_bounce) = 0;
   INTEGRATOR_STATE_WRITE(state, path, volume_bounds_bounce) = 0;
+#endif
   if ((kernel_data.kernel_features & KERNEL_FEATURE_NODE_PORTAL)) {
     INTEGRATOR_STATE_WRITE(state, path, portal_bounce) = 0;
   }
@@ -60,11 +93,31 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, rng_offset) = PRNG_BOUNCE_NUM;
   INTEGRATOR_STATE_WRITE(state, path, visibility) = PATH_RAY_VISIBILITY_CAMERA;
   INTEGRATOR_STATE_WRITE(state, path, flag) = PATH_RAY_MIS_SKIP | PATH_RAY_TRANSPARENT_BACKGROUND;
+#ifdef __KERNEL_GPU__
+  /* Camera rays carry PATH_RAY_MIS_SKIP so mis_ray_pdf is never read before being written on
+   * scatter; min_ray_pdf is only consumed by filter_glossy, bevel, or raytrace nodes. */
+  if (kernel_data.integrator.filter_glossy != FLT_MAX || kernel_data.svm_usage.NODE_BEVEL != 0 ||
+      (kernel_data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE) != 0)
+  {
+    INTEGRATOR_STATE_WRITE(state, path, min_ray_pdf) = FLT_MAX;
+  }
+#else
   INTEGRATOR_STATE_WRITE(state, path, mis_ray_pdf) = 0.0f;
   INTEGRATOR_STATE_WRITE(state, path, min_ray_pdf) = FLT_MAX;
+#endif
+#ifdef __KERNEL_GPU__
+  /* Camera rays always pass through intersect_closest (which unconditionally writes
+   * continuation_probability) before shade_surface or shade_volume ever reads it. */
+  if (!from_camera) {
+    INTEGRATOR_STATE_WRITE(state, path, continuation_probability) = 1.0f;
+  }
+#else
   INTEGRATOR_STATE_WRITE(state, path, continuation_probability) = 1.0f;
+#endif
   INTEGRATOR_STATE_WRITE(state, path, throughput) = throughput;
+#ifndef __KERNEL_GPU__
   INTEGRATOR_STATE_WRITE(state, path, optical_depth) = 0.0f;
+#endif
 #if defined(__PATH_GUIDING__)
   if ((kernel_data.kernel_features & KERNEL_FEATURE_PATH_GUIDING)) {
     INTEGRATOR_STATE_WRITE(state, path, unguided_throughput) = 1.0f;
@@ -79,12 +132,32 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   }
 #endif
 #ifdef __MNEE__
+#  ifdef __KERNEL_GPU__
+  if (kernel_data.kernel_features & KERNEL_FEATURE_MNEE) {
+    INTEGRATOR_STATE_WRITE(state, path, mnee) = 0;
+  }
+#  else
   INTEGRATOR_STATE_WRITE(state, path, mnee) = 0;
+#  endif
 #endif
 
-#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
-  *reinterpret_cast<ccl_global int4 *>(&INTEGRATOR_STATE_WRITE(state, isect, core)) = make_int4(
-      PRIM_NONE, OBJECT_NONE, PRIMITIVE_NONE, 0);
+#if defined(__KERNEL_GPU__)
+  /* Camera-primary rays have no prior intersection; intersect_closest skips reading
+   * isect.{object,prim,type} when (visibility & CAMERA) && ray.tmin == 0 (no volume/portal/custom
+   * camera), avoiding 16 B/path DRAM writes here and 16 B/path DRAM reads in intersect_closest. */
+  if (!from_camera ||
+      (kernel_data.kernel_features & (KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_PORTAL)) != 0 ||
+      kernel_data.cam.type == CAMERA_CUSTOM)
+  {
+#  if defined(__INTEGRATOR_GPU_VEC_STATE__)
+    *reinterpret_cast<ccl_global int4 *>(&INTEGRATOR_STATE_WRITE(state, isect, core)) = make_int4(
+        PRIM_NONE, OBJECT_NONE, PRIMITIVE_NONE, 0);
+#  else
+    INTEGRATOR_STATE_WRITE(state, isect, object) = OBJECT_NONE;
+    INTEGRATOR_STATE_WRITE(state, isect, prim) = PRIM_NONE;
+    INTEGRATOR_STATE_WRITE(state, isect, type) = PRIMITIVE_NONE;
+#  endif
+  }
 #else
   INTEGRATOR_STATE_WRITE(state, isect, object) = OBJECT_NONE;
   INTEGRATOR_STATE_WRITE(state, isect, prim) = PRIM_NONE;
@@ -92,6 +165,11 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
 #endif
 
   if (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) {
+#ifdef __KERNEL_GPU__
+    INTEGRATOR_STATE_WRITE(state, path, volume_bounce) = 0;
+    INTEGRATOR_STATE_WRITE(state, path, volume_bounds_bounce) = 0;
+    INTEGRATOR_STATE_WRITE(state, path, optical_depth) = 0.0f;
+#endif
     INTEGRATOR_STATE_ARRAY_WRITE(
         state, volume_stack, 0, object) = kernel_data.background.object_index;
     INTEGRATOR_STATE_ARRAY_WRITE(

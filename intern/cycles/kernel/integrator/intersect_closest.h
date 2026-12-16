@@ -376,8 +376,20 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
     kernel_assert(ray.tmax != 0.0f);
 
     const uint visibility = path_state_ray_visibility(state);
+#  ifdef __KERNEL_GPU__
+    const bool is_camera_primary =
+        ((visibility & PATH_RAY_VISIBILITY_CAMERA) != 0) && (ray.tmin == 0.0f) &&
+        ((kernel_data.kernel_features & (KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_PORTAL)) ==
+         0) &&
+        (kernel_data.cam.type != CAMERA_CUSTOM);
+    const int last_isect_prim = is_camera_primary ? PRIM_NONE :
+                                                    INTEGRATOR_STATE(state, isect, prim);
+    const int last_isect_object = is_camera_primary ? OBJECT_NONE :
+                                                      INTEGRATOR_STATE(state, isect, object);
+#  else
     const int last_isect_prim = INTEGRATOR_STATE(state, isect, prim);
     const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
+#  endif
 
     /* Trick to use short AO rays to approximate indirect light at the end of the path. */
     if (path_state_ao_bounce(kg, state)) {
@@ -405,8 +417,19 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
   kernel_assert(ray.tmax != 0.0f);
 
   const uint visibility = path_state_ray_visibility(state);
+#  ifdef __KERNEL_GPU__
+  const bool is_camera_primary =
+      ((visibility & PATH_RAY_VISIBILITY_CAMERA) != 0) && (ray.tmin == 0.0f) &&
+      ((kernel_data.kernel_features & (KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_PORTAL)) ==
+       0) &&
+      (kernel_data.cam.type != CAMERA_CUSTOM);
+  const int last_isect_prim = is_camera_primary ? PRIM_NONE : INTEGRATOR_STATE(state, isect, prim);
+  const int last_isect_object = is_camera_primary ? OBJECT_NONE :
+                                                    INTEGRATOR_STATE(state, isect, object);
+#  else
   const int last_isect_prim = INTEGRATOR_STATE(state, isect, prim);
   const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
+#  endif
 
   /* Trick to use short AO rays to approximate indirect light at the end of the path. */
   if (path_state_ao_bounce(kg, state)) {
@@ -440,15 +463,17 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
      * a ray comes from a caustic caster directly after bouncing off a different caustic
      * receiver */
     const PathRayVisibility path_visibility = INTEGRATOR_STATE(state, path, visibility);
-#  ifdef __KERNEL_OPTIX__
-    const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
-#  endif
     bool from_caustic_caster = false;
     bool from_caustic_receiver = false;
-    if (!(path_visibility & PATH_RAY_VISIBILITY_CAMERA) && last_isect_object != OBJECT_NONE) {
-      const uint object_flags = kernel_data_fetch(object_flag, last_isect_object);
-      from_caustic_receiver = (object_flags & SD_OBJECT_CAUSTICS_RECEIVER);
-      from_caustic_caster = (object_flags & SD_OBJECT_CAUSTICS_CASTER);
+    if (!(path_visibility & PATH_RAY_VISIBILITY_CAMERA)) {
+#  ifdef __KERNEL_OPTIX__
+      const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
+#  endif
+      if (last_isect_object != OBJECT_NONE) {
+        const uint object_flags = kernel_data_fetch(object_flag, last_isect_object);
+        from_caustic_receiver = (object_flags & SD_OBJECT_CAUSTICS_RECEIVER);
+        from_caustic_caster = (object_flags & SD_OBJECT_CAUSTICS_CASTER);
+      }
     }
 
     const bool has_receiver_ancestor = INTEGRATOR_STATE(state, path, mnee) &
@@ -469,17 +494,31 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
     const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);
     /* NOTE: if we make lights visible to camera rays, we'll need to initialize
      * these in the path_state_init. */
-    const int last_type = INTEGRATOR_STATE(state, isect, type);
 #ifdef __KERNEL_OPTIX__
-    const int last_isect_prim = INTEGRATOR_STATE(state, isect, prim);
-    const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
     Ray ray ccl_optional_struct_init;
     integrator_state_read_ray(state, &ray);
     ray.tmax = ray_tmax;
+    const bool is_camera_primary_light =
+        ((path_visibility & PATH_RAY_VISIBILITY_CAMERA) != 0) && (ray.tmin == 0.0f) &&
+        ((kernel_data.kernel_features & (KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_PORTAL)) ==
+         0) &&
+        (kernel_data.cam.type != CAMERA_CUSTOM);
+    const int last_type = is_camera_primary_light ? PRIMITIVE_NONE :
+                                                    INTEGRATOR_STATE(state, isect, type);
+    const int last_isect_prim = is_camera_primary_light ? PRIM_NONE :
+                                                          INTEGRATOR_STATE(state, isect, prim);
+    const int last_isect_object = is_camera_primary_light ?
+                                      OBJECT_NONE :
+                                      INTEGRATOR_STATE(state, isect, object);
     ray.self.object = last_isect_object;
     ray.self.prim = last_isect_prim;
     ray.self.light_object = OBJECT_NONE;
     ray.self.light_prim = PRIM_NONE;
+#elif defined(__KERNEL_GPU__)
+    const int last_type = is_camera_primary ? PRIMITIVE_NONE :
+                                              INTEGRATOR_STATE(state, isect, type);
+#else
+    const int last_type = INTEGRATOR_STATE(state, isect, type);
 #endif
     hit = lights_intersect(kg,
                            state,

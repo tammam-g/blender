@@ -79,7 +79,8 @@ ccl_device_noinline void cuda_bvh4_closest_post(KernelGlobals kg,
     ray.tmin = ray_tmin;
     ray.tmax = ray_tmax;
 #  ifdef __OBJECT_MOTION__
-    ray.time = INTEGRATOR_STATE(state, ray, time);
+    ray.time = (kernel_data.cam.shuttertime == -1.0f) ? 0.5f :
+                                                        float(INTEGRATOR_STATE(state, ray, time));
 #  else
     ray.time = 0.0f;
 #  endif
@@ -88,7 +89,13 @@ ccl_device_noinline void cuda_bvh4_closest_post(KernelGlobals kg,
     ray.self.light_object = OBJECT_NONE;
     ray.self.light_prim = PRIM_NONE;
 
-    const int last_type = INTEGRATOR_STATE(state, isect, type);
+    const bool is_camera_primary =
+        ((path_visibility & PATH_RAY_VISIBILITY_CAMERA) != 0) && (ray_tmin == 0.0f) &&
+        ((kernel_data.kernel_features & (KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_PORTAL)) ==
+         0) &&
+        (kernel_data.cam.type != CAMERA_CUSTOM);
+    const int last_type = is_camera_primary ? PRIMITIVE_NONE :
+                                              INTEGRATOR_STATE(state, isect, type);
     hit = lights_intersect(kg,
                            state,
                            &ray,
@@ -247,18 +254,38 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
                 ray_tmin = ray_pt.w;
                 ray_tmax = ray_dt.w;
                 visibility = path_state_ray_visibility(state);
-                const int4 isect_c = *reinterpret_cast<const ccl_global int4 *>(
-                    &INTEGRATOR_STATE(state, isect, core));
-                last_isect_prim = isect_c.x;
-                last_isect_object = isect_c.y;
+                const bool is_camera_primary =
+                    ((visibility & PATH_RAY_VISIBILITY_CAMERA) != 0) && (ray_tmin == 0.0f) &&
+                    ((kernel_data.kernel_features &
+                      (KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_PORTAL)) == 0) &&
+                    (kernel_data.cam.type != CAMERA_CUSTOM);
+                if (is_camera_primary) {
+                  last_isect_prim = PRIM_NONE;
+                  last_isect_object = OBJECT_NONE;
+                }
+                else {
+                  const int4 isect_c = *reinterpret_cast<const ccl_global int4 *>(
+                      &INTEGRATOR_STATE(state, isect, core));
+                  last_isect_prim = isect_c.x;
+                  last_isect_object = isect_c.y;
+                }
 #  else
                 const float3 ray_P = INTEGRATOR_STATE(state, ray, P);
                 const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
                 ray_tmin = INTEGRATOR_STATE(state, ray, tmin);
                 ray_tmax = INTEGRATOR_STATE(state, ray, tmax);
                 visibility = path_state_ray_visibility(state);
-                last_isect_prim = INTEGRATOR_STATE(state, isect, prim);
-                last_isect_object = INTEGRATOR_STATE(state, isect, object);
+                {
+                  const bool is_camera_primary =
+                      ((visibility & PATH_RAY_VISIBILITY_CAMERA) != 0) && (ray_tmin == 0.0f) &&
+                      ((kernel_data.kernel_features &
+                        (KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_PORTAL)) == 0) &&
+                      (kernel_data.cam.type != CAMERA_CUSTOM);
+                  last_isect_prim = is_camera_primary ? PRIM_NONE :
+                                                        INTEGRATOR_STATE(state, isect, prim);
+                  last_isect_object = is_camera_primary ? OBJECT_NONE :
+                                                          INTEGRATOR_STATE(state, isect, object);
+                }
 #  endif
 
                 if (path_state_ao_bounce(nullptr, state)) {

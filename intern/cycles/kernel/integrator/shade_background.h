@@ -106,7 +106,7 @@ ccl_device Spectrum integrator_eval_background_shader(KernelGlobals kg,
                                INTEGRATOR_STATE(state, ray, P),
                                INTEGRATOR_STATE(state, ray, D),
                                ray_dD,
-                               CUDA_SPEC_HAS_MOTION_BLUR ?
+                               (CUDA_SPEC_HAS_MOTION_BLUR && kernel_data.cam.shuttertime != -1.0f) ?
                                    float(INTEGRATOR_STATE(state, ray, time)) :
                                    0.5f);
 
@@ -203,8 +203,9 @@ ccl_device_inline ShaderEvalResult integrate_sun_lights(
     KernelGlobals kg, IntegratorState state, ccl_global float *ccl_restrict render_buffer)
 {
   const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
-  const float ray_time = CUDA_SPEC_HAS_MOTION_BLUR ? float(INTEGRATOR_STATE(state, ray, time)) :
-                                                     0.5f;
+  const float ray_time = (CUDA_SPEC_HAS_MOTION_BLUR && kernel_data.cam.shuttertime != -1.0f) ?
+                             float(INTEGRATOR_STATE(state, ray, time)) :
+                             0.5f;
   const int lamp_offset = integrator_shade_background_cache_miss_get_resume_offset(state);
 
   for (int lamp = lamp_offset; lamp < kernel_data.integrator.num_lights; lamp++) {

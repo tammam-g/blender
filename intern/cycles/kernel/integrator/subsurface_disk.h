@@ -46,7 +46,13 @@ ccl_device_inline bool subsurface_disk(KernelGlobals kg,
   /* Read shading point info from integrator state. */
   const float3 P = INTEGRATOR_STATE(state, ray, P);
   const float ray_dP = INTEGRATOR_STATE(state, ray, dP);
+#ifdef __KERNEL_GPU__
+  const float time = (kernel_data.cam.shuttertime == -1.0f) ?
+                         0.5f :
+                         float(INTEGRATOR_STATE(state, ray, time));
+#else
   const float time = INTEGRATOR_STATE(state, ray, time);
+#endif
   const float3 Ng = INTEGRATOR_STATE(state, subsurface, N);
   const int object = INTEGRATOR_STATE(state, isect, object);
   const uint32_t path_flag = INTEGRATOR_STATE(state, path, flag);

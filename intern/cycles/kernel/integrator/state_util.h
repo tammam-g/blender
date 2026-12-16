@@ -40,7 +40,9 @@ ccl_device_forceinline void integrator_state_write_ray(IntegratorState state,
       make_float4(ray->P.x, ray->P.y, ray->P.z, ray->tmin);
   *reinterpret_cast<ccl_global float4 *>(&INTEGRATOR_STATE_WRITE(state, ray, D_tmax)) =
       make_float4(ray->D.x, ray->D.y, ray->D.z, ray->tmax);
-  INTEGRATOR_STATE_WRITE(state, ray, time) = ray->time;
+  if (kernel_data.cam.shuttertime != -1.0f) {
+    INTEGRATOR_STATE_WRITE(state, ray, time) = ray->time;
+  }
   INTEGRATOR_STATE_WRITE(state, ray, dP) = ray->dP;
   INTEGRATOR_STATE_WRITE(state, ray, dD) = ray->dD;
 #else
@@ -48,7 +50,13 @@ ccl_device_forceinline void integrator_state_write_ray(IntegratorState state,
   INTEGRATOR_STATE_WRITE(state, ray, D) = ray->D;
   INTEGRATOR_STATE_WRITE(state, ray, tmin) = ray->tmin;
   INTEGRATOR_STATE_WRITE(state, ray, tmax) = ray->tmax;
+#ifdef __KERNEL_GPU__
+  if (kernel_data.cam.shuttertime != -1.0f) {
+    INTEGRATOR_STATE_WRITE(state, ray, time) = ray->time;
+  }
+#else
   INTEGRATOR_STATE_WRITE(state, ray, time) = ray->time;
+#endif
   INTEGRATOR_STATE_WRITE(state, ray, dP) = ray->dP;
   INTEGRATOR_STATE_WRITE(state, ray, dD) = ray->dD;
 #endif
@@ -75,7 +83,8 @@ ccl_device_forceinline void integrator_state_read_ray(ConstIntegratorState state
   ray->tmin = pt.w;
   ray->D = make_float3(dt.x, dt.y, dt.z);
   ray->tmax = dt.w;
-  ray->time = INTEGRATOR_STATE(state, ray, time);
+  ray->time = (kernel_data.cam.shuttertime == -1.0f) ? 0.5f :
+                                                       float(INTEGRATOR_STATE(state, ray, time));
   ray->dP = INTEGRATOR_STATE(state, ray, dP);
   ray->dD = INTEGRATOR_STATE(state, ray, dD);
 #else
@@ -83,7 +92,12 @@ ccl_device_forceinline void integrator_state_read_ray(ConstIntegratorState state
   ray->D = INTEGRATOR_STATE(state, ray, D);
   ray->tmin = INTEGRATOR_STATE(state, ray, tmin);
   ray->tmax = INTEGRATOR_STATE(state, ray, tmax);
+#ifdef __KERNEL_GPU__
+  ray->time = (kernel_data.cam.shuttertime == -1.0f) ? 0.5f :
+                                                       float(INTEGRATOR_STATE(state, ray, time));
+#else
   ray->time = INTEGRATOR_STATE(state, ray, time);
+#endif
   ray->dP = INTEGRATOR_STATE(state, ray, dP);
   ray->dD = INTEGRATOR_STATE(state, ray, dD);
 #endif
@@ -537,7 +551,12 @@ ccl_device_forceinline void integrator_state_read_mnee_ray(ConstIntegratorState 
     ray->D = safe_normalize_len(ray->D, &ray->tmax);
   }
   ray->tmin = ((ls->shader & SHADER_CAST_SHADOW) == 0) ? ray->tmax : 0.0f;
+#ifdef __KERNEL_GPU__
+  ray->time = (kernel_data.cam.shuttertime == -1.0f) ? 0.5f :
+                                                       float(INTEGRATOR_STATE(state, ray, time));
+#else
   ray->time = INTEGRATOR_STATE(state, ray, time);
+#endif
   ray->dP = INTEGRATOR_STATE(shadow_state, shadow_ray, dP);
   ray->dD = INTEGRATOR_STATE(shadow_state, shadow_ray, dD);
   ray->self.object = INTEGRATOR_STATE_ARRAY(shadow_state, shadow_isect, 1, object);
@@ -648,6 +667,7 @@ enum CompactStateMaskBit : uint32_t {
   COMPACT_MASK_SHADOW_RAY_DIFF = (1u << 23),
   COMPACT_MASK_SHADOW_RAY_TIME = (1u << 24),
   COMPACT_MASK_SHADOW_COPY_QUEUED_KERNEL = (1u << 25),
+  COMPACT_MASK_CONT_PROB = (1u << 26),
 };
 
 template<typename Tag>
@@ -675,6 +695,7 @@ DEFINE_STATE_FIELD_BIT(path_transmission_bounce, COMPACT_MASK_TRANSMISSION_BOUNC
 DEFINE_STATE_FIELD_BIT(path_min_ray_pdf, COMPACT_MASK_MIN_RAY_PDF)
 DEFINE_STATE_FIELD_BIT(path_mis_ray_pdf, COMPACT_MASK_MIS_RAY_PDF)
 DEFINE_STATE_FIELD_BIT(path_mis_origin_n, COMPACT_MASK_MIS_ORIGIN_N)
+DEFINE_STATE_FIELD_BIT(path_continuation_probability, COMPACT_MASK_CONT_PROB)
 DEFINE_STATE_FIELD_BIT(path_shader_sort_key, COMPACT_MASK_SHADER_SORT_KEY)
 DEFINE_STATE_FIELD_BIT(ray_tmin, COMPACT_MASK_RAY_TMIN)
 DEFINE_STATE_FIELD_BIT(ray_tmax, COMPACT_MASK_RAY_TMAX)
@@ -762,17 +783,11 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
   mask |= COMPACT_MASK_RAY_DIFF;
 #    endif
 
-#    if defined(__KERNEL_SPEC_HAS_MOTION_BLUR__) && (__KERNEL_SPEC_HAS_MOTION_BLUR__ == 0)
-  if (((kernel_data.kernel_features &
-        (KERNEL_FEATURE_SUBSURFACE | KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_RAYTRACE |
-         KERNEL_FEATURE_OBJECT_MOTION)) != 0) ||
-      (kernel_data.film.pass_motion != PASS_UNUSED))
-  {
+  /* When shuttertime == -1.0f, ray.time is constant 0.5f across every kernel and never read from
+   * global state on GPU. */
+  if (kernel_data.cam.shuttertime != -1.0f) {
     mask |= COMPACT_MASK_RAY_TIME;
   }
-#    else
-  mask |= COMPACT_MASK_RAY_TIME;
-#    endif
 
 #    if defined(__KERNEL_SPEC_HAS_TRANSPARENT_SURFACE__)
   const bool has_transparent_surface = (__KERNEL_SPEC_HAS_TRANSPARENT_SURFACE__ != 0);
@@ -882,11 +897,15 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
     if (!is_bg || has_tiled_images) {
       mask |= COMPACT_MASK_ISECT_PRIM;
     }
+    if (!is_ic && !is_bg && !is_sl) {
+      mask |= COMPACT_MASK_CONT_PROB;
+    }
   }
   else {
     mask |= COMPACT_MASK_COPY_QUEUED_KERNEL | COMPACT_MASK_ISECT_TUV |
             COMPACT_MASK_SHADER_SORT_KEY | COMPACT_MASK_RAY_TMAX | COMPACT_MASK_RAY_TMIN |
-            COMPACT_MASK_ISECT_OBJ | COMPACT_MASK_ISECT_TYPE | COMPACT_MASK_ISECT_PRIM;
+            COMPACT_MASK_ISECT_OBJ | COMPACT_MASK_ISECT_TYPE | COMPACT_MASK_ISECT_PRIM |
+            COMPACT_MASK_CONT_PROB;
   }
 
   int index;

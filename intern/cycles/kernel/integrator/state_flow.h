@@ -52,12 +52,11 @@ ccl_device_inline void write_optical_depth(KernelGlobals kg,
                                            IntegratorState state,
                                            ccl_global float *ccl_restrict render_buffer)
 {
-  if (!render_buffer) {
+  if (!render_buffer || kernel_data.film.pass_volume_majorant == PASS_UNUSED) {
     return;
   }
 
   if (INTEGRATOR_STATE(state, path, flag) & PATH_RAY_VOLUME_PRIMARY_TRANSMIT) {
-    kernel_assert(kernel_data.film.pass_volume_majorant != PASS_UNUSED);
 
     const float optical_depth = INTEGRATOR_STATE(state, path, optical_depth);
     ccl_global float *buffer = film_pass_pixel_render_buffer(kg, state, render_buffer);
@@ -73,6 +72,22 @@ ccl_device_forceinline void integrator_path_init(IntegratorState state,
 {
   atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel], 1);
   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = next_kernel;
+}
+
+ccl_device_forceinline void integrator_path_init_uniform_warp(IntegratorState state,
+                                                              const DeviceKernel next_kernel)
+{
+#  if defined(__KERNEL_CUDA__) && !defined(__KERNEL_OPTIX__) && __CUDA_ARCH__ >= 700
+  INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = next_kernel;
+  const uint active_mask = __activemask();
+  const int leader = __ffs(active_mask) - 1;
+  if ((int)(threadIdx.x & 31u) == leader) {
+    atomic_fetch_and_add_uint32(&kernel_integrator_state.queue_counter->num_queued[next_kernel],
+                                __popc(active_mask));
+  }
+#  else
+  integrator_path_init(state, next_kernel);
+#  endif
 }
 
 ccl_device_forceinline void integrator_path_next(IntegratorState state,

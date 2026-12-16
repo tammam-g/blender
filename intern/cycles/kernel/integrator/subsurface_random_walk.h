@@ -208,7 +208,13 @@ ccl_device_inline bool subsurface_random_walk(KernelGlobals kg,
   const float3 P = INTEGRATOR_STATE(state, ray, P);
   const float3 D = INTEGRATOR_STATE(state, ray, D);
   const float ray_dP = INTEGRATOR_STATE(state, ray, dP);
+#ifdef __KERNEL_GPU__
+  const float time = (kernel_data.cam.shuttertime == -1.0f) ?
+                         0.5f :
+                         float(INTEGRATOR_STATE(state, ray, time));
+#else
   const float time = INTEGRATOR_STATE(state, ray, time);
+#endif
   const float3 N = INTEGRATOR_STATE(state, subsurface, N);
   const int object = INTEGRATOR_STATE(state, isect, object);
   const int prim = INTEGRATOR_STATE(state, isect, prim);

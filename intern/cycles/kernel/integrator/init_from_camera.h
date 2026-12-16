@@ -77,6 +77,18 @@ ccl_device bool integrator_init_from_camera(KernelGlobals kg,
     x = x_;
     y = y_;
 
+#ifdef __KERNEL_GPU__
+    /* Set pixel index first; only clear queued_kernel on early-out since active paths
+     * overwrite queued_kernel immediately below. */
+    const uint render_pixel_index = (uint)tile->offset + x + y * tile->stride;
+    INTEGRATOR_STATE_WRITE(state, path, render_pixel_index) = render_pixel_index;
+
+    /* Check whether the pixel has converged and should not be sampled anymore. */
+    if (!film_need_sample_pixel(kg, state, render_buffer)) {
+      path_state_init_queues(state);
+      return false;
+    }
+#else
     /* Initialize path state to give basic buffer access and allow early outputs. */
     path_state_init(state, tile, x, y);
 
@@ -84,6 +96,7 @@ ccl_device bool integrator_init_from_camera(KernelGlobals kg,
     if (!film_need_sample_pixel(kg, state, render_buffer)) {
       return false;
     }
+#endif
 
     /* Count the sample and get an effective sample for this pixel. */
     sample = film_write_sample(kg, state, render_buffer, scheduled_sample, tile->sample_offset);
@@ -110,6 +123,11 @@ ccl_device bool integrator_init_from_camera(KernelGlobals kg,
       integrator_path_terminate(
           kg, state, render_buffer, DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA);
     }
+#ifdef __KERNEL_GPU__
+    else {
+      path_state_init_queues(state);
+    }
+#endif
     return true;
   }
 
@@ -117,7 +135,7 @@ ccl_device bool integrator_init_from_camera(KernelGlobals kg,
   integrator_state_write_ray(state, &ray);
 
   /* (Re-)initialize path state for path integration. */
-  path_state_init_integrator(kg, state, sample, rng_pixel, T);
+  path_state_init_integrator<true>(kg, state, sample, rng_pixel, T);
 
   /* Check for the volume feature should not strictly be needed, but is safer in case
    * there is a bug updating cam.is_inside_volume when a volume is removed. */
@@ -133,12 +151,16 @@ ccl_device bool integrator_init_from_camera(KernelGlobals kg,
   else {
     /* Continue with intersect_closest kernel, optionally initializing volume
      * stack before that if the camera may be inside a volume. */
-    if (is_inside_volume) {
-      integrator_path_init(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK);
-    }
-    else {
-      integrator_path_init(state, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
-    }
+#ifdef __KERNEL_GPU__
+    integrator_path_init_uniform_warp(
+        state,
+        is_inside_volume ? DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK :
+                           DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+#else
+    integrator_path_init(state,
+                         is_inside_volume ? DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK :
+                                            DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+#endif
   }
 
   return true;

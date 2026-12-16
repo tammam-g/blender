@@ -170,8 +170,8 @@ void PathTraceWorkGPU::alloc_integrator_soa()
    * write the pointers into a struct that resides in constant memory.
    *
    * TODO: store float3 in separate XYZ arrays. */
-  /* Zero unused conditional fields once at allocation so compaction can safely skip them
-   * even for slots that were never fully initialized (e.g., converged adaptive pixels). */
+  /* Zero unused conditional fields once at allocation so compaction and init_from_camera can
+   * safely skip writing/moving them when volume/MNEE features are disabled. */
   const bool has_volume = (kernel_features & KERNEL_FEATURE_VOLUME) != 0;
   const bool has_mnee = (kernel_features & KERNEL_FEATURE_MNEE) != 0;
   const bool use_single_slab =

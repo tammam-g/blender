@@ -117,7 +117,9 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
     }
 #    endif
 #  endif
-    ray.time = CUDA_SPEC_HAS_MOTION_BLUR ? float(INTEGRATOR_STATE(state, ray, time)) : 0.5f;
+    ray.time = (CUDA_SPEC_HAS_MOTION_BLUR && kernel_data.cam.shuttertime != -1.0f) ?
+                   float(INTEGRATOR_STATE(state, ray, time)) :
+                   0.5f;
 #  ifdef __RAY_DIFFERENTIALS__
     if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {
       ray.dP = INTEGRATOR_STATE(state, ray, dP);
