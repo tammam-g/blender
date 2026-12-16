@@ -225,6 +225,7 @@ class RenderScheduler {
   string full_report() const;
 
   void set_limit_samples_per_update(const int limit_samples);
+  void set_skip_initial_single_sample(bool skip);
 
  protected:
   /* Check whether all work has been scheduled and time limit was not exceeded.
@@ -507,6 +508,9 @@ class RenderScheduler {
   /* If the number of samples per rendering progression should be limited because of path guiding
    * being activated or is still inside its training phase */
   int limit_samples_per_update_ = 0;
+
+  /* Skip the initial 1-sample probe batch in headless single-GPU renders without volumes/guiding. */
+  bool skip_initial_single_sample_ = false;
 };
 
 int calculate_resolution_divider_for_resolution(const int width,

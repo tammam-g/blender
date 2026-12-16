@@ -359,6 +359,13 @@ RenderWork Session::run_update_for_next_iteration()
                                       params.sample_subset_length);
   render_scheduler_.set_time_limit(params.time_limit);
 
+  const bool is_single_gpu = (device->info.type != DEVICE_CPU &&
+                              device->info.type != DEVICE_MULTI &&
+                              device->info.type != DEVICE_DUMMY);
+  render_scheduler_.set_skip_initial_single_sample(is_single_gpu &&
+                                                   !scene->dscene.data.integrator.use_volumes &&
+                                                   !scene->dscene.data.integrator.use_guiding);
+
   while (have_tiles) {
     render_work = render_scheduler_.get_render_work();
     if (render_work) {

@@ -67,6 +67,11 @@ void RenderScheduler::set_limit_samples_per_update(const int limit_samples)
   }
 }
 
+void RenderScheduler::set_skip_initial_single_sample(const bool skip)
+{
+  skip_initial_single_sample_ = skip;
+}
+
 void RenderScheduler::set_adaptive_sampling(const AdaptiveSampling &adaptive_sampling)
 {
   adaptive_sampling_ = adaptive_sampling;
@@ -886,10 +891,17 @@ int RenderScheduler::get_num_samples_to_path_trace() const
     return get_num_samples_during_navigation(state_.resolution_divider);
   }
 
-  /* Always start full resolution render  with a single sample. Gives more instant feedback to
-   * artists, and allows to gather information for a subsequent path tracing works. Do it in the
-   * headless mode as well, to give some estimate of how long samples are taking. */
+  /* Always start full resolution render with a single sample in interactive/background modes or
+   * when adaptive sampling, time limits, rebalancing, volumes, or guiding require early feedback.
+   * In headless single-GPU renders without those constraints, skip the cold 1-sample drain (~2-6%
+   * occupancy and uneven N-1 remainder) and launch up to 64 samples in the first batch. */
   if (state_.num_rendered_samples == 0 && state_.last_display_update_sample == -1) {
+    if (skip_initial_single_sample_ && headless_ && !adaptive_sampling_.use &&
+        time_limit_ == 0.0 && !need_schedule_rebalance_works_ && !limit_samples_per_update_)
+    {
+      const int max_num_samples_to_render = get_num_samples() - get_total_rendered_samples();
+      return min(max_num_samples_to_render, 64);
+    }
     return 1;
   }
 
