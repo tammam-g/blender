@@ -133,10 +133,7 @@ class OptiXDevice : public CUDADevice {
   {
     return cuContext != nullptr && context == nullptr;
   }
-  void preload_extra_on_worker() override
-  {
-    init_optix_context();
-  }
+  void preload_extra_on_worker() override;
 
  public:
   OptiXDevice(const DeviceInfo &info, Stats &stats, Profiler &profiler, bool headless);

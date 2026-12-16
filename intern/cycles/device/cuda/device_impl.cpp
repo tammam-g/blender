@@ -517,22 +517,31 @@ void CUDADevice::preload_kernels()
   preload_active_.store(true, std::memory_order_release);
 
   preload_thread_ = std::thread([this, cubin]() {
+    std::thread extra_thread;
+    if (needs_extra_preload()) {
+      extra_thread = std::thread([this]() { preload_extra_on_worker(); });
+    }
+    CUmodule mod = nullptr;
+    CUresult result = CUDA_SUCCESS;
     if (!cubin.empty()) {
-      string cubin_data;
-      CUresult result = CUDA_ERROR_FILE_NOT_FOUND;
-      if (path_read_compressed_text(cubin, cubin_data)) {
+      vector<uint8_t> cubin_data;
+      result = CUDA_ERROR_FILE_NOT_FOUND;
+      if (path_exists(cubin) && path_read_compressed_binary(cubin, cubin_data)) {
+        cubin_data.push_back(0);
         const CUDAContextScope scope(this);
-        CUmodule mod = nullptr;
-        result = cuModuleLoadData(&mod, cubin_data.c_str());
-        if (result == CUDA_SUCCESS) {
-          cuModule = mod;
-          kernels.load(this);
-          reserve_local_memory(0);
-        }
+        result = cuModuleLoadData(&mod, cubin_data.data());
       }
       preload_result_ = result;
     }
-    preload_extra_on_worker();
+    if (extra_thread.joinable()) {
+      extra_thread.join();
+    }
+    if (mod != nullptr && result == CUDA_SUCCESS) {
+      const CUDAContextScope scope(this);
+      cuModule = mod;
+      kernels.load(this);
+      reserve_local_memory(0);
+    }
   });
 }
 
@@ -591,11 +600,12 @@ bool CUDADevice::load_kernels(const uint64_t kernel_features)
   /* open module */
   CUDAContextScope scope(this);
 
-  string cubin_data;
+  vector<uint8_t> cubin_data;
   CUresult result;
 
-  if (path_read_compressed_text(cubin, cubin_data)) {
-    result = cuModuleLoadData(&cuModule, cubin_data.c_str());
+  if (path_exists(cubin) && path_read_compressed_binary(cubin, cubin_data)) {
+    cubin_data.push_back(0);
+    result = cuModuleLoadData(&cuModule, cubin_data.data());
   }
   else {
     result = CUDA_ERROR_FILE_NOT_FOUND;

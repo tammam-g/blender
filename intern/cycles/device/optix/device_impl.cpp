@@ -127,6 +127,13 @@ void OptiXDevice::init_optix_context()
   }
 }
 
+void OptiXDevice::preload_extra_on_worker()
+{
+  /* Only overlap OptiX context creation with the cubin load. Reading and decompressing the PTX
+   * here competed with CPU-heavy scene sync (OIIO preload, OpenSubdiv) on large scenes. */
+  init_optix_context();
+}
+
 void OptiXDevice::ensure_optix_context()
 {
   wait_preload_kernels();
