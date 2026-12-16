@@ -152,8 +152,10 @@ class PathTraceWorkGPU : public PathTraceWork {
   device_vector<int> integrator_next_main_path_index_;
   device_vector<int> integrator_next_shadow_path_index_;
 
-  /* Temporary buffer to get an array of queued path for a particular kernel. */
+  /* Temporary buffer to get an array of queued path for a particular kernel.
+   * On CUDA/OptiX this is sub-allocated from the single SoA slab via queued_paths_ptr_. */
   device_vector<int> queued_paths_;
+  device_ptr queued_paths_ptr_ = 0;
   device_vector<int> num_queued_paths_;
 
   /* Temporary buffer for passing work tiles to kernel. */

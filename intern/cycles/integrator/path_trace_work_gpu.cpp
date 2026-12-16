@@ -133,6 +133,7 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 
   /* Free existing state, before state size estimation which takes into account free memory. */
   integrator_state_soa_.clear();
+  queued_paths_ptr_ = 0;
 
   /* Clear all pointers to the memory freed above. The alloc_integrator_*() functions called after
    * this one re-assign their own pointers every time, so the entire struct is rebuilt. */
@@ -145,10 +146,7 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 
   max_num_paths_ = queue_->num_concurrent_states(single_state_size);
 
-  /* A 1:4 busy:total ratio was found to give good performance, independent of the
-   * total state count. This is the number of states which keeps the device occupied
-   * with work without losing performance. The renderer will add more work (when
-   * available) when the number of active paths falls below this value. */
+  /* TODO: tune this for different devices. */
   min_num_active_main_paths_ = max_num_paths_ / 4;
 
   /* Allocate a device only memory buffer before for each struct member, and then
@@ -159,6 +157,166 @@ void PathTraceWorkGPU::alloc_integrator_soa()
    * even for slots that were never fully initialized (e.g., converged adaptive pixels). */
   const bool has_volume = (kernel_features & KERNEL_FEATURE_VOLUME) != 0;
   const bool has_mnee = (kernel_features & KERNEL_FEATURE_MNEE) != 0;
+  const bool use_single_slab =
+      (device_->info.type == DEVICE_CUDA || device_->info.type == DEVICE_OPTIX);
+
+  if (use_single_slab) {
+    /* Sub-allocate all SoA arrays from a single 256B-aligned contiguous device slab (plus one
+     * tiny zero-initialized slab for disabled conditional fields) to turn ~70 cuMemAlloc/cuMemFree
+     * calls into 1-2 driver calls and enable 2 MB GPU huge-page mappings across all fields. */
+    constexpr size_t kSoaAlign = 256;
+    size_t main_slab_bytes = 0;
+    size_t zero_slab_bytes = 0;
+
+    auto field_needs_zero = [&](const char *field_name) -> bool {
+      return (!has_volume && (strcmp(field_name, "volume_bounce") == 0 ||
+                              strcmp(field_name, "volume_bounds_bounce") == 0 ||
+                              strcmp(field_name, "optical_depth") == 0)) ||
+             (!has_mnee && strcmp(field_name, "mnee") == 0);
+    };
+
+#define KERNEL_STRUCT_BEGIN(name) for (int array_index = 0;; array_index++) {
+#define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
+  if (KernelFeatureRequest(feature).test(kernel_features)) { \
+    const size_t bytes = align_up( \
+        sizeof(gpu_state_storage<type>::gpu_type) * size_t(max_num_paths_), kSoaAlign); \
+    if (field_needs_zero(#name)) { \
+      zero_slab_bytes += bytes; \
+    } \
+    else { \
+      main_slab_bytes += bytes; \
+    } \
+  }
+#ifdef __INTEGRATOR_GPU_PACKED_STATE__
+#  define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
+#  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
+    KERNEL_STRUCT_BEGIN(parent_struct) \
+    KERNEL_STRUCT_MEMBER(parent_struct, packed_##parent_struct, packed, feature)
+#else
+#  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
+#  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
+#endif
+#define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
+  if (KernelFeatureRequest(feature).test(kernel_features)) { \
+    main_slab_bytes += align_up( \
+        sizeof(gpu_state_storage<type>::gpu_type) * size_t(max_num_paths_), kSoaAlign); \
+  }
+#define KERNEL_STRUCT_END(name) \
+  (void)array_index; \
+  break; \
+  }
+#define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size) \
+  if (array_index >= gpu_array_size - 1) { \
+    break; \
+  } \
+  }
+#define KERNEL_STRUCT_VOLUME_STACK_SIZE (integrator_state_soa_volume_stack_size_)
+
+#include "kernel/integrator/state_template.h"
+#include "kernel/integrator/shadow_state_template.h"
+
+#undef KERNEL_STRUCT_BEGIN
+#undef KERNEL_STRUCT_BEGIN_PACKED
+#undef KERNEL_STRUCT_MEMBER
+#undef KERNEL_STRUCT_MEMBER_PACKED
+#undef KERNEL_STRUCT_ARRAY_MEMBER
+#undef KERNEL_STRUCT_END
+#undef KERNEL_STRUCT_END_ARRAY
+#undef KERNEL_STRUCT_VOLUME_STACK_SIZE
+
+    /* Fold queued_paths scratch buffer into the same slab to skip a separate 22+ MB host+GPU
+     * allocation and synchronous GPU memset. */
+    const size_t queued_paths_bytes = align_up(sizeof(int) * size_t(max_num_paths_), kSoaAlign);
+    main_slab_bytes += queued_paths_bytes;
+
+    device_ptr main_base = 0;
+    if (main_slab_bytes > 0) {
+      auto main_slab = make_unique<device_only_memory<uint8_t>>(device_,
+                                                                "integrator_state_soa_slab");
+      main_slab->alloc_to_device(main_slab_bytes);
+      main_base = main_slab->device_pointer;
+      integrator_state_soa_.emplace_back(std::move(main_slab));
+    }
+
+    device_ptr zero_base = 0;
+    if (zero_slab_bytes > 0) {
+      auto zero_slab = make_unique<device_only_memory<uint8_t>>(device_,
+                                                                "integrator_state_soa_zero_slab");
+      zero_slab->alloc_to_device(zero_slab_bytes);
+      queue_->zero_to_device(*zero_slab);
+      zero_base = zero_slab->device_pointer;
+      integrator_state_soa_.emplace_back(std::move(zero_slab));
+    }
+
+    size_t main_offset = 0;
+    size_t zero_offset = 0;
+
+#define KERNEL_STRUCT_BEGIN(name) for (int array_index = 0;; array_index++) {
+#define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
+  if (KernelFeatureRequest(feature).test(kernel_features)) { \
+    const size_t bytes = align_up( \
+        sizeof(gpu_state_storage<type>::gpu_type) * size_t(max_num_paths_), kSoaAlign); \
+    device_ptr ptr = 0; \
+    if (field_needs_zero(#name)) { \
+      if (zero_base != 0) { \
+        ptr = zero_base + zero_offset; \
+      } \
+      zero_offset += bytes; \
+    } \
+    else { \
+      if (main_base != 0) { \
+        ptr = main_base + main_offset; \
+      } \
+      main_offset += bytes; \
+    } \
+    memcpy(&integrator_state_gpu_.parent_struct.name, &ptr, sizeof(ptr)); \
+  }
+#ifdef __INTEGRATOR_GPU_PACKED_STATE__
+#  define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
+#  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
+    KERNEL_STRUCT_BEGIN(parent_struct) \
+    KERNEL_STRUCT_MEMBER(parent_struct, packed_##parent_struct, packed, feature)
+#else
+#  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
+#  define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
+#endif
+#define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
+  if (KernelFeatureRequest(feature).test(kernel_features)) { \
+    const size_t bytes = align_up( \
+        sizeof(gpu_state_storage<type>::gpu_type) * size_t(max_num_paths_), kSoaAlign); \
+    device_ptr ptr = (main_base != 0) ? (main_base + main_offset) : 0; \
+    main_offset += bytes; \
+    memcpy(&integrator_state_gpu_.parent_struct[array_index].name, &ptr, sizeof(ptr)); \
+  }
+#define KERNEL_STRUCT_END(name) \
+  (void)array_index; \
+  break; \
+  }
+#define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size) \
+  if (array_index >= gpu_array_size - 1) { \
+    break; \
+  } \
+  }
+#define KERNEL_STRUCT_VOLUME_STACK_SIZE (integrator_state_soa_volume_stack_size_)
+
+#include "kernel/integrator/state_template.h"
+#include "kernel/integrator/shadow_state_template.h"
+
+#undef KERNEL_STRUCT_BEGIN
+#undef KERNEL_STRUCT_BEGIN_PACKED
+#undef KERNEL_STRUCT_MEMBER
+#undef KERNEL_STRUCT_MEMBER_PACKED
+#undef KERNEL_STRUCT_ARRAY_MEMBER
+#undef KERNEL_STRUCT_END
+#undef KERNEL_STRUCT_END_ARRAY
+#undef KERNEL_STRUCT_VOLUME_STACK_SIZE
+
+    if (main_base != 0) {
+      queued_paths_ptr_ = main_base + main_offset;
+      main_offset += queued_paths_bytes;
+    }
+  }
+  else {
 #define KERNEL_STRUCT_BEGIN(name) for (int array_index = 0;; array_index++) {
 #define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
   if (KernelFeatureRequest(feature).test(kernel_features)) { \
@@ -218,10 +376,10 @@ void PathTraceWorkGPU::alloc_integrator_soa()
   }
 #define KERNEL_STRUCT_VOLUME_STACK_SIZE (integrator_state_soa_volume_stack_size_)
 
-  bool shadow = false;
+    bool shadow = false;
 #include "kernel/integrator/state_template.h"
 
-  shadow = true;
+    shadow = true;
 #include "kernel/integrator/shadow_state_template.h"
 
 #undef KERNEL_STRUCT_BEGIN
@@ -232,6 +390,7 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 #undef KERNEL_STRUCT_END
 #undef KERNEL_STRUCT_END_ARRAY
 #undef KERNEL_STRUCT_VOLUME_STACK_SIZE
+  }
 
   if (LOG_IS_ON(LOG_LEVEL_TRACE)) {
     size_t total_soa_size = 0;
@@ -261,10 +420,13 @@ void PathTraceWorkGPU::alloc_integrator_queue()
     num_queued_paths_.zero_to_device();
   }
 
-  if (queued_paths_.size() != max_num_paths_) {
-    queued_paths_.alloc(max_num_paths_);
-    /* TODO: this could be skip if we had a function to just allocate on device. */
-    queued_paths_.zero_to_device();
+  if (queued_paths_ptr_ == 0) {
+    if (queued_paths_.size() != max_num_paths_) {
+      queued_paths_.alloc(max_num_paths_);
+      /* TODO: this could be skip if we had a function to just allocate on device. */
+      queued_paths_.zero_to_device();
+    }
+    queued_paths_ptr_ = queued_paths_.device_pointer;
   }
 }
 
@@ -739,7 +901,7 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel,
 
   if (indirect_max_work_size > 0) {
     work_size = indirect_max_work_size;
-    d_path_index = queued_paths_.device_pointer;
+    d_path_index = queued_paths_ptr_;
     d_indirect_work_size = num_queued_paths_.device_pointer;
 
     if (kernel_uses_sorting(kernel)) {
@@ -755,13 +917,13 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel,
   else if (kernel_uses_sorting(kernel)) {
     /* Compute array of active paths, sorted by shader. */
     work_size = num_queued;
-    d_path_index = queued_paths_.device_pointer;
+    d_path_index = queued_paths_ptr_;
 
     compute_sorted_queued_paths(kernel, num_paths_limit);
   }
   else if (num_queued < work_size) {
     work_size = num_queued;
-    d_path_index = queued_paths_.device_pointer;
+    d_path_index = queued_paths_ptr_;
 
     if (kernel_is_shadow_path(kernel)) {
       /* Compute array of active shadow paths for specific kernel. */
@@ -867,7 +1029,7 @@ void PathTraceWorkGPU::compute_sorted_queued_paths(DeviceKernel queued_kernel,
   /* Launch kernel to fill the active paths arrays. */
   if (num_sort_partitions_ > 1 && queue_->supports_local_atomic_sort()) {
     const int work_size = kernel_max_active_main_path_index(queued_kernel);
-    device_ptr d_queued_paths = queued_paths_.device_pointer;
+    device_ptr d_queued_paths = queued_paths_ptr_;
     device_ptr d_num_queued_paths =
         (indirect_max_work_size > 0) ? num_queued_paths_.device_pointer : 0;
 
@@ -940,7 +1102,7 @@ void PathTraceWorkGPU::compute_sorted_queued_paths(DeviceKernel queued_kernel,
      * end of the array since compaction would need to do less work. */
     const int work_size = kernel_max_active_main_path_index(queued_kernel);
 
-    device_ptr d_queued_paths = queued_paths_.device_pointer;
+    device_ptr d_queued_paths = queued_paths_ptr_;
     device_ptr d_num_queued_paths = num_queued_paths_.device_pointer;
 
     const DeviceKernelArguments args(&work_size,
@@ -961,7 +1123,7 @@ void PathTraceWorkGPU::compute_queued_paths(DeviceKernel kernel, DeviceKernel qu
 
   /* Launch kernel to fill the active paths arrays. */
   const int work_size = kernel_max_active_main_path_index(queued_kernel);
-  device_ptr d_queued_paths = queued_paths_.device_pointer;
+  device_ptr d_queued_paths = queued_paths_ptr_;
   device_ptr d_num_queued_paths = num_queued_paths_.device_pointer;
 
   const DeviceKernelArguments args(
@@ -1053,7 +1215,7 @@ void PathTraceWorkGPU::compact_paths(const int num_active_paths,
    * Zero-sync path: use two counters in num_queued_paths_ ([0] = num_compact,
    * [1] = num_terminated) and pass d_num_compact directly to compact_kernel with a tight
    * host upper bound so no D2H readback or stream sync is needed. */
-  device_ptr d_compact_paths = queued_paths_.device_pointer;
+  device_ptr d_compact_paths = queued_paths_ptr_;
   device_ptr d_num_compact_paths = num_queued_paths_.device_pointer;
   device_ptr d_num_terminated_paths = num_queued_paths_.device_pointer + sizeof(int);
 
