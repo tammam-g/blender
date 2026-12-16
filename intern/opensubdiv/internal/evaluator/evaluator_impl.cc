@@ -17,6 +17,8 @@
 #include <opensubdiv/osd/types.h>
 #include <opensubdiv/version.h>
 
+#include "BLI_task.hh"
+
 #include "internal/evaluator/eval_output_cpu.h"
 #include "internal/evaluator/eval_output_gpu.h"
 #include "internal/evaluator/evaluator_cache_impl.h"
@@ -461,79 +463,132 @@ OpenSubdiv_Evaluator *openSubdiv_createEvaluatorFromTopologyRefiner(
     delete reinterpret_cast<const StencilTableReal<float> *>(table);
   };
 
-  // Generate stencil table to update the bi-cubic patches control vertices
-  // after they have been re-posed (both for vertex & varying interpolation).
-  //
-  // Vertex stencils.
-  StencilTableFactory::Options vertex_stencil_options;
-  vertex_stencil_options.generateOffsets = stencil_generate_offsets;
-  vertex_stencil_options.generateIntermediateLevels = stencil_generate_intermediate_levels;
-  const StencilTable *vertex_stencils = StencilTableFactory::Create(*refiner,
-                                                                    vertex_stencil_options);
-  // Varying stencils.
-  //
-  // TODO(sergey): Seems currently varying stencils are always required in
-  // OpenSubdiv itself.
+  // Generate stencil tables (vertex, varying, one per face-varying channel) and the bi-cubic
+  // patch table. After refinement the TopologyRefiner is only read, and every factory builds an
+  // independent table, so they run concurrently instead of serially on the sync thread. The
+  // resulting tables are identical to the serial build.
+  const StencilTable *vertex_stencils = nullptr;
   const StencilTable *varying_stencils = nullptr;
-  if (has_varying_data) {
-    StencilTableFactory::Options varying_stencil_options;
-    varying_stencil_options.generateOffsets = stencil_generate_offsets;
-    varying_stencil_options.generateIntermediateLevels = stencil_generate_intermediate_levels;
-    varying_stencil_options.interpolationMode = StencilTableFactory::INTERPOLATE_VARYING;
-    varying_stencils = StencilTableFactory::Create(*refiner, varying_stencil_options);
-  }
-  // Face warying stencil.
-  std::vector<const StencilTable *> all_face_varying_stencils;
-  all_face_varying_stencils.reserve(num_face_varying_channels);
-  for (int face_varying_channel = 0; face_varying_channel < num_face_varying_channels;
-       ++face_varying_channel)
-  {
-    StencilTableFactory::Options face_varying_stencil_options;
-    face_varying_stencil_options.generateOffsets = stencil_generate_offsets;
-    face_varying_stencil_options.generateIntermediateLevels = stencil_generate_intermediate_levels;
-    face_varying_stencil_options.interpolationMode = StencilTableFactory::INTERPOLATE_FACE_VARYING;
-    face_varying_stencil_options.fvarChannel = face_varying_channel;
-    all_face_varying_stencils.push_back(
-        StencilTableFactory::Create(*refiner, face_varying_stencil_options));
-  }
-  // Generate bi-cubic patch table for the limit surface.
-  PatchTableFactory::Options patch_options(level);
-  patch_options.SetEndCapType(PatchTableFactory::Options::ENDCAP_GREGORY_BASIS);
-  patch_options.useInfSharpPatch = use_inf_sharp_patch;
-  patch_options.generateFVarTables = has_face_varying_data;
-  patch_options.generateFVarLegacyLinearPatches = false;
-  const PatchTable *patch_table = PatchTableFactory::Create(*refiner, patch_options);
-  // Append local points stencils.
-  // Point stencils.
+  std::vector<const StencilTable *> all_face_varying_stencils(num_face_varying_channels, nullptr);
+  const PatchTable *patch_table = nullptr;
+
+  /* Task layout: 0 = vertex, 1 = patch table, 2 = varying, 3.. = face-varying channels. */
+  const int num_build_tasks = 3 + num_face_varying_channels;
+  auto build_task = [&](const int task) {
+    if (task == 0) {
+      StencilTableFactory::Options vertex_stencil_options;
+      vertex_stencil_options.generateOffsets = stencil_generate_offsets;
+      vertex_stencil_options.generateIntermediateLevels = stencil_generate_intermediate_levels;
+      vertex_stencils = StencilTableFactory::Create(*refiner, vertex_stencil_options);
+    }
+    else if (task == 1) {
+      PatchTableFactory::Options patch_options(level);
+      patch_options.SetEndCapType(PatchTableFactory::Options::ENDCAP_GREGORY_BASIS);
+      patch_options.useInfSharpPatch = use_inf_sharp_patch;
+      patch_options.generateFVarTables = has_face_varying_data;
+      patch_options.generateFVarLegacyLinearPatches = false;
+      patch_table = PatchTableFactory::Create(*refiner, patch_options);
+    }
+    else if (task == 2) {
+      // TODO(sergey): Seems currently varying stencils are always required in
+      // OpenSubdiv itself.
+      if (has_varying_data) {
+        StencilTableFactory::Options varying_stencil_options;
+        varying_stencil_options.generateOffsets = stencil_generate_offsets;
+        varying_stencil_options.generateIntermediateLevels = stencil_generate_intermediate_levels;
+        varying_stencil_options.interpolationMode = StencilTableFactory::INTERPOLATE_VARYING;
+        varying_stencils = StencilTableFactory::Create(*refiner, varying_stencil_options);
+      }
+    }
+    else {
+      const int face_varying_channel = task - 3;
+      StencilTableFactory::Options face_varying_stencil_options;
+      face_varying_stencil_options.generateOffsets = stencil_generate_offsets;
+      face_varying_stencil_options.generateIntermediateLevels =
+          stencil_generate_intermediate_levels;
+      face_varying_stencil_options.interpolationMode =
+          StencilTableFactory::INTERPOLATE_FACE_VARYING;
+      face_varying_stencil_options.fvarChannel = face_varying_channel;
+      all_face_varying_stencils[face_varying_channel] = StencilTableFactory::Create(
+          *refiner, face_varying_stencil_options);
+    }
+  };
+  blender::threading::parallel_for(
+      blender::IndexRange(num_build_tasks), 1, [&](const blender::IndexRange range) {
+        for (const int64_t task : range) {
+          build_task(int(task));
+        }
+      });
+
+  // Append local points stencils. Each append reads the (now complete) patch table and writes
+  // only its own table, so they also run concurrently.
   const StencilTable *local_point_stencil_table = patch_table->GetLocalPointStencilTable();
+  const StencilTable *appended_vertex_stencils = vertex_stencils;
+  const StencilTable *appended_varying_stencils = varying_stencils;
+  std::vector<const StencilTable *> appended_face_varying_stencils(num_face_varying_channels,
+                                                                   nullptr);
+  auto append_task = [&](const int task) {
+    if (task == 0) {
+      if (local_point_stencil_table != nullptr) {
+        appended_vertex_stencils = StencilTableFactory::AppendLocalPointStencilTable(
+            *refiner, vertex_stencils, local_point_stencil_table);
+      }
+    }
+    else if (task == 1) {
+      if (has_varying_data) {
+        const StencilTable *local_point_varying_stencil_table =
+            patch_table->GetLocalPointVaryingStencilTable();
+        if (local_point_varying_stencil_table != nullptr) {
+          appended_varying_stencils = StencilTableFactory::AppendLocalPointStencilTable(
+              *refiner, varying_stencils, local_point_varying_stencil_table);
+        }
+      }
+    }
+    else {
+      const int face_varying_channel = task - 2;
+      appended_face_varying_stencils[face_varying_channel] =
+          StencilTableFactory::AppendLocalPointStencilTableFaceVarying(
+              *refiner,
+              all_face_varying_stencils[face_varying_channel],
+              patch_table->GetLocalPointFaceVaryingStencilTable(face_varying_channel),
+              face_varying_channel);
+    }
+  };
+  blender::threading::parallel_for(
+      blender::IndexRange(2 + num_face_varying_channels),
+      1,
+      [&](const blender::IndexRange range) {
+        for (const int64_t task : range) {
+          append_task(int(task));
+        }
+      });
+
+  // Point stencils.
   if (local_point_stencil_table != nullptr) {
-    const StencilTable *table = StencilTableFactory::AppendLocalPointStencilTable(
-        *refiner, vertex_stencils, local_point_stencil_table);
     delete_stencil_table(vertex_stencils);
-    if (table == nullptr) {
+    if (appended_vertex_stencils == nullptr) {
+      /* Same early-out as the serial build; also free the tables appended concurrently. */
+      if (appended_varying_stencils != varying_stencils) {
+        delete_stencil_table(appended_varying_stencils);
+      }
+      for (const StencilTable *table : appended_face_varying_stencils) {
+        if (table != nullptr) {
+          delete_stencil_table(table);
+        }
+      }
       return nullptr;
     }
-    vertex_stencils = table;
+    vertex_stencils = appended_vertex_stencils;
   }
   // Varying stencils.
-  if (has_varying_data) {
-    const StencilTable *local_point_varying_stencil_table =
-        patch_table->GetLocalPointVaryingStencilTable();
-    if (local_point_varying_stencil_table != nullptr) {
-      const StencilTable *table = StencilTableFactory::AppendLocalPointStencilTable(
-          *refiner, varying_stencils, local_point_varying_stencil_table);
-      delete_stencil_table(varying_stencils);
-      varying_stencils = table;
-    }
+  if (appended_varying_stencils != varying_stencils) {
+    delete_stencil_table(varying_stencils);
+    varying_stencils = appended_varying_stencils;
   }
   for (int face_varying_channel = 0; face_varying_channel < num_face_varying_channels;
        ++face_varying_channel)
   {
-    const StencilTable *table = StencilTableFactory::AppendLocalPointStencilTableFaceVarying(
-        *refiner,
-        all_face_varying_stencils[face_varying_channel],
-        patch_table->GetLocalPointFaceVaryingStencilTable(face_varying_channel),
-        face_varying_channel);
+    const StencilTable *table = appended_face_varying_stencils[face_varying_channel];
     if (table != nullptr) {
       delete_stencil_table(all_face_varying_stencils[face_varying_channel]);
       all_face_varying_stencils[face_varying_channel] = table;
