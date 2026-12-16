@@ -82,9 +82,14 @@ ccl_device_inline void path_state_init_integrator(KernelGlobals kg,
   INTEGRATOR_STATE_WRITE(state, path, mnee) = 0;
 #endif
 
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+  *reinterpret_cast<ccl_global int4 *>(&INTEGRATOR_STATE_WRITE(state, isect, core)) = make_int4(
+      PRIM_NONE, OBJECT_NONE, PRIMITIVE_NONE, 0);
+#else
   INTEGRATOR_STATE_WRITE(state, isect, object) = OBJECT_NONE;
   INTEGRATOR_STATE_WRITE(state, isect, prim) = PRIM_NONE;
   INTEGRATOR_STATE_WRITE(state, isect, type) = PRIMITIVE_NONE;
+#endif
 
   if (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) {
     INTEGRATOR_STATE_ARRAY_WRITE(

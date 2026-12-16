@@ -85,13 +85,31 @@ KERNEL_STRUCT_END(shadow_path)
 /********************************** Shadow Ray *******************************/
 
 KERNEL_STRUCT_BEGIN_PACKED(shadow_ray, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, packed_float3, P, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, packed_float3, D, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, float, tmin, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, float, tmax, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(shadow_ray, P_tmin, vec_shadow_ray_P_tmin, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(shadow_ray, D_tmax, vec_shadow_ray_D_tmax, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(
+    shadow_ray, self_light, vec_shadow_ray_self_light, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    shadow_ray, P_tmin, vec_shadow_ray_P_tmin, packed_float3, P, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    shadow_ray, D_tmax, vec_shadow_ray_D_tmax, packed_float3, D, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    shadow_ray, P_tmin, vec_shadow_ray_P_tmin, float, tmin, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(
+    shadow_ray, D_tmax, vec_shadow_ray_D_tmax, float, tmax, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, float, dP, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, int, self_light_object, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, int, self_light_prim, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(shadow_ray,
+                         self_light,
+                         vec_shadow_ray_self_light,
+                         int,
+                         self_light_object,
+                         KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(shadow_ray,
+                         self_light,
+                         vec_shadow_ray_self_light,
+                         int,
+                         self_light_prim,
+                         KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, FloatCompressedOnGPU, time, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(shadow_ray, FloatCompressedOnGPU, dD, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_END(shadow_ray)

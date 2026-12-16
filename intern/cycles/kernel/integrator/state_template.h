@@ -88,10 +88,12 @@ KERNEL_STRUCT_END(path)
 /************************************** Ray ***********************************/
 
 KERNEL_STRUCT_BEGIN_PACKED(ray, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(ray, packed_float3, P, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(ray, packed_float3, D, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(ray, float, tmin, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(ray, float, tmax, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(ray, P_tmin, vec_ray_P_tmin, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(ray, D_tmax, vec_ray_D_tmax, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(ray, P_tmin, vec_ray_P_tmin, packed_float3, P, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(ray, D_tmax, vec_ray_D_tmax, packed_float3, D, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(ray, P_tmin, vec_ray_P_tmin, float, tmin, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(ray, D_tmax, vec_ray_D_tmax, float, tmax, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(ray, float, dP, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(ray, FloatCompressedOnGPU, dD, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_MEMBER_PACKED(ray, FloatCompressedOnGPU, time, KERNEL_FEATURE_PATH_TRACING)
@@ -102,24 +104,36 @@ KERNEL_STRUCT_END(ray)
 
 /* Result from scene intersection. */
 KERNEL_STRUCT_BEGIN_PACKED(isect, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(isect, float, t, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(isect, float, u, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(isect, float, v, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(isect, int, prim, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(isect, int, object, KERNEL_FEATURE_PATH_TRACING)
-KERNEL_STRUCT_MEMBER_PACKED(isect, int, type, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(isect, core, vec_isect_core, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_GROUP(isect, uv, vec_isect_uv, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(isect, core, vec_isect_core, float, t, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(isect, uv, vec_isect_uv, float, u, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(isect, uv, vec_isect_uv, float, v, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(isect, core, vec_isect_core, int, prim, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(isect, core, vec_isect_core, int, object, KERNEL_FEATURE_PATH_TRACING)
+KERNEL_STRUCT_VEC_MEMBER(isect, core, vec_isect_core, int, type, KERNEL_FEATURE_PATH_TRACING)
 KERNEL_STRUCT_END(isect)
 
 /*************** Subsurface closure state for subsurface kernel ***************/
 
 KERNEL_STRUCT_BEGIN_PACKED(subsurface, KERNEL_FEATURE_SUBSURFACE)
-KERNEL_STRUCT_MEMBER_PACKED(subsurface, PackedSpectrum, radius, KERNEL_FEATURE_SUBSURFACE)
-KERNEL_STRUCT_MEMBER_PACKED(subsurface, packed_float3, N, KERNEL_FEATURE_SUBSURFACE)
-KERNEL_STRUCT_MEMBER_PACKED(subsurface, SpectrumCompressedOnGPU, albedo, KERNEL_FEATURE_SUBSURFACE)
-KERNEL_STRUCT_MEMBER_PACKED(subsurface,
-                            FloatCompressedOnGPU,
-                            anisotropy,
-                            KERNEL_FEATURE_SUBSURFACE)
+KERNEL_STRUCT_VEC_GROUP(subsurface, data, vec_subsurface_packed, KERNEL_FEATURE_SUBSURFACE)
+KERNEL_STRUCT_VEC_MEMBER(
+    subsurface, data, vec_subsurface_packed, PackedSpectrum, radius, KERNEL_FEATURE_SUBSURFACE)
+KERNEL_STRUCT_VEC_MEMBER(
+    subsurface, data, vec_subsurface_packed, packed_float3, N, KERNEL_FEATURE_SUBSURFACE)
+KERNEL_STRUCT_VEC_MEMBER(subsurface,
+                         data,
+                         vec_subsurface_packed,
+                         SpectrumCompressedOnGPU,
+                         albedo,
+                         KERNEL_FEATURE_SUBSURFACE)
+KERNEL_STRUCT_VEC_MEMBER(subsurface,
+                         data,
+                         vec_subsurface_packed,
+                         FloatCompressedOnGPU,
+                         anisotropy,
+                         KERNEL_FEATURE_SUBSURFACE)
 KERNEL_STRUCT_END(subsurface)
 
 /********************************** Volume Stack ******************************/

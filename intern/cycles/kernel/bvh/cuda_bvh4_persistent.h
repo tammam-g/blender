@@ -237,6 +237,21 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
               const unsigned int my_idx = base + (unsigned int)__popc(need_mask & lane_lt_mask);
               if (my_idx < (unsigned int)work_size) {
                 state = (path_index_array) ? path_index_array[my_idx] : (int)my_idx;
+#  ifdef __INTEGRATOR_GPU_VEC_STATE__
+                const float4 ray_pt = *reinterpret_cast<const ccl_global float4 *>(
+                    &INTEGRATOR_STATE(state, ray, P_tmin));
+                const float4 ray_dt = *reinterpret_cast<const ccl_global float4 *>(
+                    &INTEGRATOR_STATE(state, ray, D_tmax));
+                const float3 ray_P = make_float3(ray_pt.x, ray_pt.y, ray_pt.z);
+                const float3 ray_D = make_float3(ray_dt.x, ray_dt.y, ray_dt.z);
+                ray_tmin = ray_pt.w;
+                ray_tmax = ray_dt.w;
+                visibility = path_state_ray_visibility(state);
+                const int4 isect_c = *reinterpret_cast<const ccl_global int4 *>(
+                    &INTEGRATOR_STATE(state, isect, core));
+                last_isect_prim = isect_c.x;
+                last_isect_object = isect_c.y;
+#  else
                 const float3 ray_P = INTEGRATOR_STATE(state, ray, P);
                 const float3 ray_D = INTEGRATOR_STATE(state, ray, D);
                 ray_tmin = INTEGRATOR_STATE(state, ray, tmin);
@@ -244,6 +259,7 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
                 visibility = path_state_ray_visibility(state);
                 last_isect_prim = INTEGRATOR_STATE(state, isect, prim);
                 last_isect_object = INTEGRATOR_STATE(state, isect, object);
+#  endif
 
                 if (path_state_ao_bounce(nullptr, state)) {
                   ray_tmax = kernel_data.integrator.ao_bounces_distance;
@@ -624,10 +640,21 @@ ccl_device_forceinline void cuda_bvh4_intersect_shadow_persistent(
               const unsigned int my_idx = base + (unsigned int)__popc(need_mask & lane_lt_mask);
               if (my_idx < (unsigned int)work_size) {
                 state = (path_index_array) ? path_index_array[my_idx] : (int)my_idx;
+#  ifdef __INTEGRATOR_GPU_VEC_STATE__
+                const float4 ray_pt = *reinterpret_cast<const ccl_global float4 *>(
+                    &INTEGRATOR_STATE(state, shadow_ray, P_tmin));
+                const float4 ray_dt = *reinterpret_cast<const ccl_global float4 *>(
+                    &INTEGRATOR_STATE(state, shadow_ray, D_tmax));
+                const float3 ray_P = make_float3(ray_pt.x, ray_pt.y, ray_pt.z);
+                const float3 ray_D = make_float3(ray_dt.x, ray_dt.y, ray_dt.z);
+                ray_tmin = ray_pt.w;
+                ray_tmax = ray_dt.w;
+#  else
                 const float3 ray_P = INTEGRATOR_STATE(state, shadow_ray, P);
                 const float3 ray_D = INTEGRATOR_STATE(state, shadow_ray, D);
                 ray_tmin = INTEGRATOR_STATE(state, shadow_ray, tmin);
                 ray_tmax = INTEGRATOR_STATE(state, shadow_ray, tmax);
+#  endif
                 if (ray_tmax > FLT_MAX) {
                   ray_tmax = FLT_MAX;
                 }

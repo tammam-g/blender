@@ -98,11 +98,24 @@ ccl_device_forceinline void integrate_surface_shader_setup(KernelGlobals kg,
   else
 #  endif
   {
+#  if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+    const float4 ray_dt = *reinterpret_cast<const ccl_global float4 *>(
+        &INTEGRATOR_STATE(state, ray, D_tmax));
+    ray.D = make_float3(ray_dt.x, ray_dt.y, ray_dt.z);
+#    if defined(__HAIR__)
+    if (isect.type & PRIMITIVE_CURVE) {
+      const float4 ray_pt = *reinterpret_cast<const ccl_global float4 *>(
+          &INTEGRATOR_STATE(state, ray, P_tmin));
+      ray.P = make_float3(ray_pt.x, ray_pt.y, ray_pt.z);
+    }
+#    endif
+#  else
     ray.D = INTEGRATOR_STATE(state, ray, D);
-#  if defined(__HAIR__)
+#    if defined(__HAIR__)
     if (isect.type & PRIMITIVE_CURVE) {
       ray.P = INTEGRATOR_STATE(state, ray, P);
     }
+#    endif
 #  endif
     ray.time = CUDA_SPEC_HAS_MOTION_BLUR ? float(INTEGRATOR_STATE(state, ray, time)) : 0.5f;
 #  ifdef __RAY_DIFFERENTIALS__
@@ -782,15 +795,26 @@ ccl_device_forceinline int integrate_surface_bsdf_bssrdf_bounce(
   else {
     /* Setup ray with changed origin and direction. */
     const float3 D = normalize(bsdf_wo);
+#if defined(__INTEGRATOR_GPU_VEC_STATE__) && defined(__KERNEL_GPU__)
+#  ifdef __KERNEL_CUDA_SVM_JIT__
+    (void)ray_tmax_may_be_finite;
+#  endif
+    const float3 P_off = integrate_surface_ray_offset(kg, sd, sd->P, D);
+    *reinterpret_cast<ccl_global float4 *>(&INTEGRATOR_STATE_WRITE(state, ray, P_tmin)) =
+        make_float4(P_off.x, P_off.y, P_off.z, 0.0f);
+    *reinterpret_cast<ccl_global float4 *>(&INTEGRATOR_STATE_WRITE(state, ray, D_tmax)) =
+        make_float4(D.x, D.y, D.z, FLT_MAX);
+#else
     INTEGRATOR_STATE_WRITE(state, ray, P) = integrate_surface_ray_offset(kg, sd, sd->P, D);
     INTEGRATOR_STATE_WRITE(state, ray, D) = D;
     INTEGRATOR_STATE_WRITE(state, ray, tmin) = 0.0f;
-#ifdef __KERNEL_CUDA_SVM_JIT__
+#  ifdef __KERNEL_CUDA_SVM_JIT__
     if (ray_tmax_may_be_finite) {
       INTEGRATOR_STATE_WRITE(state, ray, tmax) = FLT_MAX;
     }
-#else
+#  else
     INTEGRATOR_STATE_WRITE(state, ray, tmax) = FLT_MAX;
+#  endif
 #endif
 #ifdef __RAY_DIFFERENTIALS__
     if constexpr (CUDA_SPEC_NEED_RAY_DIFF) {

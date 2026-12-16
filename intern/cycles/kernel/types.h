@@ -689,6 +689,9 @@ struct Intersection {
 #    define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature) \
       gpu_state_storage<type>::gpu_type name;
 #  endif
+#  define KERNEL_STRUCT_VEC_GROUP(parent_struct, group_name, vec_type, feature)
+#  define KERNEL_STRUCT_VEC_MEMBER(parent_struct, group_name, vec_type, type, name, feature) \
+    KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
 #  define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) type name;
 #  define KERNEL_STRUCT_END(name) \
     } \
@@ -705,10 +708,80 @@ struct Intersection {
 #  undef KERNEL_STRUCT_BEGIN_PACKED
 #  undef KERNEL_STRUCT_MEMBER
 #  undef KERNEL_STRUCT_MEMBER_PACKED
+#  undef KERNEL_STRUCT_VEC_GROUP
+#  undef KERNEL_STRUCT_VEC_MEMBER
 #  undef KERNEL_STRUCT_ARRAY_MEMBER
 #  undef KERNEL_STRUCT_END
 #  undef KERNEL_STRUCT_END_ARRAY
 #  undef KERNEL_STRUCT_VOLUME_STACK_SIZE
+
+#elif defined(__KERNEL_CUDA__) || defined(__KERNEL_OPTIX__) || defined(__KERNEL_HIP__) || \
+    defined(__KERNEL_ONEAPI__) || defined(WITH_CUDA) || defined(WITH_HIP) || defined(WITH_ONEAPI)
+/* Native 16-byte / 8-byte aligned vectorized SoA groups for discrete GPUs (CUDA/OptiX).
+ * Groups hot co-accessed fields into power-of-2 native vector widths (float4/int4/float2/int2)
+ * so coalesced warps issue 128-bit/64-bit loads/stores and scattered warps (shader-sorted
+ * shading, compaction) touch 2x-3x fewer L2 sectors without dragging cold/dead fields
+ * (dP/dD/time) or suffering non-power-of-2 AoS stride penalties. */
+#  define __INTEGRATOR_GPU_VEC_STATE__
+
+struct ccl_align(16) vec_ray_P_tmin {
+  packed_float3 P;
+  float tmin;
+};
+struct ccl_align(16) vec_ray_D_tmax {
+  packed_float3 D;
+  float tmax;
+};
+struct ccl_align(16) vec_isect_core {
+  int prim;
+  int object;
+  int type;
+  float t;
+};
+struct ccl_align(8) vec_isect_uv {
+  float u;
+  float v;
+};
+struct ccl_align(16) vec_shadow_ray_P_tmin {
+  packed_float3 P;
+  float tmin;
+};
+struct ccl_align(16) vec_shadow_ray_D_tmax {
+  packed_float3 D;
+  float tmax;
+};
+struct ccl_align(8) vec_shadow_ray_self_light {
+  int self_light_object;
+  int self_light_prim;
+};
+struct ccl_align(16) vec_subsurface_packed {
+  PackedSpectrum radius;
+  packed_float3 N;
+#  ifdef __KERNEL_GPU__
+  SpectrumCompressedOnGPU albedo;
+  FloatCompressedOnGPU anisotropy;
+#  else
+  gpu_state_storage<SpectrumCompressedOnGPU>::gpu_type albedo;
+  gpu_state_storage<FloatCompressedOnGPU>::gpu_type anisotropy;
+#  endif
+};
+
+static_assert(sizeof(vec_ray_P_tmin) == 16 && alignof(vec_ray_P_tmin) == 16,
+              "Unexpected vec_ray_P_tmin layout");
+static_assert(sizeof(vec_ray_D_tmax) == 16 && alignof(vec_ray_D_tmax) == 16,
+              "Unexpected vec_ray_D_tmax layout");
+static_assert(sizeof(vec_isect_core) == 16 && alignof(vec_isect_core) == 16,
+              "Unexpected vec_isect_core layout");
+static_assert(sizeof(vec_isect_uv) == 8 && alignof(vec_isect_uv) == 8,
+              "Unexpected vec_isect_uv layout");
+static_assert(sizeof(vec_shadow_ray_P_tmin) == 16 && alignof(vec_shadow_ray_P_tmin) == 16,
+              "Unexpected vec_shadow_ray_P_tmin layout");
+static_assert(sizeof(vec_shadow_ray_D_tmax) == 16 && alignof(vec_shadow_ray_D_tmax) == 16,
+              "Unexpected vec_shadow_ray_D_tmax layout");
+static_assert(sizeof(vec_shadow_ray_self_light) == 8 && alignof(vec_shadow_ray_self_light) == 8,
+              "Unexpected vec_shadow_ray_self_light layout");
+static_assert(sizeof(vec_subsurface_packed) == 32 && alignof(vec_subsurface_packed) == 16,
+              "Unexpected vec_subsurface_packed layout");
 
 #endif
 
