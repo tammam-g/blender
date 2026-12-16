@@ -54,6 +54,7 @@
 #  ifdef __KERNEL_SPEC_BVH_INTERSECT__
 #    include "kernel/integrator/intersect_closest.h"
 #    include "kernel/integrator/intersect_shadow.h"
+#    include "kernel/integrator/intersect_subsurface.h"
 #    include "kernel/bvh/cuda_bvh4_persistent.h"
 #  endif
 
@@ -210,6 +211,24 @@ ccl_gpu_spec_kernel(256, 2)
   cuda_bvh4_intersect_shadow_persistent(path_index_array, render_buffer, work_size);
 }
 ccl_gpu_kernel_postfix
+
+#    ifdef __SUBSURFACE__
+/* Scene-specialized SSS: static triangle-only BVH and constant-folded scene features shrink the
+ * random-walk + local BVH traversal compared to the generic 128-register cubin kernel. */
+ccl_gpu_spec_kernel(256, 2)
+    ccl_gpu_kernel_signature(integrator_intersect_subsurface,
+                             const ccl_global int *path_index_array,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int state = (path_index_array) ? path_index_array[global_index] : global_index;
+    ccl_gpu_kernel_call(integrator_intersect_subsurface(nullptr, state));
+  }
+}
+ccl_gpu_kernel_postfix
+#    endif
 #  endif
 
 #endif

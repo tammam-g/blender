@@ -1787,6 +1787,10 @@ void CUDADevice::optimize_for_scene(Scene *scene)
   if (spec_bvh_intersect) {
     kernels.override_kernel(this, cuModuleSpecialized, DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
     kernels.override_kernel(this, cuModuleSpecialized, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW);
+    if (spec_features & KERNEL_FEATURE_SUBSURFACE) {
+      kernels.override_kernel(
+          this, cuModuleSpecialized, DEVICE_KERNEL_INTEGRATOR_INTERSECT_SUBSURFACE);
+    }
   }
 
   LOG_INFO << "CUDA specialized shading kernels active (" << (from_cache ? "cached" : "compiled")
