@@ -35,7 +35,22 @@ static void cuda_set_smem_carveout(CUDADevice *device, CUfunction fn, const int 
       {
         reserved_smem = (device->cuDevArchitecture >= 800) ? 1024 : 0;
       }
-      const int needed_for_2 = 2 * (static_smem + reserved_smem);
+      /* Size the carveout for as many blocks as registers allow (at least 2), so kernels
+       * register-capped for 3 blocks/SM are not throttled back to 2 by shared memory. */
+      int target_blocks = 2;
+      int num_regs = 0;
+      int max_threads = 0;
+      if (cuFuncGetAttribute(&num_regs, CU_FUNC_ATTRIBUTE_NUM_REGS, fn) == CUDA_SUCCESS &&
+          cuFuncGetAttribute(&max_threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn) ==
+              CUDA_SUCCESS &&
+          num_regs > 0 && max_threads >= 256)
+      {
+        const int regs_per_block = ((num_regs + 7) / 8) * 8 * 256;
+        const int blocks_by_regs = 65536 / regs_per_block;
+        const int blocks_by_smem = max_smem_per_sm / (static_smem + reserved_smem);
+        target_blocks = max(2, min(min(blocks_by_regs, blocks_by_smem), 6));
+      }
+      const int needed_for_2 = target_blocks * (static_smem + reserved_smem);
       if (needed_for_2 <= max_smem_per_sm) {
         const int carveout = min(
             100, (int)(((int64_t)needed_for_2 * 100 + max_smem_per_sm - 1) / max_smem_per_sm));

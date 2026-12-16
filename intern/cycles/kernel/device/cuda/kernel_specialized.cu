@@ -189,7 +189,9 @@ ccl_gpu_spec_kernel(GPU_SPEC_OTHER_BLOCK_THREADS, GPU_SPEC_OTHER_MIN_BLOCKS)
 ccl_gpu_kernel_postfix
 
 #  ifdef __KERNEL_SPEC_BVH_INTERSECT__
-ccl_gpu_spec_kernel(256, 2)
+/* 3 blocks/SM: caps registers at 80 (specialized closest needs ~82), raising resident warps from
+ * 16 to 24 per SM; the host carveout logic sizes shared memory for 3 x 15 KB stacks. */
+ccl_gpu_spec_kernel(256, 3)
     ccl_gpu_kernel_signature(integrator_intersect_closest,
                              const ccl_global int *path_index_array,
                              ccl_global float *render_buffer,
