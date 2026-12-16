@@ -485,7 +485,12 @@ ccl_device_forceinline Spectrum integrator_state_read_mnee_throughput(ConstInteg
 #  define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
     struct StateFieldTag_##parent_struct##_##name {};
 #  define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
-#  define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
+#  ifdef __KERNEL_SPEC_COMPACT_STATES__
+#    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
+      struct StateFieldTag_##parent_struct##_##name {};
+#  else
+#    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature)
+#  endif
 #  define KERNEL_STRUCT_END(name)
 #  define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size)
 #  define KERNEL_STRUCT_VOLUME_STACK_SIZE 1
@@ -499,6 +504,554 @@ ccl_device_forceinline Spectrum integrator_state_read_mnee_throughput(ConstInteg
 #  undef KERNEL_STRUCT_END
 #  undef KERNEL_STRUCT_END_ARRAY
 #  undef KERNEL_STRUCT_VOLUME_STACK_SIZE
+
+#  ifdef __KERNEL_SPEC_COMPACT_STATES__
+
+/* Compact bitmask for specialized compaction (avoids local-memory spills and folds all
+ * scene-wide predicates at NVRTC compile time while keeping per-path queued_kernel liveness
+ * in a single 32-bit register). */
+enum CompactStateMaskBit : uint32_t {
+  COMPACT_MASK_VOLUME = (1u << 0),
+  COMPACT_MASK_MNEE = (1u << 1),
+  COMPACT_MASK_RAY_DIFF = (1u << 2),
+  COMPACT_MASK_RAY_TIME = (1u << 3),
+  COMPACT_MASK_TRANSPARENT_BOUNCE = (1u << 4),
+  COMPACT_MASK_DIFFUSE_BOUNCE = (1u << 5),
+  COMPACT_MASK_GLOSSY_BOUNCE = (1u << 6),
+  COMPACT_MASK_TRANSMISSION_BOUNCE = (1u << 7),
+  COMPACT_MASK_MIN_RAY_PDF = (1u << 8),
+  COMPACT_MASK_MIS_RAY_PDF = (1u << 9),
+  COMPACT_MASK_MIS_ORIGIN_N = (1u << 10),
+  COMPACT_MASK_SHADER_SORT_KEY = (1u << 11),
+  COMPACT_MASK_RAY_TMIN = (1u << 12),
+  COMPACT_MASK_RAY_TMAX = (1u << 13),
+  COMPACT_MASK_ISECT_TUV = (1u << 14),
+  COMPACT_MASK_ISECT_OBJ = (1u << 15),
+  COMPACT_MASK_ISECT_TYPE = (1u << 16),
+  COMPACT_MASK_ISECT_PRIM = (1u << 17),
+  COMPACT_MASK_COPY_QUEUED_KERNEL = (1u << 18),
+  /* Shadow state fields. */
+  COMPACT_MASK_SHADOW_TRANSPARENT_BOUNCE = (1u << 19),
+  COMPACT_MASK_SHADOW_PER_TYPE_BOUNCE = (1u << 20),
+  COMPACT_MASK_SHADOW_LIGHTGROUP = (1u << 21),
+  COMPACT_MASK_SHADOW_PACKED_NUM_HITS = (1u << 22),
+  COMPACT_MASK_SHADOW_RAY_DIFF = (1u << 23),
+  COMPACT_MASK_SHADOW_RAY_TIME = (1u << 24),
+  COMPACT_MASK_SHADOW_COPY_QUEUED_KERNEL = (1u << 25),
+};
+
+template<typename Tag>
+ccl_device_forceinline bool state_field_spec_active(Tag /*tag*/, const uint32_t /*mask*/)
+{
+  return true;
+}
+
+#    define DEFINE_STATE_FIELD_BIT(tag_name, bit) \
+      ccl_device_forceinline bool state_field_spec_active(StateFieldTag_##tag_name, \
+                                                          const uint32_t mask) \
+      { \
+        return (mask & (bit)) != 0u; \
+      }
+
+DEFINE_STATE_FIELD_BIT(path_volume_bounce, COMPACT_MASK_VOLUME)
+DEFINE_STATE_FIELD_BIT(path_volume_bounds_bounce, COMPACT_MASK_VOLUME)
+DEFINE_STATE_FIELD_BIT(path_optical_depth, COMPACT_MASK_VOLUME)
+DEFINE_STATE_FIELD_BIT(path_mnee, COMPACT_MASK_MNEE)
+DEFINE_STATE_FIELD_BIT(path_queued_kernel, COMPACT_MASK_COPY_QUEUED_KERNEL)
+DEFINE_STATE_FIELD_BIT(path_transparent_bounce, COMPACT_MASK_TRANSPARENT_BOUNCE)
+DEFINE_STATE_FIELD_BIT(path_diffuse_bounce, COMPACT_MASK_DIFFUSE_BOUNCE)
+DEFINE_STATE_FIELD_BIT(path_glossy_bounce, COMPACT_MASK_GLOSSY_BOUNCE)
+DEFINE_STATE_FIELD_BIT(path_transmission_bounce, COMPACT_MASK_TRANSMISSION_BOUNCE)
+DEFINE_STATE_FIELD_BIT(path_min_ray_pdf, COMPACT_MASK_MIN_RAY_PDF)
+DEFINE_STATE_FIELD_BIT(path_mis_ray_pdf, COMPACT_MASK_MIS_RAY_PDF)
+DEFINE_STATE_FIELD_BIT(path_mis_origin_n, COMPACT_MASK_MIS_ORIGIN_N)
+DEFINE_STATE_FIELD_BIT(path_shader_sort_key, COMPACT_MASK_SHADER_SORT_KEY)
+DEFINE_STATE_FIELD_BIT(ray_tmin, COMPACT_MASK_RAY_TMIN)
+DEFINE_STATE_FIELD_BIT(ray_tmax, COMPACT_MASK_RAY_TMAX)
+DEFINE_STATE_FIELD_BIT(ray_dP, COMPACT_MASK_RAY_DIFF)
+DEFINE_STATE_FIELD_BIT(ray_dD, COMPACT_MASK_RAY_DIFF)
+DEFINE_STATE_FIELD_BIT(ray_time, COMPACT_MASK_RAY_TIME)
+DEFINE_STATE_FIELD_BIT(isect_t, COMPACT_MASK_ISECT_TUV)
+DEFINE_STATE_FIELD_BIT(isect_u, COMPACT_MASK_ISECT_TUV)
+DEFINE_STATE_FIELD_BIT(isect_v, COMPACT_MASK_ISECT_TUV)
+DEFINE_STATE_FIELD_BIT(isect_object, COMPACT_MASK_ISECT_OBJ)
+DEFINE_STATE_FIELD_BIT(isect_type, COMPACT_MASK_ISECT_TYPE)
+DEFINE_STATE_FIELD_BIT(isect_prim, COMPACT_MASK_ISECT_PRIM)
+DEFINE_STATE_FIELD_BIT(shadow_path_volume_bounds_bounce, COMPACT_MASK_VOLUME)
+DEFINE_STATE_FIELD_BIT(shadow_path_queued_kernel, COMPACT_MASK_SHADOW_COPY_QUEUED_KERNEL)
+DEFINE_STATE_FIELD_BIT(shadow_path_transparent_bounce, COMPACT_MASK_SHADOW_TRANSPARENT_BOUNCE)
+DEFINE_STATE_FIELD_BIT(shadow_path_diffuse_bounce, COMPACT_MASK_SHADOW_PER_TYPE_BOUNCE)
+DEFINE_STATE_FIELD_BIT(shadow_path_glossy_bounce, COMPACT_MASK_SHADOW_PER_TYPE_BOUNCE)
+DEFINE_STATE_FIELD_BIT(shadow_path_transmission_bounce, COMPACT_MASK_SHADOW_PER_TYPE_BOUNCE)
+DEFINE_STATE_FIELD_BIT(shadow_path_lightgroup, COMPACT_MASK_SHADOW_LIGHTGROUP)
+DEFINE_STATE_FIELD_BIT(shadow_path_packed_num_hits, COMPACT_MASK_SHADOW_PACKED_NUM_HITS)
+DEFINE_STATE_FIELD_BIT(shadow_ray_dP, COMPACT_MASK_SHADOW_RAY_DIFF)
+DEFINE_STATE_FIELD_BIT(shadow_ray_dD, COMPACT_MASK_SHADOW_RAY_DIFF)
+DEFINE_STATE_FIELD_BIT(shadow_ray_time, COMPACT_MASK_SHADOW_RAY_TIME)
+#    undef DEFINE_STATE_FIELD_BIT
+
+template<typename Tag>
+ccl_device_forceinline bool state_array_field_copy_in_template(Tag /*tag*/)
+{
+  return true;
+}
+ccl_device_forceinline bool state_array_field_copy_in_template(StateFieldTag_shadow_isect_t)
+{
+  return false;
+}
+ccl_device_forceinline bool state_array_field_copy_in_template(StateFieldTag_shadow_isect_u)
+{
+  return false;
+}
+ccl_device_forceinline bool state_array_field_copy_in_template(StateFieldTag_shadow_isect_v)
+{
+  return false;
+}
+ccl_device_forceinline bool state_array_field_copy_in_template(StateFieldTag_shadow_isect_prim)
+{
+  return false;
+}
+ccl_device_forceinline bool state_array_field_copy_in_template(StateFieldTag_shadow_isect_object)
+{
+  return false;
+}
+ccl_device_forceinline bool state_array_field_copy_in_template(StateFieldTag_shadow_isect_type)
+{
+  return false;
+}
+
+template<bool PruneByQueuedKernel = false>
+ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
+                                                  ConstIntegratorState to_state,
+                                                  ConstIntegratorState state)
+{
+  const bool has_volume = (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0;
+  const bool has_mnee = (kernel_data.kernel_features & KERNEL_FEATURE_MNEE) != 0;
+  const bool has_denoising = (kernel_data.kernel_features & KERNEL_FEATURE_DENOISING) != 0;
+  const bool has_portal = (kernel_data.kernel_features & KERNEL_FEATURE_NODE_PORTAL) != 0;
+
+  uint32_t mask = 0u;
+  if (has_volume) {
+    mask |= COMPACT_MASK_VOLUME;
+  }
+  if (has_mnee) {
+    mask |= COMPACT_MASK_MNEE;
+  }
+
+#    if defined(__KERNEL_SPEC_NEED_RAY_DIFF__) && (__KERNEL_SPEC_NEED_RAY_DIFF__ == 0)
+  if ((kernel_data.kernel_features & (KERNEL_FEATURE_SUBSURFACE | KERNEL_FEATURE_VOLUME |
+                                      KERNEL_FEATURE_MNEE | KERNEL_FEATURE_NODE_RAYTRACE)) != 0)
+  {
+    mask |= COMPACT_MASK_RAY_DIFF;
+  }
+#    else
+  mask |= COMPACT_MASK_RAY_DIFF;
+#    endif
+
+#    if defined(__KERNEL_SPEC_HAS_MOTION_BLUR__) && (__KERNEL_SPEC_HAS_MOTION_BLUR__ == 0)
+  if (((kernel_data.kernel_features &
+        (KERNEL_FEATURE_SUBSURFACE | KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_RAYTRACE |
+         KERNEL_FEATURE_OBJECT_MOTION)) != 0) ||
+      (kernel_data.film.pass_motion != PASS_UNUSED))
+  {
+    mask |= COMPACT_MASK_RAY_TIME;
+  }
+#    else
+  mask |= COMPACT_MASK_RAY_TIME;
+#    endif
+
+#    if defined(__KERNEL_SPEC_HAS_TRANSPARENT_SURFACE__)
+  const bool has_transparent_surface = (__KERNEL_SPEC_HAS_TRANSPARENT_SURFACE__ != 0);
+#    elif defined(__KERNEL_CLOSURE_MASK__)
+  const bool has_transparent_surface =
+      (((__KERNEL_CLOSURE_MASK__) & (1ULL << uint64_t(CLOSURE_BSDF_TRANSPARENT_ID))) != 0ULL);
+#    else
+  const bool has_transparent_surface = true;
+#    endif
+  if (has_transparent_surface || has_portal || has_denoising || has_volume ||
+      (kernel_data.integrator.num_lights != 0))
+  {
+    mask |= COMPACT_MASK_TRANSPARENT_BOUNCE;
+  }
+
+#    if defined(__KERNEL_SPEC_LP_DIFFUSE_BOUNCE__)
+  const bool need_per_type_bounce_global = (kernel_data.integrator.ao_bounces != 0) || has_mnee ||
+                                           has_volume;
+  if (need_per_type_bounce_global || (__KERNEL_SPEC_LP_DIFFUSE_BOUNCE__ != 0) ||
+      (kernel_data.integrator.max_diffuse_bounce < kernel_data.integrator.max_bounce))
+  {
+    mask |= COMPACT_MASK_DIFFUSE_BOUNCE;
+  }
+  if (need_per_type_bounce_global || (__KERNEL_SPEC_LP_GLOSSY_BOUNCE__ != 0) ||
+      (kernel_data.integrator.max_glossy_bounce < kernel_data.integrator.max_bounce))
+  {
+    mask |= COMPACT_MASK_GLOSSY_BOUNCE;
+  }
+  if (need_per_type_bounce_global || (__KERNEL_SPEC_LP_TRANSMISSION_BOUNCE__ != 0) ||
+      (kernel_data.integrator.max_transmission_bounce < kernel_data.integrator.max_bounce))
+  {
+    mask |= COMPACT_MASK_TRANSMISSION_BOUNCE;
+  }
+#    else
+  mask |= COMPACT_MASK_DIFFUSE_BOUNCE | COMPACT_MASK_GLOSSY_BOUNCE |
+          COMPACT_MASK_TRANSMISSION_BOUNCE;
+#    endif
+
+  if ((kernel_data.integrator.filter_glossy != FLT_MAX) ||
+      (kernel_data.svm_usage.NODE_BEVEL != 0) ||
+      ((kernel_data.kernel_features & KERNEL_FEATURE_NODE_RAYTRACE) != 0))
+  {
+    mask |= COMPACT_MASK_MIN_RAY_PDF;
+  }
+#    ifdef __KERNEL_SPEC_HAS_MESH_LIGHTS__
+  const bool has_mesh_lights = (__KERNEL_SPEC_HAS_MESH_LIGHTS__ != 0);
+#    else
+  const bool has_mesh_lights = true;
+#    endif
+#    ifdef __KERNEL_SPEC_HAS_SUN_LIGHT_MIS__
+  const bool has_sun_light_mis = (__KERNEL_SPEC_HAS_SUN_LIGHT_MIS__ != 0);
+#    else
+  const bool has_sun_light_mis = true;
+#    endif
+  if ((kernel_data.integrator.use_light_mis != 0) || (kernel_data.background.use_mis != 0) ||
+      has_mesh_lights || has_sun_light_mis || has_volume)
+  {
+    mask |= COMPACT_MASK_MIS_RAY_PDF;
+  }
+#    ifdef __KERNEL_SPEC_LIGHT_TYPE_MASK__
+  const bool has_point_or_spot =
+      (((__KERNEL_SPEC_LIGHT_TYPE_MASK__) &
+        ((1u << uint(LIGHT_POINT)) | (1u << uint(LIGHT_SPOT)))) != 0u);
+#    else
+  const bool has_point_or_spot = true;
+#    endif
+  if ((kernel_data.integrator.use_light_tree != 0) || has_point_or_spot || has_denoising ||
+      has_volume || ((kernel_data.kernel_features & KERNEL_FEATURE_SHADOW_LINKING) != 0))
+  {
+    mask |= COMPACT_MASK_MIS_ORIGIN_N;
+  }
+
+  if constexpr (PruneByQueuedKernel) {
+    const uint16_t qk = kernel_integrator_state.path.queued_kernel[state];
+    kernel_integrator_state.path.queued_kernel[to_state] = qk;
+
+    const bool is_ic = (qk == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST);
+    const bool is_ss = (qk == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE) ||
+                       (qk == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE);
+    const bool is_bg = (qk == DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND) &&
+                       !kernel_data.integrator.has_shadow_catcher;
+    const bool is_sl = (qk == DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_FORWARD);
+
+#    ifdef __KERNEL_SPEC_HAS_TILED_IMAGES__
+    const bool has_tiled_images = (__KERNEL_SPEC_HAS_TILED_IMAGES__ != 0);
+#    else
+    const bool has_tiled_images = true;
+#    endif
+
+    if (!is_ic && !is_bg) {
+      mask |= COMPACT_MASK_ISECT_TUV;
+    }
+    if (is_ss) {
+      mask |= COMPACT_MASK_SHADER_SORT_KEY;
+    }
+    /* shade_surface elides writing ray.tmax = FLT_MAX on bounce >= 1 when ray_tmax_may_be_finite
+     * is false, and shade_light_forward / transparent surfaces preserve ray.tmax across bounces. */
+    if (!is_bg) {
+      mask |= COMPACT_MASK_RAY_TMAX | COMPACT_MASK_ISECT_OBJ;
+    }
+    if (has_denoising || (!is_ss && !is_bg && !is_sl)) {
+      mask |= COMPACT_MASK_RAY_TMIN;
+    }
+    if (!is_bg && (!is_ic || (kernel_data.integrator.num_lights != 0))) {
+      mask |= COMPACT_MASK_ISECT_TYPE;
+    }
+    if (!is_bg || has_tiled_images) {
+      mask |= COMPACT_MASK_ISECT_PRIM;
+    }
+  }
+  else {
+    mask |= COMPACT_MASK_COPY_QUEUED_KERNEL | COMPACT_MASK_ISECT_TUV |
+            COMPACT_MASK_SHADER_SORT_KEY | COMPACT_MASK_RAY_TMAX | COMPACT_MASK_RAY_TMIN |
+            COMPACT_MASK_ISECT_OBJ | COMPACT_MASK_ISECT_TYPE | COMPACT_MASK_ISECT_PRIM;
+  }
+
+  int index;
+
+  /* Rely on the compiler to optimize out unused assignments and `while(false)`'s. */
+
+#    define KERNEL_STRUCT_BEGIN(name) \
+      index = 0; \
+      do {
+
+#    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
+      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features) && \
+          state_field_spec_active(StateFieldTag_##parent_struct##_##name{}, mask)) \
+      { \
+        kernel_integrator_state.parent_struct.name[to_state] = \
+            kernel_integrator_state.parent_struct.name[state]; \
+      }
+
+#    ifdef __INTEGRATOR_GPU_PACKED_STATE__
+#      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
+        KERNEL_STRUCT_BEGIN(parent_struct) \
+        KERNEL_STRUCT_MEMBER(parent_struct, packed_##parent_struct, packed, feature)
+#      define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
+#    else
+#      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
+#      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
+#    endif
+
+#    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
+      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features)) { \
+        kernel_integrator_state.parent_struct[index].name[to_state] = \
+            kernel_integrator_state.parent_struct[index].name[state]; \
+      }
+
+#    define KERNEL_STRUCT_END(name) \
+      } \
+      while (false) \
+        ;
+
+#    define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size) \
+      ++index; \
+      } \
+      while (index < gpu_array_size) \
+        ;
+
+#    define KERNEL_STRUCT_VOLUME_STACK_SIZE kernel_data.volume_stack_size
+
+#    include "kernel/integrator/state_template.h"
+
+#    undef KERNEL_STRUCT_BEGIN
+#    undef KERNEL_STRUCT_BEGIN_PACKED
+#    undef KERNEL_STRUCT_MEMBER
+#    undef KERNEL_STRUCT_MEMBER_PACKED
+#    undef KERNEL_STRUCT_ARRAY_MEMBER
+#    undef KERNEL_STRUCT_END
+#    undef KERNEL_STRUCT_END_ARRAY
+#    undef KERNEL_STRUCT_VOLUME_STACK_SIZE
+}
+
+ccl_device_inline void integrator_state_move(KernelGlobals kg,
+                                             ConstIntegratorState to_state,
+                                             ConstIntegratorState state)
+{
+  integrator_state_copy_only<true>(kg, to_state, state);
+
+  INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
+
+#    ifdef __MNEE__
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MNEE) &&
+      (INTEGRATOR_STATE(to_state, path, mnee) & PATH_MNEE_SAMPLED))
+  {
+    const IntegratorShadowState slot = INTEGRATOR_STATE(to_state, path, mnee_shadow_state);
+    integrator_state_write_mnee_shadow_owner(slot, to_state);
+  }
+#    endif
+}
+
+template<bool PruneByQueuedKernel = false>
+ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
+                                                         ConstIntegratorShadowState to_state,
+                                                         ConstIntegratorShadowState state)
+{
+  const bool has_volume = (kernel_data.kernel_features & KERNEL_FEATURE_VOLUME) != 0;
+  const bool has_mnee = (kernel_data.kernel_features & KERNEL_FEATURE_MNEE) != 0;
+  const bool has_portal = (kernel_data.kernel_features & KERNEL_FEATURE_NODE_PORTAL) != 0;
+  const bool has_transparent_shadows = (kernel_data.integrator.transparent_shadows != 0);
+
+  uint32_t mask = 0u;
+  if (has_volume) {
+    mask |= COMPACT_MASK_VOLUME;
+  }
+  if (has_mnee) {
+    mask |= COMPACT_MASK_MNEE;
+  }
+
+#    ifdef __KERNEL_SPEC_SHADOW_USES_LIGHT_PATH__
+  const bool shadow_uses_light_path = (__KERNEL_SPEC_SHADOW_USES_LIGHT_PATH__ != 0);
+#    else
+  const bool shadow_uses_light_path = true;
+#    endif
+#    ifdef __KERNEL_SPEC_HAS_TRANSPARENT_SURFACE__
+  const bool has_transparent_surface = (__KERNEL_SPEC_HAS_TRANSPARENT_SURFACE__ != 0);
+#    elif defined(__KERNEL_CLOSURE_MASK__)
+  const bool has_transparent_surface =
+      (((__KERNEL_CLOSURE_MASK__) & (1ULL << uint64_t(CLOSURE_BSDF_TRANSPARENT_ID))) != 0ULL);
+#    else
+  const bool has_transparent_surface = true;
+#    endif
+
+  if (has_transparent_shadows || has_transparent_surface || has_volume || has_portal ||
+      shadow_uses_light_path)
+  {
+    mask |= COMPACT_MASK_SHADOW_TRANSPARENT_BOUNCE;
+  }
+  if (shadow_uses_light_path || has_volume || has_mnee) {
+    mask |= COMPACT_MASK_SHADOW_PER_TYPE_BOUNCE;
+  }
+
+#    ifdef __KERNEL_SPEC_HAS_LIGHTGROUPS__
+  if ((__KERNEL_SPEC_HAS_LIGHTGROUPS__ != 0) || (kernel_data.film.pass_lightgroup != PASS_UNUSED))
+  {
+    mask |= COMPACT_MASK_SHADOW_LIGHTGROUP;
+  }
+#    else
+  mask |= COMPACT_MASK_SHADOW_LIGHTGROUP;
+#    endif
+
+#    if defined(__KERNEL_SPEC_NEED_RAY_DIFF__) && (__KERNEL_SPEC_NEED_RAY_DIFF__ == 0)
+  if ((kernel_data.kernel_features & (KERNEL_FEATURE_SUBSURFACE | KERNEL_FEATURE_VOLUME |
+                                      KERNEL_FEATURE_MNEE | KERNEL_FEATURE_NODE_RAYTRACE)) != 0)
+  {
+    mask |= COMPACT_MASK_SHADOW_RAY_DIFF;
+  }
+#    else
+  mask |= COMPACT_MASK_SHADOW_RAY_DIFF;
+#    endif
+
+#    if defined(__KERNEL_SPEC_HAS_MOTION_BLUR__) && (__KERNEL_SPEC_HAS_MOTION_BLUR__ == 0)
+  if ((kernel_data.kernel_features &
+       (KERNEL_FEATURE_SUBSURFACE | KERNEL_FEATURE_VOLUME | KERNEL_FEATURE_NODE_RAYTRACE |
+        KERNEL_FEATURE_OBJECT_MOTION)) != 0)
+  {
+    mask |= COMPACT_MASK_SHADOW_RAY_TIME;
+  }
+#    else
+  mask |= COMPACT_MASK_SHADOW_RAY_TIME;
+#    endif
+
+  uint16_t sqk = 0;
+  uint16_t packed_num_hits = 0;
+  if constexpr (PruneByQueuedKernel) {
+    sqk = kernel_integrator_state.shadow_path.queued_kernel[state];
+    kernel_integrator_state.shadow_path.queued_kernel[to_state] = sqk;
+    if (sqk != DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW) {
+      packed_num_hits = kernel_integrator_state.shadow_path.packed_num_hits[state];
+      kernel_integrator_state.shadow_path.packed_num_hits[to_state] = packed_num_hits;
+    }
+  }
+  else {
+    mask |= COMPACT_MASK_SHADOW_COPY_QUEUED_KERNEL | COMPACT_MASK_SHADOW_PACKED_NUM_HITS;
+  }
+
+  int index;
+
+#    define KERNEL_STRUCT_BEGIN(name) \
+      index = 0; \
+      do {
+
+#    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
+      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features) && \
+          state_field_spec_active(StateFieldTag_##parent_struct##_##name{}, mask)) \
+      { \
+        kernel_integrator_state.parent_struct.name[to_state] = \
+            kernel_integrator_state.parent_struct.name[state]; \
+      }
+
+#    ifdef __INTEGRATOR_GPU_PACKED_STATE__
+#      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
+        KERNEL_STRUCT_BEGIN(parent_struct) \
+        KERNEL_STRUCT_MEMBER(parent_struct, type, packed, feature)
+#      define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
+#    else
+#      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
+#      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
+#    endif
+
+#    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
+      if ((!PruneByQueuedKernel || \
+           state_array_field_copy_in_template(StateFieldTag_##parent_struct##_##name{})) && \
+          KernelFeatureRequest(feature).test(kernel_data.kernel_features)) \
+      { \
+        kernel_integrator_state.parent_struct[index].name[to_state] = \
+            kernel_integrator_state.parent_struct[index].name[state]; \
+      }
+
+#    define KERNEL_STRUCT_END(name) \
+      } \
+      while (false) \
+        ;
+
+#    define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size) \
+      ++index; \
+      } \
+      while (index < gpu_array_size) \
+        ;
+
+#    define KERNEL_STRUCT_VOLUME_STACK_SIZE kernel_data.volume_stack_size
+
+#    include "kernel/integrator/shadow_state_template.h"
+
+#    undef KERNEL_STRUCT_BEGIN
+#    undef KERNEL_STRUCT_BEGIN_PACKED
+#    undef KERNEL_STRUCT_MEMBER
+#    undef KERNEL_STRUCT_MEMBER_PACKED
+#    undef KERNEL_STRUCT_ARRAY_MEMBER
+#    undef KERNEL_STRUCT_END
+#    undef KERNEL_STRUCT_END_ARRAY
+#    undef KERNEL_STRUCT_VOLUME_STACK_SIZE
+
+  if constexpr (PruneByQueuedKernel) {
+    if (sqk == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW) {
+      /* intersect_shadow only reads self.{object,prim} stored in the last shadow_isect slot. */
+      constexpr int last = INTEGRATOR_SHADOW_ISECT_SIZE_GPU - 1;
+      kernel_integrator_state.shadow_isect[last].object[to_state] =
+          kernel_integrator_state.shadow_isect[last].object[state];
+      kernel_integrator_state.shadow_isect[last].prim[to_state] =
+          kernel_integrator_state.shadow_isect[last].prim[state];
+    }
+    else {
+      int num_to_copy = INTEGRATOR_SHADOW_ISECT_SIZE_GPU;
+      if (sqk == DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW) {
+        if (!has_transparent_shadows && !has_volume) {
+          num_to_copy = 0;
+        }
+        else {
+          const int num_hits = int(packed_num_hits & 0xfffu);
+          num_to_copy = (num_hits < INTEGRATOR_SHADOW_ISECT_SIZE_GPU) ?
+                            num_hits :
+                            INTEGRATOR_SHADOW_ISECT_SIZE_GPU;
+        }
+      }
+      for (int i = 0; i < num_to_copy; ++i) {
+        kernel_integrator_state.shadow_isect[i].t[to_state] =
+            kernel_integrator_state.shadow_isect[i].t[state];
+        kernel_integrator_state.shadow_isect[i].u[to_state] =
+            kernel_integrator_state.shadow_isect[i].u[state];
+        kernel_integrator_state.shadow_isect[i].v[to_state] =
+            kernel_integrator_state.shadow_isect[i].v[state];
+        kernel_integrator_state.shadow_isect[i].prim[to_state] =
+            kernel_integrator_state.shadow_isect[i].prim[state];
+        kernel_integrator_state.shadow_isect[i].object[to_state] =
+            kernel_integrator_state.shadow_isect[i].object[state];
+        kernel_integrator_state.shadow_isect[i].type[to_state] =
+            kernel_integrator_state.shadow_isect[i].type[state];
+      }
+    }
+  }
+}
+
+ccl_device_inline void integrator_shadow_state_move(KernelGlobals kg,
+                                                    ConstIntegratorState to_state,
+                                                    ConstIntegratorState state)
+{
+  integrator_shadow_state_copy_only<true>(kg, to_state, state);
+
+  INTEGRATOR_STATE_WRITE(state, shadow_path, queued_kernel) = 0;
+
+#    ifdef __MNEE__
+  if ((kernel_data.kernel_features & KERNEL_FEATURE_MNEE) &&
+      INTEGRATOR_STATE(to_state, shadow_path, queued_kernel) ==
+          DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING)
+  {
+    const IntegratorState main_state = integrator_state_read_mnee_shadow_owner(to_state);
+    INTEGRATOR_STATE_WRITE(main_state, path, mnee_shadow_state) = (int)to_state;
+  }
+#    endif
+}
+
+#  else /* !__KERNEL_SPEC_COMPACT_STATES__ */
 
 template<typename Tag>
 ccl_device_forceinline bool state_field_uniform_active(Tag /*tag*/,
@@ -551,20 +1104,10 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
 
   /* Rely on the compiler to optimize out unused assignments and `while(false)`'s. */
 
-#  define KERNEL_STRUCT_BEGIN(name) \
-    index = 0; \
-    do {
+#    define KERNEL_STRUCT_BEGIN(name) \
+      index = 0; \
+      do {
 
-#  ifdef __KERNEL_SPEC_COMPACT_STATES__
-#    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
-      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features) && \
-          state_field_uniform_active( \
-              StateFieldTag_##parent_struct##_##name{}, has_volume, has_mnee)) \
-      { \
-        kernel_integrator_state.parent_struct.name[to_state] = \
-            kernel_integrator_state.parent_struct.name[state]; \
-      }
-#  else
 #    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
       if (state_field_uniform_active( \
               StateFieldTag_##parent_struct##_##name{}, has_volume, has_mnee) && \
@@ -573,55 +1116,46 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
         kernel_integrator_state.parent_struct.name[to_state] = \
             kernel_integrator_state.parent_struct.name[state]; \
       }
-#  endif
 
-#  ifdef __INTEGRATOR_GPU_PACKED_STATE__
-#    define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
-      KERNEL_STRUCT_BEGIN(parent_struct) \
-      KERNEL_STRUCT_MEMBER(parent_struct, packed_##parent_struct, packed, feature)
-#    define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
-#  else
-#    define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
-#    define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
-#  endif
+#    ifdef __INTEGRATOR_GPU_PACKED_STATE__
+#      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
+        KERNEL_STRUCT_BEGIN(parent_struct) \
+        KERNEL_STRUCT_MEMBER(parent_struct, packed_##parent_struct, packed, feature)
+#      define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
+#    else
+#      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
+#      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
+#    endif
 
-#  ifdef __KERNEL_SPEC_COMPACT_STATES__
-#    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
-      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features)) { \
-        kernel_integrator_state.parent_struct[index].name[to_state] = \
-            kernel_integrator_state.parent_struct[index].name[state]; \
-      }
-#  else
 #    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
       if (kernel_integrator_state.parent_struct[index].name != nullptr) { \
         kernel_integrator_state.parent_struct[index].name[to_state] = \
             kernel_integrator_state.parent_struct[index].name[state]; \
       }
-#  endif
 
-#  define KERNEL_STRUCT_END(name) \
-    } \
-    while (false) \
-      ;
+#    define KERNEL_STRUCT_END(name) \
+      } \
+      while (false) \
+        ;
 
-#  define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size) \
-    ++index; \
-    } \
-    while (index < gpu_array_size) \
-      ;
+#    define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size) \
+      ++index; \
+      } \
+      while (index < gpu_array_size) \
+        ;
 
-#  define KERNEL_STRUCT_VOLUME_STACK_SIZE kernel_data.volume_stack_size
+#    define KERNEL_STRUCT_VOLUME_STACK_SIZE kernel_data.volume_stack_size
 
-#  include "kernel/integrator/state_template.h"
+#    include "kernel/integrator/state_template.h"
 
-#  undef KERNEL_STRUCT_BEGIN
-#  undef KERNEL_STRUCT_BEGIN_PACKED
-#  undef KERNEL_STRUCT_MEMBER
-#  undef KERNEL_STRUCT_MEMBER_PACKED
-#  undef KERNEL_STRUCT_ARRAY_MEMBER
-#  undef KERNEL_STRUCT_END
-#  undef KERNEL_STRUCT_END_ARRAY
-#  undef KERNEL_STRUCT_VOLUME_STACK_SIZE
+#    undef KERNEL_STRUCT_BEGIN
+#    undef KERNEL_STRUCT_BEGIN_PACKED
+#    undef KERNEL_STRUCT_MEMBER
+#    undef KERNEL_STRUCT_MEMBER_PACKED
+#    undef KERNEL_STRUCT_ARRAY_MEMBER
+#    undef KERNEL_STRUCT_END
+#    undef KERNEL_STRUCT_END_ARRAY
+#    undef KERNEL_STRUCT_VOLUME_STACK_SIZE
 }
 
 ccl_device_inline void integrator_state_move(KernelGlobals kg,
@@ -632,14 +1166,14 @@ ccl_device_inline void integrator_state_move(KernelGlobals kg,
 
   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
 
-#  ifdef __MNEE__
+#    ifdef __MNEE__
   if ((kernel_data.kernel_features & KERNEL_FEATURE_MNEE) &&
       (INTEGRATOR_STATE(to_state, path, mnee) & PATH_MNEE_SAMPLED))
   {
     const IntegratorShadowState slot = INTEGRATOR_STATE(to_state, path, mnee_shadow_state);
     integrator_state_write_mnee_shadow_owner(slot, to_state);
   }
-#  endif
+#    endif
 }
 
 ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
@@ -652,20 +1186,10 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
 
   /* Rely on the compiler to optimize out unused assignments and `while(false)`'s. */
 
-#  define KERNEL_STRUCT_BEGIN(name) \
-    index = 0; \
-    do {
+#    define KERNEL_STRUCT_BEGIN(name) \
+      index = 0; \
+      do {
 
-#  ifdef __KERNEL_SPEC_COMPACT_STATES__
-#    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
-      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features) && \
-          state_field_uniform_active( \
-              StateFieldTag_##parent_struct##_##name{}, has_volume, has_mnee)) \
-      { \
-        kernel_integrator_state.parent_struct.name[to_state] = \
-            kernel_integrator_state.parent_struct.name[state]; \
-      }
-#  else
 #    define KERNEL_STRUCT_MEMBER(parent_struct, type, name, feature) \
       if (state_field_uniform_active( \
               StateFieldTag_##parent_struct##_##name{}, has_volume, has_mnee) && \
@@ -674,55 +1198,46 @@ ccl_device_inline void integrator_shadow_state_copy_only(KernelGlobals kg,
         kernel_integrator_state.parent_struct.name[to_state] = \
             kernel_integrator_state.parent_struct.name[state]; \
       }
-#  endif
 
-#  ifdef __INTEGRATOR_GPU_PACKED_STATE__
-#    define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
-      KERNEL_STRUCT_BEGIN(parent_struct) \
-      KERNEL_STRUCT_MEMBER(parent_struct, type, packed, feature)
-#    define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
-#  else
-#    define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
-#    define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
-#  endif
+#    ifdef __INTEGRATOR_GPU_PACKED_STATE__
+#      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) \
+        KERNEL_STRUCT_BEGIN(parent_struct) \
+        KERNEL_STRUCT_MEMBER(parent_struct, type, packed, feature)
+#      define KERNEL_STRUCT_MEMBER_PACKED(parent_struct, type, name, feature)
+#    else
+#      define KERNEL_STRUCT_MEMBER_PACKED KERNEL_STRUCT_MEMBER
+#      define KERNEL_STRUCT_BEGIN_PACKED(parent_struct, feature) KERNEL_STRUCT_BEGIN(parent_struct)
+#    endif
 
-#  ifdef __KERNEL_SPEC_COMPACT_STATES__
-#    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
-      if (KernelFeatureRequest(feature).test(kernel_data.kernel_features)) { \
-        kernel_integrator_state.parent_struct[index].name[to_state] = \
-            kernel_integrator_state.parent_struct[index].name[state]; \
-      }
-#  else
 #    define KERNEL_STRUCT_ARRAY_MEMBER(parent_struct, type, name, feature) \
       if (kernel_integrator_state.parent_struct[index].name != nullptr) { \
         kernel_integrator_state.parent_struct[index].name[to_state] = \
             kernel_integrator_state.parent_struct[index].name[state]; \
       }
-#  endif
 
-#  define KERNEL_STRUCT_END(name) \
-    } \
-    while (false) \
-      ;
+#    define KERNEL_STRUCT_END(name) \
+      } \
+      while (false) \
+        ;
 
-#  define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size) \
-    ++index; \
-    } \
-    while (index < gpu_array_size) \
-      ;
+#    define KERNEL_STRUCT_END_ARRAY(name, cpu_array_size, gpu_array_size) \
+      ++index; \
+      } \
+      while (index < gpu_array_size) \
+        ;
 
-#  define KERNEL_STRUCT_VOLUME_STACK_SIZE kernel_data.volume_stack_size
+#    define KERNEL_STRUCT_VOLUME_STACK_SIZE kernel_data.volume_stack_size
 
-#  include "kernel/integrator/shadow_state_template.h"
+#    include "kernel/integrator/shadow_state_template.h"
 
-#  undef KERNEL_STRUCT_BEGIN
-#  undef KERNEL_STRUCT_BEGIN_PACKED
-#  undef KERNEL_STRUCT_MEMBER
-#  undef KERNEL_STRUCT_MEMBER_PACKED
-#  undef KERNEL_STRUCT_ARRAY_MEMBER
-#  undef KERNEL_STRUCT_END
-#  undef KERNEL_STRUCT_END_ARRAY
-#  undef KERNEL_STRUCT_VOLUME_STACK_SIZE
+#    undef KERNEL_STRUCT_BEGIN
+#    undef KERNEL_STRUCT_BEGIN_PACKED
+#    undef KERNEL_STRUCT_MEMBER
+#    undef KERNEL_STRUCT_MEMBER_PACKED
+#    undef KERNEL_STRUCT_ARRAY_MEMBER
+#    undef KERNEL_STRUCT_END
+#    undef KERNEL_STRUCT_END_ARRAY
+#    undef KERNEL_STRUCT_VOLUME_STACK_SIZE
 }
 
 ccl_device_inline void integrator_shadow_state_move(KernelGlobals kg,
@@ -733,7 +1248,7 @@ ccl_device_inline void integrator_shadow_state_move(KernelGlobals kg,
 
   INTEGRATOR_STATE_WRITE(state, shadow_path, queued_kernel) = 0;
 
-#  ifdef __MNEE__
+#    ifdef __MNEE__
   if ((kernel_data.kernel_features & KERNEL_FEATURE_MNEE) &&
       INTEGRATOR_STATE(to_state, shadow_path, queued_kernel) ==
           DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING)
@@ -741,9 +1256,10 @@ ccl_device_inline void integrator_shadow_state_move(KernelGlobals kg,
     const IntegratorState main_state = integrator_state_read_mnee_shadow_owner(to_state);
     INTEGRATOR_STATE_WRITE(main_state, path, mnee_shadow_state) = (int)to_state;
   }
-#  endif
+#    endif
 }
 
+#  endif /* __KERNEL_SPEC_COMPACT_STATES__ */
 #endif
 
 /* NOTE: Leaves kernel scheduling information untouched. Use INIT semantic for one of the paths
