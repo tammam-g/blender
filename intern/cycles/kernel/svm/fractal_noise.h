@@ -42,7 +42,26 @@ ccl_device_noinline float noise_fbm(
   float amp = 1.0f;
   float maxamp = 0.0f;
   float sum = 0.0f;
+#if defined(__KERNEL_CUDA__) && defined(__KERNEL_SPEC_MODULE__)
+  const int n = float_to_int(detail);
+  const float rmd = detail - floorf(detail);
+  const int last = n + int(rmd != 0.0f);
 
+#  pragma unroll 1
+  for (int i = 0; i <= last; i++) {
+    const float t = snoise_2d(fscale * p);
+    if (UNLIKELY(i > n)) {
+      const float sum2 = sum + t * amp;
+      return normalize ?
+                 mix(0.5f * sum / maxamp + 0.5f, 0.5f * sum2 / (maxamp + amp) + 0.5f, rmd) :
+                 mix(sum, sum2, rmd);
+    }
+    sum += t * amp;
+    maxamp += amp;
+    amp *= roughness;
+    fscale *= lacunarity;
+  }
+#else
   for (int i = 0; i <= float_to_int(detail); i++) {
     const float t = snoise_2d(fscale * p);
     sum += t * amp;
@@ -57,6 +76,7 @@ ccl_device_noinline float noise_fbm(
     return normalize ? mix(0.5f * sum / maxamp + 0.5f, 0.5f * sum2 / (maxamp + amp) + 0.5f, rmd) :
                        mix(sum, sum2, rmd);
   }
+#endif
   return normalize ? 0.5f * sum / maxamp + 0.5f : sum;
 }
 
@@ -67,7 +87,26 @@ ccl_device_noinline float noise_fbm(
   float amp = 1.0f;
   float maxamp = 0.0f;
   float sum = 0.0f;
+#if defined(__KERNEL_CUDA__) && defined(__KERNEL_SPEC_MODULE__)
+  const int n = float_to_int(detail);
+  const float rmd = detail - floorf(detail);
+  const int last = n + int(rmd != 0.0f);
 
+#  pragma unroll 1
+  for (int i = 0; i <= last; i++) {
+    const float t = snoise_3d(fscale * p);
+    if (UNLIKELY(i > n)) {
+      const float sum2 = sum + t * amp;
+      return normalize ?
+                 mix(0.5f * sum / maxamp + 0.5f, 0.5f * sum2 / (maxamp + amp) + 0.5f, rmd) :
+                 mix(sum, sum2, rmd);
+    }
+    sum += t * amp;
+    maxamp += amp;
+    amp *= roughness;
+    fscale *= lacunarity;
+  }
+#else
   for (int i = 0; i <= float_to_int(detail); i++) {
     const float t = snoise_3d(fscale * p);
     sum += t * amp;
@@ -82,6 +121,7 @@ ccl_device_noinline float noise_fbm(
     return normalize ? mix(0.5f * sum / maxamp + 0.5f, 0.5f * sum2 / (maxamp + amp) + 0.5f, rmd) :
                        mix(sum, sum2, rmd);
   }
+#endif
   return normalize ? 0.5f * sum / maxamp + 0.5f : sum;
 }
 
