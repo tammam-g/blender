@@ -1287,7 +1287,21 @@ void CUDADevice::optimize_for_scene(Scene *scene)
       (int)align_up((size_t)max(raw_svm_stack, 16), 8), 16, SVM_STACK_SIZE);
 
   const int surface_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_SURFACE_THREADS", 256);
-  const int surface_min_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_SURFACE_MIN_BLOCKS", 2);
+  /* Target at most 128 registers per thread for shade_surface: as many resident blocks as the
+   * register file allows at that budget (2 x 256 threads on 64K-register SMs). */
+  int default_surface_min_blk = 2;
+  {
+    int regs_per_sm = 0;
+    if (cuDeviceGetAttribute(
+            &regs_per_sm, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR, cuDevice) ==
+            CUDA_SUCCESS &&
+        regs_per_sm > 0 && surface_blk > 0)
+    {
+      default_surface_min_blk = max(1, regs_per_sm / (surface_blk * 128));
+    }
+  }
+  const int surface_min_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_SURFACE_MIN_BLOCKS",
+                                                default_surface_min_blk);
   const int other_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_OTHER_THREADS", 256);
   const int other_min_blk = cuda_spec_env_int("CYCLES_CUDA_SPEC_OTHER_MIN_BLOCKS", 2);
   const char *inline_env = getenv("CYCLES_CUDA_SPEC_INLINE_SVM");

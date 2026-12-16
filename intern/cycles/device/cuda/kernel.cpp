@@ -48,10 +48,11 @@ static void cuda_set_smem_carveout(CUDADevice *device, CUfunction fn, const int 
         const int regs_per_block = ((num_regs + 7) / 8) * 8 * 256;
         const int blocks_by_regs = 65536 / regs_per_block;
         const int blocks_by_smem = max_smem_per_sm / (static_smem + reserved_smem);
-        target_blocks = max(2, min(min(blocks_by_regs, blocks_by_smem), 6));
+        /* At least one block; on SMs too small for two, fall back to the default carveout. */
+        target_blocks = max(1, min(min(blocks_by_regs, blocks_by_smem), 6));
       }
       const int needed_for_2 = target_blocks * (static_smem + reserved_smem);
-      if (needed_for_2 <= max_smem_per_sm) {
+      if (target_blocks >= 2 && needed_for_2 <= max_smem_per_sm) {
         const int carveout = min(
             100, (int)(((int64_t)needed_for_2 * 100 + max_smem_per_sm - 1) / max_smem_per_sm));
         cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carveout);
@@ -132,7 +133,9 @@ bool CUDADeviceKernels::override_kernel(CUDADevice *device,
     if (cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, fn, 256, 0) != CUDA_SUCCESS ||
         blocks_per_sm <= 0)
     {
-      blocks_per_sm = 2;
+      /* Persistent kernels fetch work through a global cursor, so any grid size is correct;
+       * one resident block per SM is the safe lower bound. */
+      blocks_per_sm = 1;
     }
     int num_sms = 1;
     cuDeviceGetAttribute(&num_sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device->cuDevice);

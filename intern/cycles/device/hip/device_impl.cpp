@@ -443,7 +443,12 @@ void HIPDevice::reserve_local_memory(const uint64_t kernel_features)
     device_ptr d_path_index = 0;
     device_ptr d_render_buffer = 0;
     int d_work_size = 0;
+    /* shade_surface takes an extra device-side work size pointer (null = use work_size). */
+    device_ptr d_indirect_work_size = 0;
     DeviceKernelArguments args(&d_path_index, &d_render_buffer, &d_work_size);
+    if (test_kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE) {
+      args.add(&d_indirect_work_size);
+    }
 
     queue->init_execution();
     queue->enqueue(test_kernel, 1, args);

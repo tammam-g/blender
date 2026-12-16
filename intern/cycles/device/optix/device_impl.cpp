@@ -435,9 +435,28 @@ bool OptiXDevice::load_kernels(const uint64_t kernel_features)
 #  endif
 
   OptixModuleCompileOptions module_options = {};
-  /* Cap OptiX intersection module registers to 80 on non-OSL builds so sm_89 hits 50%
-   * occupancy (24 warps/SM) instead of 33% at ~93 regs while hiding RT/memory latency. */
-  module_options.maxRegisterCount = (!use_osl_shading && !DebugFlags().optix.use_debug) ? 80 : 0;
+  /* Cap OptiX module registers on non-OSL builds so the SM keeps 50% of its maximum resident
+   * threads (e.g. 24 of 48 warps on sm_86/sm_89 -> 80 registers) instead of ~33% at ~93 registers,
+   * which hides RT core and memory latency better. Derived from the device limits so other
+   * register file / thread count configurations get the equivalent cap. */
+  int max_registers = 0;
+  if (!use_osl_shading && !DebugFlags().optix.use_debug) {
+    int regs_per_sm = 0;
+    int threads_per_sm = 0;
+    max_registers = 80;
+    if (cuDeviceGetAttribute(&regs_per_sm,
+                             CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR,
+                             cuDevice) == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&threads_per_sm,
+                             CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR,
+                             cuDevice) == CUDA_SUCCESS &&
+        regs_per_sm > 0 && threads_per_sm > 0)
+    {
+      /* Registers are allocated in units of 8 per thread. */
+      max_registers = clamp((regs_per_sm / (threads_per_sm / 2)) / 8 * 8, 64, 128);
+    }
+  }
+  module_options.maxRegisterCount = max_registers;
 
   if (DebugFlags().optix.use_debug) {
     module_options.optLevel = OPTIX_COMPILE_OPTIMIZATION_LEVEL_0;
