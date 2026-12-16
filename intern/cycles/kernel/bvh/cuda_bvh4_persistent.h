@@ -126,10 +126,11 @@ ccl_device_forceinline void cuda_bvh4_intersect_closest_persistent(
     const int work_size)
 {
   /* Bank-conflict-free SoA shared-memory top-of-stack:
-   * 7 * 8 B * 256 = 14,336 B + 1,024 B sm_80+ reserved SMEM = 15,360 B/block ->
-   * 30,720 B/SM fits 2 full blocks/SM in the 32 KB SMEM tier (33.3% occ + 96 KB L1!). */
+   * 10 * 8 B * 256 = 20,480 B + 1,024 B sm_80+ reserved SMEM = 21,504 B/block ->
+   * 64,512 B/SM fits 3 blocks/SM (80-reg cap) in the 64 KB SMEM tier (64 KB L1 left), the same
+   * tier 3 blocks of a 7-deep stack already need, so the extra depth costs no L1. */
   constexpr int kBlockThreads = 256;
-  constexpr int kSmemDepth = 7;
+  constexpr int kSmemDepth = 10;
   constexpr int kRefillThreshold = 20;
 
   if (work_size <= 0) {
