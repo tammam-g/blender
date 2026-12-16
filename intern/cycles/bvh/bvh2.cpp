@@ -19,6 +19,7 @@
 #include "bvh/unaligned.h"
 
 #include "util/progress.h"
+#include "util/tbb.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -36,6 +37,29 @@ BVH2::BVH2(const BVHParams &params_,
 {
 }
 
+static void parallel_destroy_bvh(unique_ptr<BVHNode> &node, const int depth)
+{
+  if (!node || node->is_leaf() || depth >= 4) {
+    node.reset();
+    return;
+  }
+  InnerNode *inner = static_cast<InnerNode *>(node.get());
+  const int n = inner->num_children();
+  unique_ptr<BVHNode> children[InnerNode::kNumMaxChildren];
+  for (int i = 0; i < n; ++i) {
+    children[i] = std::move(inner->children[i]);
+  }
+  node.reset();
+  tbb::task_group tg;
+  for (int i = 1; i < n; ++i) {
+    tg.run([&, i] { parallel_destroy_bvh(children[i], depth + 1); });
+  }
+  if (n > 0) {
+    parallel_destroy_bvh(children[0], depth + 1);
+  }
+  tg.wait();
+}
+
 void BVH2::build(Progress &progress, Stats * /*unused*/)
 {
   progress.set_substatus("Building BVH");
@@ -51,14 +75,16 @@ void BVH2::build(Progress &progress, Stats * /*unused*/)
   unique_ptr<BVHNode> bvh2_root = bvh_build.run();
 
   if (progress.get_cancel()) {
+    parallel_destroy_bvh(bvh2_root, 0);
     return;
   }
 
   /* BVH builder returns tree in a binary mode (with two children per inner
    * node. Need to adopt that for a wider BVH implementations. */
-  const unique_ptr<BVHNode> root = widen_children_nodes(std::move(bvh2_root));
+  unique_ptr<BVHNode> root = widen_children_nodes(std::move(bvh2_root));
 
   if (progress.get_cancel()) {
+    parallel_destroy_bvh(root, 0);
     return;
   }
 
@@ -67,12 +93,14 @@ void BVH2::build(Progress &progress, Stats * /*unused*/)
   pack_primitives();
 
   if (progress.get_cancel()) {
+    parallel_destroy_bvh(root, 0);
     return;
   }
 
   /* pack nodes */
   progress.set_substatus("Packing BVH nodes");
   pack_nodes(root.get());
+  parallel_destroy_bvh(root, 0);
 }
 
 void BVH2::refit(Progress &progress)
@@ -402,10 +430,30 @@ void BVH2::pack_nodes(const BVHNode *root)
   }
 
   if (!tmp_nodes.empty()) {
-    std::copy_n(tmp_nodes.data(), tmp_nodes.size(), pack.nodes.data());
+    if (tmp_nodes.size() >= 16384) {
+      parallel_for(blocked_range<size_t>(0, tmp_nodes.size(), 8192),
+                   [&](const blocked_range<size_t> &r) {
+                     std::copy_n(tmp_nodes.data() + r.begin(),
+                                 r.end() - r.begin(),
+                                 pack.nodes.data() + r.begin());
+                   });
+    }
+    else {
+      std::copy_n(tmp_nodes.data(), tmp_nodes.size(), pack.nodes.data());
+    }
   }
   if (!tmp_leaf_nodes.empty()) {
-    std::copy_n(tmp_leaf_nodes.data(), tmp_leaf_nodes.size(), pack.leaf_nodes.data());
+    if (tmp_leaf_nodes.size() >= 16384) {
+      parallel_for(blocked_range<size_t>(0, tmp_leaf_nodes.size(), 8192),
+                   [&](const blocked_range<size_t> &r) {
+                     std::copy_n(tmp_leaf_nodes.data() + r.begin(),
+                                 r.end() - r.begin(),
+                                 pack.leaf_nodes.data() + r.begin());
+                   });
+    }
+    else {
+      std::copy_n(tmp_leaf_nodes.data(), tmp_leaf_nodes.size(), pack.leaf_nodes.data());
+    }
   }
 
   /* root index to start traversal at, to handle case of single leaf node */
@@ -585,14 +633,30 @@ void BVH2::pack_primitives()
   pack.prim_visibility.clear();
   pack.prim_visibility.resize(tidx_size);
   /* Fill in all the arrays. */
-  for (unsigned int i = 0; i < tidx_size; i++) {
-    if (pack.prim_index[i] != -1) {
-      const int tob = pack.prim_object[i];
-      Object *ob = objects[tob];
-      pack.prim_visibility[i] = ob->visibility_for_tracing();
-    }
-    else {
-      pack.prim_visibility[i] = 0;
+  const int *prim_index_data = pack.prim_index.data();
+  const int *prim_object_data = pack.prim_object.data();
+  uint *prim_vis_data = pack.prim_visibility.data();
+  Object *const *objects_data = objects.data();
+  if (tidx_size >= 4096) {
+    parallel_for(blocked_range<size_t>(0, tidx_size, 4096), [&](const blocked_range<size_t> &r) {
+      for (size_t i = r.begin(); i < r.end(); ++i) {
+        if (prim_index_data[i] != -1) {
+          prim_vis_data[i] = objects_data[prim_object_data[i]]->visibility_for_tracing();
+        }
+        else {
+          prim_vis_data[i] = 0;
+        }
+      }
+    });
+  }
+  else {
+    for (size_t i = 0; i < tidx_size; i++) {
+      if (prim_index_data[i] != -1) {
+        prim_vis_data[i] = objects_data[prim_object_data[i]]->visibility_for_tracing();
+      }
+      else {
+        prim_vis_data[i] = 0;
+      }
     }
   }
 }
@@ -604,9 +668,26 @@ void BVH2::pack_instances(size_t nodes_size, size_t leaf_nodes_size)
   /* Adjust primitive index to point to the triangle in the global array, for
    * geometry with transform applied and already in the top level BVH.
    */
-  for (size_t i = 0; i < pack.prim_index.size(); i++) {
-    if (pack.prim_index[i] != -1) {
-      pack.prim_index[i] += objects[pack.prim_object[i]]->get_geometry()->prim_offset;
+  const size_t top_prim_size = pack.prim_index.size();
+  if (top_prim_size >= 4096) {
+    int *prim_index_data = pack.prim_index.data();
+    const int *prim_object_data = pack.prim_object.data();
+    Object *const *objects_data = objects.data();
+    parallel_for(blocked_range<size_t>(0, top_prim_size, 4096),
+                 [&](const blocked_range<size_t> &r) {
+                   for (size_t i = r.begin(); i < r.end(); ++i) {
+                     if (prim_index_data[i] != -1) {
+                       prim_index_data[i] +=
+                           objects_data[prim_object_data[i]]->get_geometry()->prim_offset;
+                     }
+                   }
+                 });
+  }
+  else {
+    for (size_t i = 0; i < top_prim_size; i++) {
+      if (pack.prim_index[i] != -1) {
+        pack.prim_index[i] += objects[pack.prim_object[i]]->get_geometry()->prim_offset;
+      }
     }
   }
 
@@ -660,26 +741,33 @@ void BVH2::pack_instances(size_t nodes_size, size_t leaf_nodes_size)
   float2 *pack_prim_time = (pack.prim_time.size()) ? pack.prim_time.data() : nullptr;
 
   unordered_map<Geometry *, int> geometry_map;
+  geometry_map.reserve(geometry.size());
 
-  /* merge */
+  struct InstanceMergeJob {
+    BVH2 *bvh;
+    size_t dst_prim;
+    size_t dst_leaf;
+    size_t dst_node;
+    int noffset;
+    int noffset_leaf;
+    int prim_offset;
+    int geom_prim_offset;
+  };
+  vector<InstanceMergeJob> merge_jobs;
+  merge_jobs.reserve(geometry.size());
+
+  /* Assign offsets and object_node mapping sequentially. */
   for (Object *ob : objects) {
     Geometry *geom = ob->get_geometry();
 
-    /* We assume that if mesh doesn't need own BVH it was already included
-     * into a top-level BVH and no packing here is needed.
-     */
     if (!geom->need_build_bvh(params.bvh_layout)) {
       pack.object_node[object_offset++] = 0;
       continue;
     }
 
-    /* if mesh already added once, don't add it again, but used set
-     * node offset for this object */
     const unordered_map<Geometry *, int>::iterator it = geometry_map.find(geom);
-
-    if (geometry_map.contains(geom)) {
-      const int noffset = it->second;
-      pack.object_node[object_offset++] = noffset;
+    if (it != geometry_map.end()) {
+      pack.object_node[object_offset++] = it->second;
       continue;
     }
 
@@ -689,55 +777,74 @@ void BVH2::pack_instances(size_t nodes_size, size_t leaf_nodes_size)
     const int noffset_leaf = nodes_leaf_offset;
     const int geom_prim_offset = geom->prim_offset;
 
-    /* fill in node indexes for instances */
-    if (bvh->pack.root_index == -1) {
-      pack.object_node[object_offset++] = -noffset_leaf - 1;
-    }
-    else {
-      pack.object_node[object_offset++] = noffset;
-    }
+    const int obj_node = (bvh->pack.root_index == -1) ? (-noffset_leaf - 1) : noffset;
+    pack.object_node[object_offset++] = obj_node;
+    geometry_map[geom] = obj_node;
 
-    geometry_map[geom] = pack.object_node[object_offset - 1];
+    merge_jobs.push_back({bvh,
+                          pack_prim_index_offset,
+                          pack_leaf_nodes_offset,
+                          pack_nodes_offset,
+                          noffset,
+                          noffset_leaf,
+                          (int)prim_offset,
+                          geom_prim_offset});
 
-    /* merge primitive, object and triangle indexes */
-    if (bvh->pack.prim_index.size()) {
-      const size_t bvh_prim_index_size = bvh->pack.prim_index.size();
-      int *bvh_prim_index = bvh->pack.prim_index.data();
-      int *bvh_prim_type = bvh->pack.prim_type.data();
-      uint *bvh_prim_visibility = bvh->pack.prim_visibility.data();
-      float2 *bvh_prim_time = bvh->pack.prim_time.size() ? bvh->pack.prim_time.data() : nullptr;
+    pack_prim_index_offset += bvh->pack.prim_index.size();
+    pack_leaf_nodes_offset += bvh->pack.leaf_nodes.size();
+    pack_nodes_offset += bvh->pack.nodes.size();
+    nodes_offset += bvh->pack.nodes.size();
+    nodes_leaf_offset += bvh->pack.leaf_nodes.size();
+    prim_offset += bvh->pack.prim_index.size();
+  }
 
-      for (size_t i = 0; i < bvh_prim_index_size; i++) {
-        pack_prim_index[pack_prim_index_offset] = bvh_prim_index[i] + geom_prim_offset;
-        pack_prim_type[pack_prim_index_offset] = bvh_prim_type[i];
-        pack_prim_visibility[pack_prim_index_offset] = bvh_prim_visibility[i];
-        pack_prim_object[pack_prim_index_offset] = 0;  // unused for instances
-        if (bvh_prim_time != nullptr) {
-          pack_prim_time[pack_prim_index_offset] = bvh_prim_time[i];
-        }
-        pack_prim_index_offset++;
+  /* Merge and relocate all unique instanced geometry BVHs in parallel. */
+  parallel_for(static_cast<size_t>(0), merge_jobs.size(), [&](const size_t jidx) {
+    const InstanceMergeJob &job = merge_jobs[jidx];
+    BVH2 *bvh = job.bvh;
+
+    if (!bvh->pack.prim_index.empty()) {
+      const size_t n = bvh->pack.prim_index.size();
+      const int *src_idx = bvh->pack.prim_index.data();
+      const int *src_type = bvh->pack.prim_type.data();
+      const uint *src_vis = bvh->pack.prim_visibility.data();
+      const float2 *src_time = bvh->pack.prim_time.size() ? bvh->pack.prim_time.data() : nullptr;
+      const int gpo = job.geom_prim_offset;
+      const size_t dst = job.dst_prim;
+      for (size_t i = 0; i < n; i++) {
+        pack_prim_index[dst + i] = src_idx[i] + gpo;
+        pack_prim_type[dst + i] = src_type[i];
+        pack_prim_visibility[dst + i] = src_vis[i];
+        pack_prim_object[dst + i] = 0; /* unused for instances */
+      }
+      if (src_time != nullptr) {
+        std::copy_n(src_time, n, pack_prim_time + dst);
       }
     }
 
-    /* merge nodes */
-    if (bvh->pack.leaf_nodes.size()) {
-      int4 *leaf_nodes_offset = bvh->pack.leaf_nodes.data();
-      const size_t leaf_nodes_offset_size = bvh->pack.leaf_nodes.size();
-      for (size_t i = 0; i < leaf_nodes_offset_size; i += BVH_NODE_LEAF_SIZE) {
-        int4 data = leaf_nodes_offset[i];
-        data.x += prim_offset;
-        data.y += prim_offset;
-        pack_leaf_nodes[pack_leaf_nodes_offset] = data;
+    if (!bvh->pack.leaf_nodes.empty()) {
+      const int4 *src_leaf = bvh->pack.leaf_nodes.data();
+      const size_t n = bvh->pack.leaf_nodes.size();
+      size_t dst = job.dst_leaf;
+      const int poff = job.prim_offset;
+      for (size_t i = 0; i < n; i += BVH_NODE_LEAF_SIZE) {
+        int4 data = src_leaf[i];
+        data.x += poff;
+        data.y += poff;
+        pack_leaf_nodes[dst] = data;
         for (int j = 1; j < BVH_NODE_LEAF_SIZE; ++j) {
-          pack_leaf_nodes[pack_leaf_nodes_offset + j] = leaf_nodes_offset[i + j];
+          pack_leaf_nodes[dst + j] = src_leaf[i + j];
         }
-        pack_leaf_nodes_offset += BVH_NODE_LEAF_SIZE;
+        dst += BVH_NODE_LEAF_SIZE;
       }
     }
 
-    if (bvh->pack.nodes.size()) {
-      int4 *bvh_nodes = bvh->pack.nodes.data();
+    if (!bvh->pack.nodes.empty()) {
+      const int4 *bvh_nodes = bvh->pack.nodes.data();
       const size_t bvh_nodes_size = bvh->pack.nodes.size();
+      size_t dst = job.dst_node;
+      const int noffset = job.noffset;
+      const int noffset_leaf = job.noffset_leaf;
 
       for (size_t i = 0; i < bvh_nodes_size;) {
         if (bvh_nodes[i].x & PATH_RAY_VISIBILITY_NODE_UNALIGNED) {
@@ -745,14 +852,14 @@ void BVH2::pack_instances(size_t nodes_size, size_t leaf_nodes_size)
           int4 data = bvh_nodes[i];
           data.z += (data.z < 0) ? -noffset_leaf : noffset;
           data.w += (data.w < 0) ? -noffset_leaf : noffset;
-          pack_nodes[pack_nodes_offset] = data;
-          std::copy_n(&bvh_nodes[i + 1], nsize - 1, &pack_nodes[pack_nodes_offset + 1]);
-          pack_nodes_offset += nsize;
+          pack_nodes[dst] = data;
+          std::copy_n(&bvh_nodes[i + 1], nsize - 1, &pack_nodes[dst + 1]);
+          dst += nsize;
           i += nsize;
         }
         else {
           const size_t nsize = BVH_NODE_SIZE;
-          pack_nodes[pack_nodes_offset + 0] = bvh_nodes[i + 0];
+          pack_nodes[dst + 0] = bvh_nodes[i + 0];
           int4 c = bvh_nodes[i + 1];
           if (c.x != 0) {
             c.x += (c.x < 0) ? -noffset_leaf : noffset;
@@ -766,18 +873,14 @@ void BVH2::pack_instances(size_t nodes_size, size_t leaf_nodes_size)
           if (c.w != 0) {
             c.w += (c.w < 0) ? -noffset_leaf : noffset;
           }
-          pack_nodes[pack_nodes_offset + 1] = c;
-          std::copy_n(&bvh_nodes[i + 2], nsize - 2, &pack_nodes[pack_nodes_offset + 2]);
-          pack_nodes_offset += nsize;
+          pack_nodes[dst + 1] = c;
+          std::copy_n(&bvh_nodes[i + 2], nsize - 2, &pack_nodes[dst + 2]);
+          dst += nsize;
           i += nsize;
         }
       }
     }
-
-    nodes_offset += bvh->pack.nodes.size();
-    nodes_leaf_offset += bvh->pack.leaf_nodes.size();
-    prim_offset += bvh->pack.prim_index.size();
-  }
+  });
 }
 
 CCL_NAMESPACE_END

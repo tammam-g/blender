@@ -24,6 +24,7 @@
 #include "util/log.h"
 #include "util/progress.h"
 #include "util/stack_allocator.h"
+#include "util/tbb.h"
 #include "util/time.h"
 
 CCL_NAMESPACE_BEGIN
@@ -63,6 +64,51 @@ void BVHBuild::add_reference_triangles(BoundBox &root,
   const Attribute *attr_P = mesh->attributes.find(ATTR_STD_POSITION);
   const bool has_motion = mesh->has_motion_blur() && attr_P->has_motion();
   const size_t num_triangles = mesh->num_triangles();
+  if (!has_motion && num_triangles >= 8192) {
+    constexpr size_t kChunkSize = 4096;
+    const size_t num_chunks = (num_triangles + kChunkSize - 1) / kChunkSize;
+    const packed_float3 *verts = mesh->get_position();
+    struct RefChunk {
+      vector<BVHReference> refs;
+      BoundBox bounds = BoundBox::empty;
+      BoundBox center = BoundBox::empty;
+    };
+    vector<RefChunk> chunks(num_chunks);
+    parallel_for(static_cast<size_t>(0), num_chunks, [&](const size_t c) {
+      RefChunk &ch = chunks[c];
+      const size_t begin = c * kChunkSize;
+      const size_t end = std::min(begin + kChunkSize, num_triangles);
+      ch.refs.reserve(end - begin);
+      for (size_t j = begin; j < end; ++j) {
+        const Mesh::Triangle t = mesh->get_triangle(j);
+        BoundBox bounds = BoundBox::empty;
+        t.bounds_grow(verts, bounds);
+        if (bounds.valid() && t.valid(verts)) {
+          ch.refs.push_back(BVHReference(bounds, (int)j, object_index, primitive_type));
+          ch.bounds.grow(bounds);
+          ch.center.grow(bounds.center2());
+        }
+      }
+    });
+
+    vector<size_t> offsets(num_chunks);
+    size_t total_valid = 0;
+    for (size_t c = 0; c < num_chunks; ++c) {
+      offsets[c] = total_valid;
+      total_valid += chunks[c].refs.size();
+      root.grow(chunks[c].bounds);
+      center.grow(chunks[c].center);
+    }
+    const size_t base = references.size();
+    references.resize(base + total_valid);
+    parallel_for(static_cast<size_t>(0), num_chunks, [&](const size_t c) {
+      if (!chunks[c].refs.empty()) {
+        std::copy_n(chunks[c].refs.data(), chunks[c].refs.size(), references.data() + base + offsets[c]);
+      }
+    });
+    return;
+  }
+
   for (uint j = 0; j < num_triangles; j++) {
     const Mesh::Triangle t = mesh->get_triangle(j);
     const packed_float3 *verts = mesh->get_position();
@@ -539,8 +585,12 @@ unique_ptr<BVHNode> BVHBuild::run()
     }
     else {
       /*rotate(rootnode, 4, 5);*/
-      rootnode->update_visibility();
-      rootnode->update_time();
+      if (params.use_spatial_split) {
+        rootnode->update_visibility();
+      }
+      if (need_prim_time) {
+        rootnode->update_time();
+      }
     }
     if (rootnode != nullptr) {
       LOG_DEBUG << "BVH build statistics:"
@@ -732,16 +782,7 @@ unique_ptr<BVHNode> BVHBuild::build_node(const BVHObjectBinning &range, const in
     }
   }
 
-  /* Perform split. */
-  BVHObjectBinning left;
-  BVHObjectBinning right;
-  if (do_unalinged_split) {
-    unaligned_range.split(references.data(), left, right);
-  }
-  else {
-    range.split(references.data(), left, right);
-  }
-
+  /* Perform split and build children. */
   BoundBox bounds;
   if (do_unalinged_split) {
     bounds = unaligned_heuristic.compute_aligned_boundbox(range, references.data(), aligned_space);
@@ -754,20 +795,47 @@ unique_ptr<BVHNode> BVHBuild::build_node(const BVHObjectBinning &range, const in
   unique_ptr<InnerNode> inner;
   if (range.size() < THREAD_TASK_SIZE) {
     /* local build */
+    BVHObjectBinning left;
+    BVHObjectBinning right;
+    if (do_unalinged_split) {
+      unaligned_range.split(references.data(), left, right);
+    }
+    else {
+      range.split(references.data(), left, right);
+    }
     unique_ptr<BVHNode> leftnode = build_node(left, level + 1);
     unique_ptr<BVHNode> rightnode = build_node(right, level + 1);
 
     inner = make_unique<InnerNode>(bounds, std::move(leftnode), std::move(rightnode));
   }
   else {
-    /* Threaded build */
-    inner = make_unique<InnerNode>(bounds);
-    InnerNode *inner_ptr = inner.get();
+    /* Threaded fork-join build: partition only on caller, then bin+build both halves concurrently
+     * so visibility is computed bottom-up and top levels saturate all cores. */
+    BVHRange left_r;
+    BVHRange right_r;
+    if (do_unalinged_split) {
+      unaligned_range.split_ranges(references.data(), left_r, right_r);
+    }
+    else {
+      range.split_ranges(references.data(), left_r, right_r);
+    }
 
-    task_pool.push(
-        [this, inner_ptr, left, level] { thread_build_node(inner_ptr, 0, left, level + 1); });
-    task_pool.push(
-        [this, inner_ptr, right, level] { thread_build_node(inner_ptr, 1, right, level + 1); });
+    unique_ptr<BVHNode> leftnode;
+    unique_ptr<BVHNode> rightnode;
+    tbb::task_group tg;
+    tg.run([&] {
+      if (!progress.get_cancel()) {
+        const BVHObjectBinning right_bin(right_r, references.data());
+        rightnode = build_node(right_bin, level + 1);
+      }
+    });
+    if (!progress.get_cancel()) {
+      const BVHObjectBinning left_bin(left_r, references.data());
+      leftnode = build_node(left_bin, level + 1);
+    }
+    tg.wait();
+
+    inner = make_unique<InnerNode>(bounds, std::move(leftnode), std::move(rightnode));
   }
 
   if (do_unalinged_split) {
@@ -948,6 +1016,48 @@ unique_ptr<BVHNode> BVHBuild::create_object_leaf_nodes(const BVHReference *ref,
 unique_ptr<BVHNode> BVHBuild::create_leaf_node(const BVHRange &range,
                                                const vector<BVHReference> &references)
 {
+  /* Fast path for the common case: static aligned triangle leaf without spatial splits.
+   * Avoids constructing 25+ StackAllocator vectors and intermediate memcpy per leaf. */
+  if (!params.use_spatial_split && !params.use_unaligned_nodes && !need_prim_time &&
+      range.size() > 0)
+  {
+    const int lo = range.start();
+    const int n = range.size();
+    bool all_triangles = true;
+    bool all_objects = true;
+    for (int i = 0; i < n; ++i) {
+      const BVHReference &ref = references[lo + i];
+      if (ref.prim_index() == -1) {
+        all_triangles = false;
+      }
+      else {
+        all_objects = false;
+        if ((ref.prim_type() & PRIMITIVE_ALL) != PRIMITIVE_TRIANGLE) {
+          all_triangles = false;
+        }
+      }
+      if (!all_triangles && !all_objects) {
+        break;
+      }
+    }
+    if (all_triangles) {
+      BoundBox bounds = BoundBox::empty;
+      uint visibility = 0;
+      for (int i = 0; i < n; ++i) {
+        const BVHReference &ref = references[lo + i];
+        prim_type[lo + i] = ref.prim_type();
+        prim_index[lo + i] = ref.prim_index();
+        prim_object[lo + i] = ref.prim_object();
+        bounds.grow(ref.bounds());
+        visibility |= objects[ref.prim_object()]->visibility_for_tracing();
+      }
+      return make_unique<LeafNode>(bounds, visibility, lo, lo + n);
+    }
+    if (all_objects) {
+      return create_object_leaf_nodes(&references[lo], lo, n);
+    }
+  }
+
   /* This is a bit over-allocating here (considering leaf size into account),
    * but chunk-based re-allocation in vector makes it difficult to use small
    * size of stack storage here. Some tweaks are possible tho.

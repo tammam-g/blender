@@ -32,6 +32,7 @@ class BVHObjectBinning : public BVHRange {
                    const BVHUnaligned *unaligned_heuristic = nullptr,
                    const Transform *aligned_space = nullptr);
 
+  void split_ranges(BVHReference *prims, BVHRange &left_r, BVHRange &right_r) const;
   void split(BVHReference *prims, BVHObjectBinning &left_o, BVHObjectBinning &right_o) const;
 
   __forceinline const BoundBox &unaligned_bounds()

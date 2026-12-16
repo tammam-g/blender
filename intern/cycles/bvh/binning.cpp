@@ -13,7 +13,9 @@
 
 #include "util/algorithm.h"
 #include "util/boundbox.h"
+#include "util/tbb.h"
 #include "util/types.h"
+#include "util/vector.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -88,8 +90,54 @@ BVHObjectBinning::BVHObjectBinning(const BVHRange &job,
     bin_bounds[i][0] = bin_bounds[i][1] = bin_bounds[i][2] = BoundBox::empty;
   }
 
-  /* map geometry to bins, unrolled once */
-  {
+  /* map geometry to bins */
+  constexpr size_t kParallelBinThreshold = 16384;
+  constexpr size_t kBinChunkSize = 8192;
+  if (size() >= kParallelBinThreshold && aligned_space_ == nullptr) {
+    struct BinChunk {
+      BoundBox bounds[MAX_BINS][3];
+      int4 count[MAX_BINS];
+    };
+    const size_t total = size();
+    const size_t num_chunks = (total + kBinChunkSize - 1) / kBinChunkSize;
+    vector<BinChunk> chunks(num_chunks);
+    const size_t base = start();
+    const size_t nbins = num_bins;
+
+    parallel_for(static_cast<size_t>(0), num_chunks, [&](const size_t c) {
+      BinChunk &chunk = chunks[c];
+      for (size_t b = 0; b < nbins; ++b) {
+        chunk.count[b] = make_int4(0);
+        chunk.bounds[b][0] = chunk.bounds[b][1] = chunk.bounds[b][2] = BoundBox::empty;
+      }
+      const size_t begin = c * kBinChunkSize;
+      const size_t end = std::min(begin + kBinChunkSize, total);
+      for (size_t i = begin; i < end; ++i) {
+        const BoundBox &b0 = prims[base + i].bounds();
+        const int4 bin0 = get_bin(b0);
+        const int b00 = (int)extract<0>(bin0);
+        chunk.count[b00][0]++;
+        chunk.bounds[b00][0].grow(b0);
+        const int b01 = (int)extract<1>(bin0);
+        chunk.count[b01][1]++;
+        chunk.bounds[b01][1].grow(b0);
+        const int b02 = (int)extract<2>(bin0);
+        chunk.count[b02][2]++;
+        chunk.bounds[b02][2].grow(b0);
+      }
+    });
+
+    for (size_t c = 0; c < num_chunks; ++c) {
+      const BinChunk &chunk = chunks[c];
+      for (size_t b = 0; b < nbins; ++b) {
+        bin_count[b] = bin_count[b] + chunk.count[b];
+        bin_bounds[b][0].grow(chunk.bounds[b][0]);
+        bin_bounds[b][1].grow(chunk.bounds[b][1]);
+        bin_bounds[b][2].grow(chunk.bounds[b][2]);
+      }
+    }
+  }
+  else {
     int64_t i;
 
     for (i = 0; i < int64_t(size()) - 1; i += 2) {
@@ -209,69 +257,167 @@ BVHObjectBinning::BVHObjectBinning(const BVHRange &job,
   leafSAH = bounds_.half_area() * blocks(size());
 }
 
-void BVHObjectBinning::split(BVHReference *prims,
-                             BVHObjectBinning &left_o,
-                             BVHObjectBinning &right_o) const
+void BVHObjectBinning::split_ranges(BVHReference *prims,
+                                    BVHRange &left_r,
+                                    BVHRange &right_r) const
 {
   const size_t N = size();
+  const size_t base = start();
 
+  constexpr size_t kParallelSplitThreshold = 32768;
+  constexpr size_t kSplitChunkSize = 8192;
+  if (N >= kParallelSplitThreshold && aligned_space_ == nullptr) {
+    struct SplitChunk {
+      size_t l_cnt = 0;
+      size_t r_cnt = 0;
+      size_t l_off = 0;
+      size_t r_off = 0;
+      BoundBox lgeom = BoundBox::empty;
+      BoundBox rgeom = BoundBox::empty;
+      BoundBox lcent = BoundBox::empty;
+      BoundBox rcent = BoundBox::empty;
+    };
+    const size_t num_chunks = (N + kSplitChunkSize - 1) / kSplitChunkSize;
+    vector<SplitChunk> chunks(num_chunks);
+
+    parallel_for(static_cast<size_t>(0), num_chunks, [&](const size_t c) {
+      SplitChunk &ch = chunks[c];
+      const size_t begin = c * kSplitChunkSize;
+      const size_t end = std::min(begin + kSplitChunkSize, N);
+      for (size_t i = begin; i < end; ++i) {
+        const BVHReference &prim = prims[base + i];
+        const float3 center = prim.bounds().center2();
+        if (get_bin(center)[dim] < pos) {
+          ch.lgeom.grow(prim.bounds());
+          ch.lcent.grow(center);
+          ch.l_cnt++;
+        }
+        else {
+          ch.rgeom.grow(prim.bounds());
+          ch.rcent.grow(center);
+          ch.r_cnt++;
+        }
+      }
+    });
+
+    size_t total_l = 0;
+    BoundBox lgeom_bounds = BoundBox::empty;
+    BoundBox rgeom_bounds = BoundBox::empty;
+    BoundBox lcent_bounds = BoundBox::empty;
+    BoundBox rcent_bounds = BoundBox::empty;
+    for (size_t c = 0; c < num_chunks; ++c) {
+      chunks[c].l_off = total_l;
+      total_l += chunks[c].l_cnt;
+      lgeom_bounds.grow(chunks[c].lgeom);
+      lcent_bounds.grow(chunks[c].lcent);
+      rgeom_bounds.grow(chunks[c].rgeom);
+      rcent_bounds.grow(chunks[c].rcent);
+    }
+
+    if (total_l != 0 && total_l != N) {
+      size_t cur_r = total_l;
+      for (size_t c = 0; c < num_chunks; ++c) {
+        chunks[c].r_off = cur_r;
+        cur_r += chunks[c].r_cnt;
+      }
+
+      vector<BVHReference> tmp(N);
+      parallel_for(static_cast<size_t>(0), num_chunks, [&](const size_t c) {
+        size_t lo = chunks[c].l_off;
+        size_t ro = chunks[c].r_off;
+        const size_t begin = c * kSplitChunkSize;
+        const size_t end = std::min(begin + kSplitChunkSize, N);
+        for (size_t i = begin; i < end; ++i) {
+          const BVHReference &prim = prims[base + i];
+          const float3 center = prim.bounds().center2();
+          if (get_bin(center)[dim] < pos) {
+            tmp[lo++] = prim;
+          }
+          else {
+            tmp[ro++] = prim;
+          }
+        }
+      });
+
+      parallel_for(static_cast<size_t>(0), num_chunks, [&](const size_t c) {
+        const size_t begin = c * kSplitChunkSize;
+        const size_t end = std::min(begin + kSplitChunkSize, N);
+        std::copy_n(tmp.data() + begin, end - begin, prims + base + begin);
+      });
+
+      left_r = BVHRange(lgeom_bounds, lcent_bounds, base, total_l);
+      right_r = BVHRange(rgeom_bounds, rcent_bounds, base + total_l, N - total_l);
+      return;
+    }
+  }
+  else {
+    BoundBox lgeom_bounds = BoundBox::empty;
+    BoundBox rgeom_bounds = BoundBox::empty;
+    BoundBox lcent_bounds = BoundBox::empty;
+    BoundBox rcent_bounds = BoundBox::empty;
+
+    int64_t l = 0;
+    int64_t r = N - 1;
+
+    while (l <= r) {
+      prefetch_L2(&prims[base + l + 8]);
+      prefetch_L2(&prims[base + r - 8]);
+
+      const BVHReference prim = prims[base + l];
+      const BoundBox unaligned_bounds = get_prim_bounds(prim);
+      const float3 unaligned_center = unaligned_bounds.center2();
+      const float3 center = prim.bounds().center2();
+
+      if (get_bin(unaligned_center)[dim] < pos) {
+        lgeom_bounds.grow(prim.bounds());
+        lcent_bounds.grow(center);
+        l++;
+      }
+      else {
+        rgeom_bounds.grow(prim.bounds());
+        rcent_bounds.grow(center);
+        swap(prims[base + l], prims[base + r]);
+        r--;
+      }
+    }
+    /* finish */
+    if (l != 0 && N - 1 - r != 0) {
+      left_r = BVHRange(lgeom_bounds, lcent_bounds, base, l);
+      right_r = BVHRange(rgeom_bounds, rcent_bounds, base + l, N - 1 - r);
+      return;
+    }
+  }
+
+  /* object medium split if we did not make progress, can happen when all
+   * primitives have same centroid */
   BoundBox lgeom_bounds = BoundBox::empty;
   BoundBox rgeom_bounds = BoundBox::empty;
   BoundBox lcent_bounds = BoundBox::empty;
   BoundBox rcent_bounds = BoundBox::empty;
 
-  int64_t l = 0;
-  int64_t r = N - 1;
-
-  while (l <= r) {
-    prefetch_L2(&prims[start() + l + 8]);
-    prefetch_L2(&prims[start() + r - 8]);
-
-    const BVHReference prim = prims[start() + l];
-    const BoundBox unaligned_bounds = get_prim_bounds(prim);
-    const float3 unaligned_center = unaligned_bounds.center2();
-    const float3 center = prim.bounds().center2();
-
-    if (get_bin(unaligned_center)[dim] < pos) {
-      lgeom_bounds.grow(prim.bounds());
-      lcent_bounds.grow(center);
-      l++;
-    }
-    else {
-      rgeom_bounds.grow(prim.bounds());
-      rcent_bounds.grow(center);
-      swap(prims[start() + l], prims[start() + r]);
-      r--;
-    }
-  }
-  /* finish */
-  if (l != 0 && N - 1 - r != 0) {
-    right_o = BVHObjectBinning(BVHRange(rgeom_bounds, rcent_bounds, start() + l, N - 1 - r),
-                               prims);
-    left_o = BVHObjectBinning(BVHRange(lgeom_bounds, lcent_bounds, start(), l), prims);
-    return;
-  }
-
-  /* object medium split if we did not make progress, can happen when all
-   * primitives have same centroid */
-  lgeom_bounds = BoundBox::empty;
-  rgeom_bounds = BoundBox::empty;
-  lcent_bounds = BoundBox::empty;
-  rcent_bounds = BoundBox::empty;
-
   for (size_t i = 0; i < N / 2; i++) {
-    lgeom_bounds.grow(prims[start() + i].bounds());
-    lcent_bounds.grow(prims[start() + i].bounds().center2());
+    lgeom_bounds.grow(prims[base + i].bounds());
+    lcent_bounds.grow(prims[base + i].bounds().center2());
   }
 
   for (size_t i = N / 2; i < N; i++) {
-    rgeom_bounds.grow(prims[start() + i].bounds());
-    rcent_bounds.grow(prims[start() + i].bounds().center2());
+    rgeom_bounds.grow(prims[base + i].bounds());
+    rcent_bounds.grow(prims[base + i].bounds().center2());
   }
 
-  right_o = BVHObjectBinning(BVHRange(rgeom_bounds, rcent_bounds, start() + N / 2, N / 2 + N % 2),
-                             prims);
-  left_o = BVHObjectBinning(BVHRange(lgeom_bounds, lcent_bounds, start(), N / 2), prims);
+  left_r = BVHRange(lgeom_bounds, lcent_bounds, base, N / 2);
+  right_r = BVHRange(rgeom_bounds, rcent_bounds, base + N / 2, N / 2 + N % 2);
+}
+
+void BVHObjectBinning::split(BVHReference *prims,
+                             BVHObjectBinning &left_o,
+                             BVHObjectBinning &right_o) const
+{
+  BVHRange left_r;
+  BVHRange right_r;
+  split_ranges(prims, left_r, right_r);
+  right_o = BVHObjectBinning(right_r, prims);
+  left_o = BVHObjectBinning(left_r, prims);
 }
 
 CCL_NAMESPACE_END
