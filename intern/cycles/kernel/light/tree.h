@@ -1019,6 +1019,29 @@ ccl_device bool get_left_probability(KernelGlobals kg,
                                      const int right_index,
                                      ccl_private float &left_probability)
 {
+#if defined(__KERNEL_CUDA__) && defined(__KERNEL_SPEC_MODULE__)
+  float min_left_importance = 0.0f;
+  float max_left_importance = 0.0f;
+  float min_right_importance = 0.0f;
+  float max_right_importance = 0.0f;
+#  pragma unroll 1
+  for (int side = 0; side < 2; side++) {
+    const ccl_global KernelLightTreeNode *child = &kernel_data_fetch(
+        light_tree_nodes, (side == 0) ? left_index : right_index);
+    float max_imp;
+    float min_imp;
+    light_tree_child_importance<in_volume_segment>(
+        kg, P, N_or_D, t, has_transmission, child, max_imp, min_imp);
+    if (side == 0) {
+      max_left_importance = max_imp;
+      min_left_importance = min_imp;
+    }
+    else {
+      max_right_importance = max_imp;
+      min_right_importance = min_imp;
+    }
+  }
+#else
   const ccl_global KernelLightTreeNode *left = &kernel_data_fetch(light_tree_nodes, left_index);
   const ccl_global KernelLightTreeNode *right = &kernel_data_fetch(light_tree_nodes, right_index);
 
@@ -1030,6 +1053,7 @@ ccl_device bool get_left_probability(KernelGlobals kg,
       kg, P, N_or_D, t, has_transmission, left, max_left_importance, min_left_importance);
   light_tree_child_importance<in_volume_segment>(
       kg, P, N_or_D, t, has_transmission, right, max_right_importance, min_right_importance);
+#endif
 
   const float total_max_importance = max_left_importance + max_right_importance;
   if (total_max_importance == 0.0f) {
@@ -1062,6 +1086,121 @@ ccl_device int light_tree_root_node_index(KernelGlobals kg, const int object_rec
 
 /* Pick a random light from the light tree from a given shading point P, write to the picked light
  * index and the probability of picking the light. */
+#if defined(__KERNEL_CUDA__) && defined(__KERNEL_SPEC_MODULE__)
+struct LightTreeSampleResult {
+  float pdf_selection;
+  int emitter_id;
+  int object;
+  int has_object;
+};
+
+template<bool in_volume_segment>
+ccl_device_spec_noinline LightTreeSampleResult
+light_tree_sample_impl(KernelGlobals kg,
+                       const float rand,
+                       const float3 P,
+                       float3 N_or_D,
+                       float t,
+                       const int object_receiver,
+                       const int runtime_flags)
+{
+  LightTreeSampleResult res = {0.0f, -1, OBJECT_NONE, 0};
+
+  const bool has_transmission = (runtime_flags & SR_BSDF_HAS_TRANSMISSION);
+  float pdf_leaf = 1.0f;
+  float pdf_selection = 1.0f;
+  int selected_emitter = -1;
+  int node_index = light_tree_root_node_index(kg, object_receiver);
+  float rand_selection = rand;
+
+  float3 local_P = P;
+
+  /* Traverse the light tree until a leaf node is reached. */
+  while (true) {
+    const ccl_global KernelLightTreeNode *knode = &kernel_data_fetch(light_tree_nodes, node_index);
+    const LightTreeNodeMeta meta = light_tree_load_node_meta(knode);
+
+    if (light_tree_is_leaf_type(meta.type)) {
+      /* At a leaf node, we pick an emitter. */
+      selected_emitter = light_tree_cluster_select_emitter<in_volume_segment>(
+          kg,
+          rand_selection,
+          local_P,
+          N_or_D,
+          t,
+          has_transmission,
+          meta.num_emitters,
+          meta.child0,
+          &node_index,
+          &pdf_selection);
+
+      if (selected_emitter < 0) {
+        return res;
+      }
+
+      if (node_index < 0) {
+        break;
+      }
+
+      /* Continue with the picked mesh light. */
+      res.object = __ldg(
+          &kernel_data_fetch(light_tree_emitters, selected_emitter).mesh.object_id);
+      res.has_object = 1;
+      continue;
+    }
+
+    /* Inner node. */
+    const int left_index = meta.child0;
+    const int right_index = meta.child1;
+
+    float left_prob;
+    if (!get_left_probability<in_volume_segment>(
+            kg, local_P, N_or_D, t, has_transmission, left_index, right_index, left_prob))
+    {
+      return res; /* Both child nodes have zero importance. */
+    }
+
+    float discard;
+    float total_prob = left_prob;
+    node_index = left_index;
+    sample_reservoir(
+        right_index, 1.0f - left_prob, node_index, discard, total_prob, rand_selection);
+    pdf_leaf *= (node_index == left_index) ? left_prob : (1.0f - left_prob);
+  }
+
+  res.emitter_id = selected_emitter;
+  res.pdf_selection = pdf_selection * pdf_leaf;
+  return res;
+}
+
+template<bool in_volume_segment>
+ccl_device_inline bool light_tree_sample(KernelGlobals kg,
+                                         const float rand,
+                                         const float3 P,
+                                         float3 N_or_D,
+                                         float t,
+                                         const int object_receiver,
+                                         const int runtime_flags,
+                                         ccl_private LightSample *ls)
+{
+  if (!kernel_data.integrator.use_direct_light) {
+    return false;
+  }
+
+  const LightTreeSampleResult res = light_tree_sample_impl<in_volume_segment>(
+      kg, rand, P, N_or_D, t, object_receiver, runtime_flags);
+  if (res.emitter_id < 0) {
+    return false;
+  }
+
+  if (res.has_object) {
+    ls->object = res.object;
+  }
+  ls->emitter_id = res.emitter_id;
+  ls->pdf_selection = res.pdf_selection;
+  return true;
+}
+#else
 template<bool in_volume_segment>
 ccl_device bool light_tree_sample(KernelGlobals kg,
                                   const float rand,
@@ -1113,11 +1252,11 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
       }
 
       /* Continue with the picked mesh light. */
-#ifdef __KERNEL_CUDA__
+#  ifdef __KERNEL_CUDA__
       ls->object = __ldg(&kernel_data_fetch(light_tree_emitters, selected_emitter).mesh.object_id);
-#else
+#  else
       ls->object = kernel_data_fetch(light_tree_emitters, selected_emitter).mesh.object_id;
-#endif
+#  endif
       continue;
     }
 
@@ -1145,6 +1284,7 @@ ccl_device bool light_tree_sample(KernelGlobals kg,
 
   return true;
 }
+#endif
 
 /* We need to be able to find the probability of selecting a given light for MIS. */
 template<bool in_volume_segment>
