@@ -773,7 +773,33 @@ void GeometryManager::device_update_displacement_images(Device *device,
         if (!is_true_displacement && !need_shadow_transparency) {
           continue;
         }
-        for (ShaderNode *node : shader->graph->nodes) {
+        /* True displacement only evaluates the nodes linked to the displacement output, so only
+         * load their images. Shadow transparency evaluates the surface, keep loading all. */
+        vector<ShaderNode *> nodes;
+        if (need_shadow_transparency) {
+          for (ShaderNode *node : shader->graph->nodes) {
+            nodes.push_back(node);
+          }
+        }
+        else {
+          ShaderInput *displacement = shader->graph->output()->input("Displacement");
+          if (displacement && displacement->link) {
+            unordered_set<ShaderNode *> visited;
+            vector<ShaderNode *> stack = {displacement->link->parent};
+            visited.insert(displacement->link->parent);
+            while (!stack.empty()) {
+              ShaderNode *node = stack.back();
+              stack.pop_back();
+              nodes.push_back(node);
+              for (ShaderInput *in : node->inputs) {
+                if (in->link && visited.insert(in->link->parent).second) {
+                  stack.push_back(in->link->parent);
+                }
+              }
+            }
+          }
+        }
+        for (ShaderNode *node : nodes) {
 #ifdef WITH_OSL
           if (node->special_type == SHADER_SPECIAL_TYPE_OSL) {
             has_osl_node = true;

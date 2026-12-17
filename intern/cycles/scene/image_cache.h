@@ -179,6 +179,9 @@ class ImageCache {
                            const int64_t height,
                            uint &image_info_id);
   void free_full(const uint image_info_id);
+  /* Schedule upload of a full image once its pixels are complete, so that copies to the device
+   * running concurrently with other image loads never pick up partially written pixels. */
+  void queue_full_update(device_image &mem);
 
   template<TypeDesc::BASETYPE FileFormat, typename StorageType>
   device_image *load_full(Device &device,

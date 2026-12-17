@@ -144,10 +144,13 @@ device_image &ImageCache::alloc_full(Device &device,
 
   images.push_back(std::move(img));
 
-  device_image &mem = *images.back();
-  deferred_updates.insert(&mem);
+  return *images.back();
+}
 
-  return mem;
+void ImageCache::queue_full_update(device_image &mem)
+{
+  thread_scoped_lock device_lock(device_mutex);
+  deferred_updates.insert(&mem);
 }
 
 void ImageCache::free_full(const uint image_info_id)
@@ -271,6 +274,7 @@ device_image *ImageCache::load_full(Device &device,
     std::copy_n(scaled_pixels.data(), scaled_pixels.size(), texture_pixels);
   }
 
+  queue_full_update(*mem);
   return mem;
 }
 
@@ -334,6 +338,7 @@ device_image *ImageCache::load_image_full(Device &device,
       if (pixels) {
         loader.load_pixels(metadata, pixels);
       }
+      queue_full_update(*mem);
 #endif
       break;
     }

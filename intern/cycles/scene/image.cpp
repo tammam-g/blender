@@ -25,6 +25,25 @@
 
 CCL_NAMESPACE_BEGIN
 
+namespace {
+
+/* Runs a function when going out of scope. */
+template<typename Func> class ScopeExit {
+ public:
+  explicit ScopeExit(Func func) : func_(std::move(func)) {}
+  ~ScopeExit()
+  {
+    func_();
+  }
+  ScopeExit(const ScopeExit &) = delete;
+  ScopeExit &operator=(const ScopeExit &) = delete;
+
+ private:
+  Func func_;
+};
+
+}  // namespace
+
 /* Image Handle */
 
 ImageHandle::ImageHandle() = default;
@@ -718,7 +737,14 @@ void ImageManager::device_preload_sync_start(Device *device, Scene *scene, Progr
     return;
   }
 
-  sync_preload_results_.assign(preload_tasks.size(), SyncPreloadResult{});
+  {
+    const thread_scoped_lock result_lock(sync_preload_result_mutex_);
+    sync_preload_results_.assign(preload_tasks.size(), SyncPreloadResult{});
+    sync_preload_index_.clear();
+    for (size_t idx = 0; idx < preload_tasks.size(); ++idx) {
+      sync_preload_index_[preload_tasks[idx].first] = idx;
+    }
+  }
   const float texture_resolution_param = scene->params.texture_resolution;
   const int texture_limit = scene->params.texture_limit;
 
@@ -739,6 +765,20 @@ void ImageManager::device_preload_sync_start(Device *device, Scene *scene, Progr
                               texture_resolution_param,
                               texture_limit,
                               &progress] {
+      /* Signal waiters for this image on every exit path. */
+      KernelImageTexture tex;
+      bool valid = false;
+      const ScopeExit finish([this, idx, image_texture_id, &tex, &valid] {
+        {
+          const thread_scoped_lock result_lock(sync_preload_result_mutex_);
+          sync_preload_results_[idx].id = image_texture_id;
+          sync_preload_results_[idx].tex = tex;
+          sync_preload_results_[idx].valid = valid;
+          sync_preload_results_[idx].done = true;
+        }
+        sync_preload_result_cond_.notify_all();
+      });
+
       if (progress.get_cancel()) {
         return;
       }
@@ -748,7 +788,6 @@ void ImageManager::device_preload_sync_start(Device *device, Scene *scene, Progr
         return;
       }
 
-      KernelImageTexture tex;
       tex.width = img->metadata.width;
       tex.height = img->metadata.height;
       tex.interpolation = img->params.interpolation;
@@ -786,20 +825,24 @@ void ImageManager::device_preload_sync_start(Device *device, Scene *scene, Progr
         img->loader->cleanup();
         img->need_load.store(false, std::memory_order_release);
       }
-      sync_preload_results_[idx].id = image_texture_id;
-      sync_preload_results_[idx].tex = tex;
-      sync_preload_results_[idx].valid = true;
+      valid = true;
     });
   }
 }
 
 void ImageManager::wait_sync_preload_tasks()
 {
-  const thread_scoped_lock lock(sync_preload_join_mutex_);
-  if (sync_preload_pool_) {
-    sync_preload_pool_->wait_work();
-    sync_preload_pool_.reset();
-  }
+  /* Wait for the tasks without joining the pool, so that the session thread is not blocked
+   * from using the images that already finished. */
+  thread_scoped_lock result_lock(sync_preload_result_mutex_);
+  sync_preload_result_cond_.wait(result_lock, [this] {
+    for (const SyncPreloadResult &res : sync_preload_results_) {
+      if (!res.done) {
+        return false;
+      }
+    }
+    return true;
+  });
 }
 
 bool ImageManager::has_unstarted_builtin_images() const
@@ -814,7 +857,7 @@ bool ImageManager::has_unstarted_builtin_images() const
   return false;
 }
 
-void ImageManager::device_preload_sync_wait(Scene *scene)
+bool ImageManager::device_preload_sync_wait(Scene *scene)
 {
   const thread_scoped_lock lock(sync_preload_join_mutex_);
   if (sync_preload_pool_) {
@@ -822,9 +865,10 @@ void ImageManager::device_preload_sync_wait(Scene *scene)
     sync_preload_pool_.reset();
   }
 
+  const thread_scoped_lock result_lock(sync_preload_result_mutex_);
+  bool any_written = false;
   if (scene != nullptr && !sync_preload_results_.empty()) {
     device_resize_image_textures(scene);
-    bool any_written = false;
     for (const SyncPreloadResult &res : sync_preload_results_) {
       if (res.valid && res.id < scene->dscene.image_textures.size()) {
         scene->dscene.image_textures[res.id] = res.tex;
@@ -837,6 +881,37 @@ void ImageManager::device_preload_sync_wait(Scene *scene)
   }
   sync_preload_results_.clear();
   sync_preload_ids_.clear();
+  sync_preload_index_.clear();
+  return any_written;
+}
+
+void ImageManager::device_preload_sync_wait_images(Scene *scene,
+                                                   const set<const ImageSingle *> &images)
+{
+  const thread_scoped_lock lock(sync_preload_join_mutex_);
+  if (!sync_preload_pool_ || sync_preload_results_.empty()) {
+    return;
+  }
+
+  device_resize_image_textures(scene);
+
+  thread_scoped_lock result_lock(sync_preload_result_mutex_);
+  bool any_written = false;
+  for (const ImageSingle *img : images) {
+    const auto it = sync_preload_index_.find(img->image_texture_id);
+    if (it == sync_preload_index_.end()) {
+      continue;
+    }
+    const SyncPreloadResult &res = sync_preload_results_[it->second];
+    sync_preload_result_cond_.wait(result_lock, [&res] { return res.done; });
+    if (res.valid && res.id < scene->dscene.image_textures.size()) {
+      scene->dscene.image_textures[res.id] = res.tex;
+      any_written = true;
+    }
+  }
+  if (any_written) {
+    scene->dscene.image_textures.tag_modified();
+  }
 }
 
 void ImageManager::device_preload_start(Device *device, Scene *scene, Progress &progress)
@@ -896,9 +971,10 @@ void ImageManager::device_preload_wait()
 void ImageManager::device_update(Device *device, Scene *scene, Progress &progress)
 {
   device_preload_wait();
-  device_preload_sync_wait(scene);
+  /* Preloaded images may still need their descriptors copied to the device. */
+  const bool preloaded_images_written = device_preload_sync_wait(scene);
 
-  if (!need_update()) {
+  if (!need_update() && !preloaded_images_written) {
     return;
   }
 
@@ -952,7 +1028,9 @@ void ImageManager::device_load_images(Device *device,
                                       const set<const ImageSingle *> &images)
 {
   device_preload_wait();
-  device_preload_sync_wait(scene);
+  /* Only wait for the images needed here, other preloads can finish while the geometry is
+   * processed. */
+  device_preload_sync_wait_images(scene, images);
 
   /* Set mip bias for tiled images based on texture resolution. */
   KernelImage *kimage = &scene->dscene.data.image;

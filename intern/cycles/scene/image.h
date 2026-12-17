@@ -11,6 +11,7 @@
 
 #include "util/colorspace.h"
 #include "util/image_metadata.h"
+#include "util/map.h"
 #include "util/set.h"
 #include "util/thread.h"
 #include "util/unique_ptr.h"
@@ -164,7 +165,7 @@ class ImageManager {
   void device_preload_sync_start(Device *device, Scene *scene, Progress &progress);
   void wait_sync_preload_tasks();
   bool has_unstarted_builtin_images() const;
-  void device_preload_sync_wait(Scene *scene);
+  bool device_preload_sync_wait(Scene *scene);
 
   void device_preload_start(Device *device, Scene *scene, Progress &progress);
   void device_preload_wait();
@@ -217,6 +218,8 @@ class ImageManager {
     size_t id = 0;
     KernelImageTexture tex = {};
     bool valid = false;
+    /* Set when the preload task finished, also when it was cancelled. */
+    bool done = false;
   };
 
   unique_ptr<TaskPool> preload_pool_;
@@ -224,6 +227,15 @@ class ImageManager {
   thread_mutex sync_preload_join_mutex_;
   vector<SyncPreloadResult> sync_preload_results_;
   unordered_set<size_t> sync_preload_ids_;
+  /* Index into sync_preload_results_ for each preloading image. */
+  unordered_map<size_t, size_t> sync_preload_index_;
+  /* Guards done/valid of results while preload tasks run, signaled when a task finishes. */
+  thread_mutex sync_preload_result_mutex_;
+  thread_condition_variable sync_preload_result_cond_;
+
+  /* Wait for the given images only, if they are being preloaded, and write their device
+   * descriptors. Other preload tasks keep running. */
+  void device_preload_sync_wait_images(Scene *scene, const set<const ImageSingle *> &images);
 
   ImageSingle *add_image_texture(unique_ptr<ImageLoader> &&loader,
                                  const ImageParams &params,
