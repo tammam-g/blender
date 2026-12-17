@@ -158,6 +158,29 @@ static PyObject *exit_func(PyObject * /*self*/, PyObject * /*args*/)
   Py_RETURN_NONE;
 }
 
+static PyObject *prewarm_device_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pypreferences;
+  PyObject *pyscene;
+  int background;
+
+  if (!PyArg_ParseTuple(args, "OOi", &pypreferences, &pyscene, &background)) {
+    return nullptr;
+  }
+
+  blender::UserDef *b_preferences = static_cast<blender::UserDef *>(
+      PyLong_AsVoidPtr(pypreferences));
+  blender::Scene *b_scene = static_cast<blender::Scene *>(PyLong_AsVoidPtr(pyscene));
+  if (b_preferences && b_scene) {
+    DeviceInfo preferences_device;
+    const DeviceInfo device = blender_device_info(
+        *b_preferences, *b_scene, background != 0, false, preferences_device);
+    Device::prewarm(device);
+  }
+
+  Py_RETURN_NONE;
+}
+
 static PyObject *create_func(PyObject * /*self*/, PyObject *args)
 {
   PyObject *pyengine;
@@ -897,6 +920,7 @@ static PyMethodDef methods[] = {
     {"init", init_func, METH_VARARGS, ""},
     {"exit", exit_func, METH_VARARGS, ""},
     {"create", create_func, METH_VARARGS, ""},
+    {"prewarm_device", prewarm_device_func, METH_VARARGS, ""},
     {"free", free_func, METH_O, ""},
     {"render", render_func, METH_VARARGS, ""},
     {"render_frame_finish", render_frame_finish_func, METH_VARARGS, ""},

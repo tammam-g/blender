@@ -525,8 +525,19 @@ void Device::tag_update()
   free_memory();
 }
 
+void Device::prewarm(const DeviceInfo &info)
+{
+  for (const DeviceInfo &sub_info : info.multi_devices) {
+    prewarm(sub_info);
+  }
+  if (info.type == DEVICE_CUDA || info.type == DEVICE_OPTIX) {
+    device_cuda_prewarm(info.num);
+  }
+}
+
 void Device::free_memory()
 {
+  device_cuda_prewarm_free();
   devices_initialized_mask = 0;
   cuda_devices().free_memory();
   optix_devices().free_memory();

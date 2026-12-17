@@ -53,6 +53,9 @@ class CyclesRender(bpy.types.RenderEngine):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.session = None
+        if bpy.app.background:
+            # Initialize the render device while the dependency graph is evaluated.
+            engine.prewarm_device()
 
     def __del__(self):
         engine.free(self)

@@ -26,4 +26,15 @@ void device_cuda_info(vector<DeviceInfo> &devices);
 
 string device_cuda_capabilities();
 
+/* Retain the primary context of a CUDA device on a background thread, so that creating the
+ * device later does not have to wait for context creation. */
+void device_cuda_prewarm(const int ordinal);
+/* Wait for a pending prewarm of the device. */
+void device_cuda_prewarm_wait(const int ordinal);
+/* Wait for a pending prewarm of the device and drop its context reference, once the device
+ * holds its own. */
+void device_cuda_prewarm_release(const int ordinal);
+/* Drop all prewarmed contexts. */
+void device_cuda_prewarm_free();
+
 CCL_NAMESPACE_END

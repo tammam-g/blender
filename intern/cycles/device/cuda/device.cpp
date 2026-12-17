@@ -6,6 +6,10 @@
 #include "device/device.h"
 
 #include "util/log.h"
+#include "util/map.h"
+#include "util/thread.h"
+
+#include <thread>
 
 #ifdef WITH_CUDA
 #  include "device/cuda/device_impl.h"
@@ -382,6 +386,109 @@ string device_cuda_capabilities()
 #else  /* WITH_CUDA */
   return "";
 #endif /* WITH_CUDA */
+}
+
+#ifdef WITH_CUDA
+namespace {
+
+struct CUDAPrewarm {
+  std::thread thread;
+  CUdevice device = 0;
+  bool retained = false;
+};
+
+thread_mutex cuda_prewarm_mutex;
+map<int, unique_ptr<CUDAPrewarm>> cuda_prewarms;
+
+void cuda_prewarm_release_locked(CUDAPrewarm &prewarm)
+{
+  if (prewarm.thread.joinable()) {
+    prewarm.thread.join();
+  }
+  if (prewarm.retained) {
+    cuDevicePrimaryCtxRelease(prewarm.device);
+    prewarm.retained = false;
+  }
+}
+
+}  // namespace
+#endif
+
+void device_cuda_prewarm(const int ordinal)
+{
+#ifdef WITH_CUDA
+  if (!device_cuda_init()) {
+    return;
+  }
+
+  const thread_scoped_lock lock(cuda_prewarm_mutex);
+  if (cuda_prewarms.find(ordinal) != cuda_prewarms.end()) {
+    return;
+  }
+
+  unique_ptr<CUDAPrewarm> prewarm = make_unique<CUDAPrewarm>();
+  CUDAPrewarm *p = prewarm.get();
+  p->thread = std::thread([p, ordinal]() {
+    if (cuInit(0) != CUDA_SUCCESS || cuDeviceGet(&p->device, ordinal) != CUDA_SUCCESS) {
+      return;
+    }
+    /* Same context configuration as CUDADevice, which only sets it for an inactive context. */
+    unsigned int ctx_flags = 0;
+    int active = 0;
+    if (cuDevicePrimaryCtxGetState(p->device, &ctx_flags, &active) != CUDA_SUCCESS) {
+      return;
+    }
+    if (active == 0) {
+      ctx_flags |= CU_CTX_LMEM_RESIZE_TO_MAX;
+      if (cuDevicePrimaryCtxSetFlags(p->device, ctx_flags) != CUDA_SUCCESS) {
+        return;
+      }
+    }
+    CUcontext context = nullptr;
+    p->retained = (cuDevicePrimaryCtxRetain(&context, p->device) == CUDA_SUCCESS);
+  });
+  cuda_prewarms[ordinal] = std::move(prewarm);
+#else
+  (void)ordinal;
+#endif
+}
+
+void device_cuda_prewarm_wait(const int ordinal)
+{
+#ifdef WITH_CUDA
+  const thread_scoped_lock lock(cuda_prewarm_mutex);
+  const auto it = cuda_prewarms.find(ordinal);
+  if (it != cuda_prewarms.end() && it->second->thread.joinable()) {
+    it->second->thread.join();
+  }
+#else
+  (void)ordinal;
+#endif
+}
+
+void device_cuda_prewarm_release(const int ordinal)
+{
+#ifdef WITH_CUDA
+  const thread_scoped_lock lock(cuda_prewarm_mutex);
+  const auto it = cuda_prewarms.find(ordinal);
+  if (it != cuda_prewarms.end()) {
+    cuda_prewarm_release_locked(*it->second);
+    cuda_prewarms.erase(it);
+  }
+#else
+  (void)ordinal;
+#endif
+}
+
+void device_cuda_prewarm_free()
+{
+#ifdef WITH_CUDA
+  const thread_scoped_lock lock(cuda_prewarm_mutex);
+  for (auto &it : cuda_prewarms) {
+    cuda_prewarm_release_locked(*it.second);
+  }
+  cuda_prewarms.clear();
+#endif
 }
 
 CCL_NAMESPACE_END

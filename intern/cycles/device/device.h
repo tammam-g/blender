@@ -385,6 +385,9 @@ class Device {
 
   static void free_memory();
 
+  /* Start initializing the given device in the background, ahead of creating it. */
+  static void prewarm(const DeviceInfo &info);
+
  protected:
   /* Memory allocation, only accessed through device_memory. */
   friend class MultiDevice;

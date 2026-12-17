@@ -15,6 +15,7 @@
 #    include <OpenImageIO/oiioversion.h>
 #  endif
 
+#  include "device/cuda/device.h"
 #  include "device/cuda/device_impl.h"
 #  include "device/cuda/svm_jit.h"
 
@@ -124,6 +125,9 @@ CUDADevice::CUDADevice(const DeviceInfo &info, Stats &stats, Profiler &profiler,
     init_host_memory();
   }
 
+  /* Let a pending prewarm finish creating the context, rather than racing it. */
+  device_cuda_prewarm_wait(cuDevId);
+
   int active = 0;
   unsigned int ctx_flags = 0;
   cuda_assert(cuDevicePrimaryCtxGetState(cuDevice, &ctx_flags, &active));
@@ -140,6 +144,7 @@ CUDADevice::CUDADevice(const DeviceInfo &info, Stats &stats, Profiler &profiler,
 
   /* Create context. */
   result = cuDevicePrimaryCtxRetain(&cuContext, cuDevice);
+  device_cuda_prewarm_release(cuDevId);
 
   if (result != CUDA_SUCCESS) {
     set_error(string_printf("Failed to retain CUDA context (%s)", cuewErrorString(result)));

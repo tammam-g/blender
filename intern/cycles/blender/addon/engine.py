@@ -58,6 +58,17 @@ def exit():
     _cycles.exit()
 
 
+def prewarm_device():
+    import _cycles
+    import bpy
+
+    scene = bpy.context.scene
+    if scene is None:
+        return
+    prefs = bpy.context.preferences.as_pointer()
+    _cycles.prewarm_device(prefs, scene.as_pointer(), bpy.app.background)
+
+
 def create(engine, data, region=None, v3d=None, rv3d=None, preview_osl=False):
     import _cycles
     import bpy
